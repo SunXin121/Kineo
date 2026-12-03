@@ -21,6 +21,7 @@ CupO-X 是 [CupO](https://github.com/kbykb/CupO) 家族的现代全平台统一�
 - **原生 `libmpv` 4K 硬解播放器**：全平台原生硬解 MKV / MP4 / M3U8 / H.265 10-bit 4K 原盘，支持自定义 HTTP 请求头透传、多音轨切换、内封与外挂字幕、倍速、精准断点续播。
 - **跨平台多源与网盘 4K 直链引擎**：内置标准苹果 CMS（JSON / XML）、TVBox JSON 订阅解析、通用 MacCMS 网盘目录站（HTML）解析、M3U / TXT 直播源，支持手机扫码局域网推送配置与粘贴 JSON 导入，以及夸克官方扫码登录 / UC 网盘 4K 原画直链引擎与临时转存自动清理。
 - **免 Key 豆瓣高清剧照与可选 TMDB**：开箱免配置拉取豆瓣横版高清剧照、评分与简介，本地 30 天磁盘缓存；填入个人 TMDB Token 后可进一步解锁 1080P 剧照与透明 ClearLogo。
+- **拼音首字母实时联想搜片**：在搜索栏输入 2 位及以上拼音首字母（如 `QYN`、`SHWJ`），结合本地片单匹配与直连在线联想接口实时浮现中文片名胶囊，遥控器方向键点选即刻聚搜并落焦首张海报。
 - **0.1 秒本地快照秒开**：基于 Stale-While-Revalidate 本地快照缓存，冷启动瞬间呈现首页海报墙，随后后台静默刷新。
 
 ## 界面预览
@@ -47,11 +48,11 @@ CupO-X 是 [CupO](https://github.com/kbykb/CupO) 家族的现代全平台统一�
 
 | 平台 | 安装包 | 说明 |
 | --- | --- | --- |
-| **macOS (Apple Silicon)** | `CupO-X-v1.0.4-macos-arm64.dmg` | 拖入「应用程序」即可使用（首次运行若提示未公证，右键选择打开或在系统设置中放行） |
-| **Windows (x64)** | `CupO-X-v1.0.4-windows-x64.zip` | 便携免安装版，解压后直接运行 `CupO-X.exe` |
-| **iPhone / iPad (iOS)** | `CupO-X-v1.0.4-ios-unsigned.ipa` | 纯净无签名 IPA，可使用自签工具（如 LCSign / AltStore / TrollStore）安装 |
-| **Android 手机 / 64 位 TV** | `CupO-X-v1.0.4-android-arm64_v8a.apk` | 独立包名 `com.cupo.x`，自带电视桌面横幅，可与 `CupO` 并存 |
-| **Android 32 位兼容** | `CupO-X-v1.0.4-android-armeabi_v7a.apk` | 适用于 32 位 Android 设备 |
+| **macOS (Apple Silicon)** | `CupO-X-v1.0.5-macos-arm64.dmg` | 拖入「应用程序」即可使用（首次运行若提示未公证，右键选择打开或在系统设置中放行） |
+| **Windows (x64)** | `CupO-X-v1.0.5-windows-x64.zip` | 便携免安装版，解压后直接运行 `CupO-X.exe` |
+| **iPhone / iPad (iOS)** | `CupO-X-v1.0.5-ios-unsigned.ipa` | 纯净无签名 IPA，可使用自签工具（如 LCSign / AltStore / TrollStore）安装 |
+| **Android 手机 / 64 位 TV** | `CupO-X-v1.0.5-android-arm64_v8a.apk` | 独立包名 `com.cupo.x`，自带电视桌面横幅，可与 `CupO` 并存 |
+| **Android 32 位兼容** | `CupO-X-v1.0.5-android-armeabi_v7a.apk` | 适用于 32 位 Android 设备 |
 
 - **空壳说明**：CupO-X 为纯本地播放器与界面壳，不内置、不提供任何影视或直播源；首次使用请在「设置」通过订阅链接、粘贴 JSON 或手机扫码局域网推送导入配置，或扫码绑定个人网盘。
 

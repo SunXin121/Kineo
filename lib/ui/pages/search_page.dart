@@ -4,6 +4,7 @@ import 'package:material_ui/material_ui.dart';
 
 import '../../core/models/playback_models.dart';
 import '../../core/models/vod_item.dart';
+import '../../core/sources/pinyin_suggest_service.dart';
 import '../../core/sources/source_manager.dart';
 import '../theme/cupo_theme.dart';
 import '../widgets/poster_card.dart';
@@ -33,10 +34,18 @@ class SearchPage extends StatefulWidget {
 
 class _SearchPageState extends State<SearchPage> {
   final TextEditingController _controller = TextEditingController();
+  final FocusNode _firstResultFocusNode =
+      FocusNode(debugLabel: 'SearchFirstResult');
 
   StreamSubscription<SearchChunk>? _searchSub;
+  Timer? _suggestDebounce;
   final List<SearchChunk> _chunks = [];
+  List<String> _suggestions = const [];
   bool _isSearching = false;
+  bool _isSuggesting = false;
+  bool _pendingFocusFirstResult = false;
+  int _suggestSeq = 0;
+  String _lastSuggestQuery = '';
   String _activeKeyword = '';
   String _selectedSiteFilter = ''; // '' = all sites
 
@@ -67,24 +76,103 @@ class _SearchPageState extends State<SearchPage> {
 
   @override
   void dispose() {
+    _suggestDebounce?.cancel();
     _searchSub?.cancel();
+    _firstResultFocusNode.dispose();
     _controller.dispose();
     super.dispose();
   }
 
-  void _startSearch(String rawKeyword) {
+  void _onSearchTextChanged(String raw) {
+    _suggestDebounce?.cancel();
+    final trimmed = raw.trim();
+    if (!PinyinSuggestService.isPinyinInitialQuery(trimmed)) {
+      _suggestSeq++;
+      setState(() {
+        _suggestions = const [];
+        _isSuggesting = false;
+        _lastSuggestQuery = '';
+      });
+      return;
+    }
+
+    setState(() {});
+    _suggestDebounce = Timer(const Duration(milliseconds: 200), () {
+      if (!mounted) return;
+      _fetchSuggestions(trimmed);
+    });
+  }
+
+  Future<void> _fetchSuggestions(String query) async {
+    final trimmed = query.trim();
+    if (!PinyinSuggestService.isPinyinInitialQuery(trimmed)) return;
+
+    final seq = ++_suggestSeq;
+    final lower = trimmed.toLowerCase();
+    setState(() {
+      _isSuggesting = true;
+      _lastSuggestQuery = lower;
+    });
+
+    final results = await widget.sourceManager.suggestTitles(trimmed, limit: 8);
+    if (!mounted || seq != _suggestSeq) return;
+
+    final currentInput = _controller.text.trim().toLowerCase();
+    final currentActive = _activeKeyword.trim().toLowerCase();
+    if (currentInput != lower && currentActive != lower) {
+      return;
+    }
+
+    setState(() {
+      _suggestions = results;
+      _isSuggesting = false;
+    });
+  }
+
+  void _selectSuggestion(String title) {
+    final clean = title.trim();
+    if (clean.isEmpty) return;
+    _suggestDebounce?.cancel();
+    _suggestSeq++;
+    _controller.value = TextEditingValue(
+      text: clean,
+      selection: TextSelection.collapsed(offset: clean.length),
+    );
+    setState(() {
+      _suggestions = const [];
+      _isSuggesting = false;
+      _lastSuggestQuery = '';
+    });
+    _startSearch(clean, focusFirstResultOnArrive: true);
+  }
+
+  void _startSearch(
+    String rawKeyword, {
+    bool focusFirstResultOnArrive = false,
+  }) {
     final kw = rawKeyword.trim();
     if (kw.isEmpty) return;
 
     _searchSub?.cancel();
     widget.sourceManager.storage.addSearchHistory(kw);
 
+    final isInitials = PinyinSuggestService.isPinyinInitialQuery(kw);
     setState(() {
       _activeKeyword = kw;
       _isSearching = true;
       _selectedSiteFilter = '';
       _chunks.clear();
+      _pendingFocusFirstResult = focusFirstResultOnArrive;
+      if (!isInitials) {
+        _suggestions = const [];
+        _isSuggesting = false;
+        _lastSuggestQuery = '';
+      }
     });
+
+    if (isInitials && _lastSuggestQuery != kw.toLowerCase()) {
+      _fetchSuggestions(kw);
+    }
 
     _searchSub = widget.sourceManager.searchStream(kw).listen(
       (chunk) {
@@ -94,6 +182,10 @@ class _SearchPageState extends State<SearchPage> {
           return;
         }
         if (chunk.items.isNotEmpty) {
+          final shouldFocusFirst = _pendingFocusFirstResult;
+          if (shouldFocusFirst) {
+            _pendingFocusFirstResult = false;
+          }
           setState(() {
             _chunks.add(chunk);
             final sorted = SourceManager.sortSearchChunks(
@@ -104,6 +196,15 @@ class _SearchPageState extends State<SearchPage> {
               ..clear()
               ..addAll(sorted);
           });
+          if (shouldFocusFirst) {
+            WidgetsBinding.instance.addPostFrameCallback((_) {
+              if (!mounted) return;
+              if (_firstResultFocusNode.canRequestFocus &&
+                  _firstResultFocusNode.context != null) {
+                _firstResultFocusNode.requestFocus();
+              }
+            });
+          }
         }
       },
       onDone: () {
@@ -172,8 +273,14 @@ class _SearchPageState extends State<SearchPage> {
                     suffixIcon: _controller.text.isNotEmpty
                         ? IconButton(
                             onPressed: () {
+                              _suggestDebounce?.cancel();
+                              _suggestSeq++;
                               _controller.clear();
-                              setState(() {});
+                              setState(() {
+                                _suggestions = const [];
+                                _isSuggesting = false;
+                                _lastSuggestQuery = '';
+                              });
                             },
                             icon: const Icon(
                               Icons.close_rounded,
@@ -183,7 +290,7 @@ class _SearchPageState extends State<SearchPage> {
                           )
                         : null,
                   ),
-                  onChanged: (_) => setState(() {}),
+                  onChanged: _onSearchTextChanged,
                 ),
               ),
               const SizedBox(width: 10),
@@ -193,6 +300,74 @@ class _SearchPageState extends State<SearchPage> {
               ),
             ],
           ),
+
+          // Pinyin-initial live suggestions
+          if (_isSuggesting || _suggestions.isNotEmpty) ...[
+            const SizedBox(height: 10),
+            Row(
+              children: [
+                const Icon(
+                  Icons.auto_awesome_rounded,
+                  size: 14,
+                  color: CupoColors.gold,
+                ),
+                const SizedBox(width: 6),
+                Text(
+                  _activeKeyword.isNotEmpty &&
+                          PinyinSuggestService.isPinyinInitialQuery(
+                            _activeKeyword,
+                          )
+                      ? '猜你想搜（点选中文片名直搜）'
+                      : '拼音首字母联想',
+                  style: const TextStyle(
+                    color: CupoColors.textSecondary,
+                    fontSize: 12,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+                if (_isSuggesting) ...[
+                  const SizedBox(width: 8),
+                  const SizedBox(
+                    width: 11,
+                    height: 11,
+                    child: CircularProgressIndicator(
+                      strokeWidth: 1.6,
+                      color: CupoColors.gold,
+                    ),
+                  ),
+                ],
+              ],
+            ),
+            if (_suggestions.isNotEmpty) ...[
+              const SizedBox(height: 8),
+              Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                children: [
+                  for (final title in _suggestions)
+                    CupoFocusPill(
+                      key: ValueKey('search_suggest_$title'),
+                      label: title,
+                      selected: false,
+                      autoSelectOnFocus: false,
+                      fontSize: 12.5,
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 12,
+                        vertical: 7,
+                      ),
+                      borderRadius: 10,
+                      backgroundColor: CupoColors.surfaceElevated,
+                      leading: const Icon(
+                        Icons.movie_filter_rounded,
+                        size: 13,
+                        color: CupoColors.gold,
+                      ),
+                      onSelect: () => _selectSuggestion(title),
+                    ),
+                ],
+              ),
+            ],
+          ],
 
           // Search history pills
           if (history.isNotEmpty) ...[
@@ -379,6 +554,7 @@ class _SearchPageState extends State<SearchPage> {
                         itemBuilder: (_, idx) {
                           final item = results[idx];
                           return PosterCard(
+                            focusNode: idx == 0 ? _firstResultFocusNode : null,
                             title: item.title,
                             posterUrl: item.posterUrl,
                             remarks: item.remarks,

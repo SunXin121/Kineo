@@ -24,6 +24,7 @@ class PosterCard extends StatefulWidget {
     this.onHighlight,
     this.onLongPress,
     this.width,
+    this.focusNode,
   });
 
   final String title;
@@ -37,6 +38,7 @@ class PosterCard extends StatefulWidget {
   final VoidCallback? onHighlight;
   final VoidCallback? onLongPress;
   final double? width;
+  final FocusNode? focusNode;
 
   @override
   State<PosterCard> createState() => _PosterCardState();
@@ -68,6 +70,7 @@ class _PosterCardState extends State<PosterCard> {
     final hasProgress = widget.progress != null && widget.progress! > 0;
 
     return Focus(
+      focusNode: widget.focusNode,
       onFocusChange: _setFocused,
       onKeyEvent: (_, event) {
         if (event is KeyDownEvent &&

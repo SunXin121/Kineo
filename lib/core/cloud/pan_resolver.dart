@@ -292,6 +292,7 @@ class PanResolver {
     required Map<String, String> headers,
     required String qualityLabel,
     required bool useLocalProxy,
+    String? fileName,
   }) async {
     if (!useLocalProxy || LocalStreamProxy.isPlaylistUrl(url)) {
       return PreparedPlaybackStream(
@@ -305,6 +306,7 @@ class PanResolver {
       final proxyUri = await streamProxy.registerStream(
         upstreamUrl: url,
         headers: headers,
+        fileName: fileName,
       );
       final token = LocalStreamProxy.tokenFromUrl(proxyUri.toString());
       return PreparedPlaybackStream(

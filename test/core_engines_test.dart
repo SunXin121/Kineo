@@ -17,9 +17,11 @@ import 'package:cupo_x/core/sources/douban_discovery_engine.dart';
 import 'package:cupo_x/core/sources/lan_push_server.dart';
 import 'package:cupo_x/core/sources/live_engine.dart';
 import 'package:cupo_x/core/sources/pan_site_engine.dart';
+import 'package:cupo_x/core/sources/pinyin_suggest_service.dart';
 import 'package:cupo_x/core/sources/source_manager.dart';
 import 'package:cupo_x/core/sources/subscription_loader.dart';
 import 'package:cupo_x/core/storage/storage_service.dart';
+import 'package:cupo_x/core/utils/http_client.dart' as cupo_http;
 import 'package:cupo_x/core/utils/json_comment_stripper.dart';
 import 'package:cupo_x/core/utils/title_cleaner.dart';
 import 'package:dio/dio.dart';
@@ -1118,7 +1120,7 @@ CCTV-1,https://live.example.net/c1_a.m3u8
             'bytes $start-$end/$totalSize',
           );
           res.headers.set(HttpHeaders.contentLengthHeader, '$sliceLen');
-          if (start == 0 && end == 0) {
+          if (start == 0) {
             res.headers.add(
               HttpHeaders.setCookieHeader,
               '__puus=refreshed_tok; Path=/; HttpOnly',
@@ -1276,6 +1278,149 @@ CCTV-1,https://live.example.net/c1_a.m3u8
         expect(preparedHls.proxyToken, isNull);
       },
     );
+
+    test(
+      'strips 8-byte PNG camouflage header from MKV/MP4, handles dual concurrent header+EOF probes, and rejects 403 JSON without polluting stream',
+      () async {
+        // Build a synthetic Matroska payload disguised with an 8-byte PNG header
+        // (matching real Quark 4K anti-censorship files like `02.mp4` with format_type=image/png).
+        const fakePngPrefix = <int>[
+          0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
+        ];
+        final ebmlHeader = <int>[
+          0x1A, 0x45, 0xDF, 0xA3, 0xA3, 0x42, 0x86, 0x81,
+          0x01, 0x42, 0xF7, 0x81, 0x01, 0x42, 0xF2, 0x81,
+          0x04, 0x42, 0xF3, 0x81, 0x08, 0x42, 0x82, 0x88,
+          ...utf8.encode('matroska'),
+        ];
+
+        const cleanSize = 512 * 1024;
+        final cleanVideo = Uint8List(cleanSize);
+        for (var i = 0; i < cleanSize; i++) {
+          cleanVideo[i] = (i * 19 + (i >> 7) * 13) & 0xFF;
+        }
+        cleanVideo.setRange(0, ebmlHeader.length, ebmlHeader);
+
+        final disguisedFile = Uint8List(fakePngPrefix.length + cleanSize);
+        disguisedFile.setRange(0, fakePngPrefix.length, fakePngPrefix);
+        disguisedFile.setRange(fakePngPrefix.length, disguisedFile.length, cleanVideo);
+
+        // Also verify static detector on PNG-camouflaged MP4 (`ftypisom`)
+        final fakeMp4Sample = Uint8List(64);
+        fakeMp4Sample.setRange(0, 8, fakePngPrefix);
+        fakeMp4Sample.setRange(8, 24, [
+          0x00, 0x00, 0x00, 0x20, // boxSize = 32
+          0x66, 0x74, 0x79, 0x70, // ftyp
+          0x69, 0x73, 0x6F, 0x6D, // isom
+          0x00, 0x00, 0x02, 0x00,
+        ]);
+        final mp4Detect = LocalStreamProxy.detectCamouflageHeader(fakeMp4Sample);
+        expect(mp4Detect.headerOffset, 8);
+        expect(mp4Detect.contentType, 'video/mp4');
+
+        // Simulate an upstream that injects transient 403 JSON on the first chunk request
+        // for offset >= 65536 to ensure proxy backs off concurrency and NEVER feeds JSON bytes.
+        var injected403Once = false;
+        final upstream = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+        addTearDown(() => upstream.close(force: true));
+
+        upstream.listen((req) async {
+          final res = req.response;
+          res.bufferOutput = false;
+          final range = req.headers.value(HttpHeaders.rangeHeader) ?? '';
+          final m = RegExp(r'bytes=(\d+)-(\d*)').firstMatch(range);
+          final start = m != null ? int.parse(m.group(1)!) : 0;
+          final end = (m != null && (m.group(2) ?? '').isNotEmpty)
+              ? int.parse(m.group(2)!).clamp(start, disguisedFile.length - 1)
+              : disguisedFile.length - 1;
+
+          if (start >= 65536 && !injected403Once) {
+            injected403Once = true;
+            res.statusCode = HttpStatus.forbidden;
+            res.headers.contentType = ContentType.json;
+            res.write('{"status":403,"message":"rate limited"}');
+            await res.close();
+            return;
+          }
+
+          res.statusCode = HttpStatus.partialContent;
+          res.headers.set(HttpHeaders.contentTypeHeader, 'image/png');
+          res.headers.set(HttpHeaders.acceptRangesHeader, 'bytes');
+          res.headers.set(
+            HttpHeaders.contentRangeHeader,
+            'bytes $start-$end/${disguisedFile.length}',
+          );
+          res.headers.set(HttpHeaders.contentLengthHeader, '${end - start + 1}');
+          res.add(Uint8List.sublistView(disguisedFile, start, end + 1));
+          await res.flush();
+          await res.close();
+        });
+
+        final proxy = LocalStreamProxy(
+          firstChunkSize: 64 * 1024,
+          chunkSize: 64 * 1024,
+          maxConcurrency: 8,
+          maxBufferedChunks: 6,
+          maxMemoryBytes: 1024 * 1024,
+          probeReadBytes: 4096,
+        );
+        addTearDown(proxy.dispose);
+
+        final proxyUri = await proxy.registerStream(
+          upstreamUrl: 'http://127.0.0.1:${upstream.port}/02.mp4',
+          headers: const {},
+          fileName: '02.mp4',
+        );
+        // Preserves file extension in proxy URL
+        expect(proxyUri.path, endsWith('/media.mp4'));
+
+        final client = HttpClient()..autoUncompress = false;
+        addTearDown(() => client.close(force: true));
+
+        // 1. HEAD reports stripped virtual size & corrected video/x-matroska MIME
+        final headReq = await client.headUrl(proxyUri);
+        final headRes = await headReq.close();
+        await headRes.drain<void>();
+        expect(headRes.statusCode, HttpStatus.ok);
+        expect(headRes.contentLength, cleanSize);
+        expect(
+          headRes.headers.value(HttpHeaders.contentTypeHeader),
+          'video/x-matroska',
+        );
+
+        // 2. Concurrent dual Range probes (header from 0- + EOF Cues near end) do NOT clobber each other
+        const eofStart = cleanSize - 96 * 1024;
+        Future<Uint8List> fetchRange(String? rangeHeader, int expectedStatus) async {
+          final r = await client.getUrl(proxyUri);
+          if (rangeHeader != null) {
+            r.headers.set(HttpHeaders.rangeHeader, rangeHeader);
+          }
+          final resp = await r.close();
+          expect(resp.statusCode, expectedStatus);
+          final b = BytesBuilder(copy: false);
+          await for (final c in resp) {
+            b.add(c);
+          }
+          return b.takeBytes();
+        }
+
+        final results = await Future.wait([
+          fetchRange(null, HttpStatus.ok), // Full 200 OK stream starting at byte 0
+          fetchRange('bytes=$eofStart-', HttpStatus.partialContent), // Concurrent EOF probe
+        ]);
+
+        final fullStream = results[0];
+        final eofSlice = results[1];
+        expect(injected403Once, isTrue);
+        expect(fullStream.length, cleanSize);
+        expect(fullStream, orderedEquals(cleanVideo));
+        expect(eofSlice.length, cleanSize - eofStart);
+        expect(
+          eofSlice,
+          orderedEquals(Uint8List.sublistView(cleanVideo, eofStart, cleanSize)),
+        );
+      },
+    );
   });
 
   group('LanPushServer', () {
@@ -1415,4 +1560,135 @@ CCTV-1,https://live.example.net/c1_a.m3u8
       );
     });
   });
+
+  group('PinyinSuggestService', () {
+    test('detects pure alphanumeric queries and converts Chinese titles to initials', () {
+      expect(PinyinSuggestService.isPinyinInitialQuery('QYN'), isTrue);
+      expect(PinyinSuggestService.isPinyinInitialQuery('shwj'), isTrue);
+      expect(PinyinSuggestService.isPinyinInitialQuery('LLDQ2'), isTrue);
+      expect(PinyinSuggestService.isPinyinInitialQuery('q'), isFalse);
+      expect(PinyinSuggestService.isPinyinInitialQuery(''), isFalse);
+      expect(PinyinSuggestService.isPinyinInitialQuery('庆余年'), isFalse);
+      expect(PinyinSuggestService.isPinyinInitialQuery('q yn'), isFalse);
+
+      expect(PinyinSuggestService.toInitials('庆余年'), 'qyn');
+      expect(PinyinSuggestService.toInitials('庆余年第二季'), 'qyndej');
+      expect(PinyinSuggestService.toInitials('生化危机'), 'shwj');
+      expect(PinyinSuggestService.toInitials('流浪地球2'), 'lldq2');
+      expect(PinyinSuggestService.toInitials('狂飙'), 'kb');
+      expect(PinyinSuggestService.toInitials('唐朝诡事录'), 'tcgsl');
+      expect(PinyinSuggestService.matchesInitials('唐朝诡事录', 'tcgsl'), isTrue);
+      expect(PinyinSuggestService.matchesInitials('重庆森林', 'zqsl'), isTrue);
+      expect(PinyinSuggestService.matchesInitials('重庆森林', 'cqsl'), isTrue);
+    });
+
+    test('parses iQiyi and Bilibili suggest JSON and filters SEO noise', () {
+      final iqiyiPayload = {
+        'code': 'A00000',
+        'data': [
+          {'name': '庆余年', 'is_known_query': true},
+          {'name': '庆余年第3季免费全集', 'is_known_query': false},
+          {'name': '庆余年演员表', 'is_known_query': false},
+          {'name': '庆余年第二季', 'is_known_query': true},
+          {'name': 'qyn', 'is_known_query': false},
+          {'name': '庆余年', 'is_known_query': true},
+        ],
+      };
+      expect(
+        PinyinSuggestService.parseIqiyiSuggest(iqiyiPayload, query: 'qyn'),
+        ['庆余年', '庆余年第二季'],
+      );
+
+      final biliPayload = {
+        'code': 0,
+        'result': {
+          'tag': [
+            {'value': '全能奶爸', 'name': '全能奶爸'},
+            {'value': '庆余年第一季', 'name': '庆余年第一季'},
+            {'value': '庆余年第二季', 'name': '庆余年第二季'},
+            {'value': '庆余年在线观看', 'name': '庆余年在线观看'},
+          ],
+        },
+      };
+      expect(
+        PinyinSuggestService.parseBilibiliSuggest(biliPayload, query: 'qyn'),
+        ['庆余年第一季', '庆余年第二季', '全能奶爸'],
+      );
+
+      // Malformed / empty payloads never throw.
+      expect(PinyinSuggestService.parseIqiyiSuggest(null), isEmpty);
+      expect(PinyinSuggestService.parseIqiyiSuggest({'code': 'E0001'}), isEmpty);
+      expect(PinyinSuggestService.parseIqiyiSuggest({'data': 'bad'}), isEmpty);
+      expect(PinyinSuggestService.parseBilibiliSuggest(null), isEmpty);
+      expect(PinyinSuggestService.parseBilibiliSuggest({'result': []}), isEmpty);
+    });
+
+    test('merges local catalog matches with online endpoints and degrades cleanly on failure', () async {
+      final offlineHttp = _FakeSuggestHttpClient(throwOnGet: true);
+      final offlineService = PinyinSuggestService(httpClient: offlineHttp);
+
+      final offlineResults = await offlineService.suggest(
+        'QYN',
+        localTitles: const ['庆余年第三季', '流浪地球2'],
+      );
+      expect(offlineResults, contains('庆余年第三季'));
+      expect(offlineResults, contains('庆余年'));
+
+      final onlineHttp = _FakeSuggestHttpClient(
+        iqiyiResponse: {
+          'code': 'A00000',
+          'data': [
+            {'name': '生化危机', 'is_known_query': true},
+            {'name': '生化危机2：启示录', 'is_known_query': true},
+          ],
+        },
+        biliResponse: {
+          'code': 0,
+          'result': {
+            'tag': [
+              {'value': '生化危机4'},
+            ],
+          },
+        },
+      );
+      final onlineService = PinyinSuggestService(httpClient: onlineHttp);
+      final onlineResults = await onlineService.suggest('SHWJ');
+      expect(onlineResults, containsAllInOrder(['生化危机', '生化危机2：启示录', '生化危机4']));
+
+      // Non-initial query short-circuits without hitting network.
+      expect(await onlineService.suggest('庆余年'), isEmpty);
+    });
+  });
+}
+
+class _FakeSuggestHttpClient extends cupo_http.HttpClient {
+  _FakeSuggestHttpClient({
+    this.iqiyiResponse,
+    this.biliResponse,
+    this.throwOnGet = false,
+  });
+
+  final dynamic iqiyiResponse;
+  final dynamic biliResponse;
+  final bool throwOnGet;
+
+  @override
+  Future<dynamic> getJson(
+    String url, {
+    Map<String, dynamic>? queryParameters,
+    Map<String, String>? headers,
+    bool mobileUa = false,
+    bool allowComments = false,
+    Duration? receiveTimeout,
+  }) async {
+    if (throwOnGet) {
+      throw DioException(
+        requestOptions: RequestOptions(path: url),
+        type: DioExceptionType.connectionTimeout,
+      );
+    }
+    if (url.contains('iqiyi.com')) return iqiyiResponse;
+    if (url.contains('bilibili.com')) return biliResponse;
+    return null;
+  }
 }

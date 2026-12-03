@@ -3,12 +3,16 @@ import 'dart:io';
 import 'package:cupo_x/core/models/playback_models.dart';
 import 'package:cupo_x/core/models/site_config.dart';
 import 'package:cupo_x/core/models/vod_item.dart';
+import 'package:cupo_x/core/sources/cms_source_engine.dart';
 import 'package:cupo_x/core/sources/douban_discovery_engine.dart';
+import 'package:cupo_x/core/sources/pinyin_suggest_service.dart';
 import 'package:cupo_x/core/sources/source_manager.dart';
 import 'package:cupo_x/core/storage/storage_service.dart';
+import 'package:cupo_x/core/utils/http_client.dart';
 import 'package:cupo_x/core/utils/title_cleaner.dart';
 import 'package:cupo_x/main.dart';
 import 'package:cupo_x/ui/pages/browse_page.dart';
+import 'package:cupo_x/ui/pages/search_page.dart';
 import 'package:cupo_x/ui/shell/cupo_shell.dart';
 import 'package:cupo_x/ui/theme/cupo_theme.dart';
 import 'package:cupo_x/ui/widgets/poster_card.dart';
@@ -145,7 +149,7 @@ void main() {
     expect(find.text('TV / 快捷操作'), findsOneWidget);
     expect(find.text('站源与订阅'), findsOneWidget);
     expect(find.text('夸克 / UC 4K 原画绑定'), findsOneWidget);
-    expect(find.text('CupO-X v1.0.4 · 跨平台原生 4K 影院'), findsOneWidget);
+    expect(find.text('CupO-X v1.0.5 · 跨平台原生 4K 影院'), findsOneWidget);
   });
 
   testWidgets('CupoXApp renders mobile bottom bar on narrow screen',
@@ -617,4 +621,118 @@ void main() {
       isFalse,
     );
   });
+
+  testWidgets(
+      'SearchPage debounces Pinyin initials, triggers Chinese search on select, and focuses first result',
+      (WidgetTester tester) async {
+    SharedPreferences.setMockInitialValues({});
+    final tempDir = Directory.systemTemp.createTempSync('cupox_search_test_');
+    addTearDown(() => tempDir.deleteSync(recursive: true));
+
+    final storage = StorageService(supportDirectory: tempDir);
+    await storage.init();
+    await storage.saveSites(const [
+      SiteConfig(
+        key: 'mock_cms',
+        name: '极速影院',
+        type: SiteType.cmsJson,
+        apiUrl: 'https://example.invalid/api.php/provide/vod/',
+      ),
+    ]);
+
+    final manager = SourceManager(
+      storage: storage,
+      cmsEngine: _MockSuggestSearchCmsEngine(),
+      pinyinSuggestService: _MockPinyinSuggestService(),
+    );
+    await manager.init();
+
+    tester.view.physicalSize = const Size(1280, 800);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: CupoTheme.build(),
+        home: Scaffold(
+          body: SearchPage(
+            sourceManager: manager,
+            onOpenDetail: (_) {},
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+
+    // Activate CupoTvTextField and type pure Pinyin initials `QYN`.
+    await tester.tap(find.byType(CupoTvTextField));
+    await tester.pump();
+    await tester.enterText(find.byType(TextField), 'QYN');
+    await tester.pump(const Duration(milliseconds: 250));
+    await tester.pump();
+
+    expect(find.byKey(const ValueKey('search_suggest_庆余年')), findsOneWidget);
+    expect(
+      find.byKey(const ValueKey('search_suggest_庆余年第二季')),
+      findsOneWidget,
+    );
+
+    // Direct search while keeping initials still retains suggestion strip.
+    await tester.tap(find.text('搜索'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 50));
+    expect(find.byKey(const ValueKey('search_suggest_庆余年')), findsOneWidget);
+
+    // Selecting suggestion pill runs Chinese search & focuses first result card.
+    await tester.tap(find.byKey(const ValueKey('search_suggest_庆余年')));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 100));
+
+    expect(find.text('庆余年'), findsWidgets);
+    final firstPoster = find.byType(PosterCard).first;
+    expect(firstPoster, findsOneWidget);
+    final firstFocus = Focus.of(tester.element(firstPoster), scopeOk: true);
+    expect(firstFocus.hasFocus, isTrue);
+    expect(tester.takeException(), isNull);
+  });
+}
+
+class _MockSuggestSearchCmsEngine extends CmsSourceEngine {
+  _MockSuggestSearchCmsEngine() : super(httpClient: HttpClient());
+
+  @override
+  Future<List<VodItem>> search(
+    SiteConfig site,
+    String keyword, {
+    int page = 1,
+  }) async {
+    if (keyword == '庆余年') {
+      return [
+        VodItem(
+          id: '1001',
+          siteKey: site.key,
+          siteName: site.name,
+          title: '庆余年',
+          remarks: '4K',
+          score: '8.0',
+        ),
+      ];
+    }
+    return const [];
+  }
+}
+
+class _MockPinyinSuggestService extends PinyinSuggestService {
+  @override
+  Future<List<String>> suggest(
+    String query, {
+    Iterable<String> localTitles = const [],
+    int limit = 8,
+  }) async {
+    if (query.trim().toLowerCase() == 'qyn') {
+      return const ['庆余年', '庆余年第二季'];
+    }
+    return const [];
+  }
 }

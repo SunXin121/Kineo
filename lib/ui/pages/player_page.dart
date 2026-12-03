@@ -93,6 +93,9 @@ class _PlayerPageState extends State<PlayerPage> {
   int _selectedVariantIndex = 0;
   String? _activeProxyToken;
   bool _isProxyAccelerated = false;
+  bool _hasReceivedValidPlayback = false;
+  bool _retriedDirectWithoutProxy = false;
+  int _autoFallbackStep = 0;
 
   // Live state
   late int _liveGroupIndex;
@@ -271,6 +274,9 @@ class _PlayerPageState extends State<PlayerPage> {
     _subs.add(
       _player.stream.position.listen((pos) {
         if (!mounted) return;
+        if (pos.inMilliseconds > 500) {
+          _hasReceivedValidPlayback = true;
+        }
         if (!_isDraggingSlider) {
           setState(() => _position = pos);
         }
@@ -279,6 +285,9 @@ class _PlayerPageState extends State<PlayerPage> {
     _subs.add(
       _player.stream.duration.listen((dur) {
         if (!mounted) return;
+        if (dur.inMilliseconds > 0) {
+          _hasReceivedValidPlayback = true;
+        }
         setState(() => _duration = dur);
         if (_pendingSeekMs > 0 && dur.inMilliseconds > 0) {
           final seekMs = _pendingSeekMs;
@@ -308,12 +317,68 @@ class _PlayerPageState extends State<PlayerPage> {
     _subs.add(
       _player.stream.error.listen((err) {
         if (!mounted || err.trim().isEmpty) return;
+        if (_tryAutoFallbackOnError(err)) {
+          return;
+        }
         setState(() {
           _errorMessage = '播放异常：$err';
           _showOsd = true;
         });
       }),
     );
+  }
+
+  /// Automatic resilience on startup / format errors:
+  /// 1. If currently routed through [LocalStreamProxy], silently retry the same
+  ///    variant directly (`upstreamUrl` + `upstreamHeaders`) once.
+  /// 2. If direct playback also fails and a fallback quality variant exists
+  ///    (e.g. `4K 流畅` / `2K` / `超清` HLS), switch automatically with a light HUD hint.
+  bool _tryAutoFallbackOnError(String err) {
+    if (widget.isLiveMode || _isResolving || _variants.isEmpty) return false;
+    final lower = err.toLowerCase();
+    final isFormatOrStartupFailure =
+        lower.contains('failed to recognize file format') ||
+            lower.contains('could not open') ||
+            lower.contains('error loading') ||
+            !_hasReceivedValidPlayback;
+    if (!isFormatOrStartupFailure) return false;
+
+    // Stage 1: silently bypass LocalStreamProxy and retry direct upstream once.
+    if (_isProxyAccelerated &&
+        !_retriedDirectWithoutProxy &&
+        _autoFallbackStep == 0) {
+      _retriedDirectWithoutProxy = true;
+      _autoFallbackStep = 1;
+      unawaited(
+        _openVariantAt(
+          _selectedVariantIndex,
+          preservePosition: false,
+          forceBypassProxy: true,
+          isAutoFallback: true,
+        ),
+      );
+      return true;
+    }
+
+    // Stage 2: switch to next available transcoded/alternate quality variant.
+    if (_autoFallbackStep < 2) {
+      final nextIdx = _selectedVariantIndex + 1;
+      if (nextIdx < _variants.length) {
+        _autoFallbackStep = 2;
+        _showHudHint('原画格式兼容异常，已自动切换流畅线路');
+        unawaited(
+          _openVariantAt(
+            nextIdx,
+            preservePosition: false,
+            forceBypassProxy: true,
+            isAutoFallback: true,
+          ),
+        );
+        return true;
+      }
+    }
+
+    return false;
   }
 
   void _enterImmersiveIfMobile() {
@@ -450,6 +515,9 @@ class _PlayerPageState extends State<PlayerPage> {
       _needsCloudAuth = false;
       _variants = const [];
       _selectedVariantIndex = 0;
+      _hasReceivedValidPlayback = false;
+      _retriedDirectWithoutProxy = false;
+      _autoFallbackStep = 0;
       _bufferedPosition = Duration.zero;
       _bufferingPercent = 0;
       _resolvingHint = ep.isPanLink ? '正在解析 4K 原画直链...' : '正在加载视频流...';
@@ -513,14 +581,24 @@ class _PlayerPageState extends State<PlayerPage> {
     int index, {
     int? seq,
     bool preservePosition = true,
+    bool forceBypassProxy = false,
+    bool isAutoFallback = false,
   }) async {
     if (index < 0 || index >= _variants.length) return;
     final activeSeq = seq ?? ++_loadSeq;
     final variant = _variants[index];
 
+    if (!isAutoFallback) {
+      _retriedDirectWithoutProxy = false;
+      _autoFallbackStep = 0;
+    }
+    _hasReceivedValidPlayback = false;
+
     if (preservePosition && _position.inMilliseconds > 2000) {
       _pendingSeekMs = _position.inMilliseconds;
     }
+
+    final shouldUseProxy = variant.useLocalProxy && !forceBypassProxy;
 
     setState(() {
       _selectedVariantIndex = index;
@@ -528,20 +606,28 @@ class _PlayerPageState extends State<PlayerPage> {
       _errorMessage = '';
       _bufferedPosition = Duration.zero;
       _bufferingPercent = 0;
-      _resolvingHint = variant.useLocalProxy
+      _resolvingHint = shouldUseProxy
           ? '正在启动 8 路并发缓冲 (${variant.label})...'
-          : '正在切换至 ${variant.label}...';
+          : (isAutoFallback
+              ? '正在自动兼容重连 (${variant.label})...'
+              : '正在切换至 ${variant.label}...');
       _qualityLabel = variant.label;
     });
 
     await _releaseActiveProxy();
+
+    final ep = _currentEpisode;
+    final epFileName = (ep != null && ep.panFileName.isNotEmpty)
+        ? ep.panFileName
+        : ep?.name;
 
     final prepared =
         await widget.sourceManager.panResolver.prepareStreamForPlayback(
       url: variant.url,
       headers: variant.headers,
       qualityLabel: variant.label,
-      useLocalProxy: variant.useLocalProxy,
+      useLocalProxy: shouldUseProxy,
+      fileName: epFileName,
     );
 
     if (!mounted || activeSeq != _loadSeq) {

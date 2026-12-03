@@ -15,6 +15,7 @@ import 'cms_source_engine.dart';
 import 'douban_discovery_engine.dart';
 import 'live_engine.dart';
 import 'pan_site_engine.dart';
+import 'pinyin_suggest_service.dart';
 import 'subscription_loader.dart';
 
 /// Unified application controller (`ChangeNotifier`) coordinating subscriptions,
@@ -32,6 +33,7 @@ class SourceManager extends ChangeNotifier {
     LiveEngine? liveEngine,
     MediaMetaService? mediaMetaService,
     DoubanDiscoveryEngine? doubanDiscoveryEngine,
+    PinyinSuggestService? pinyinSuggestService,
   }) : _http = httpClient ?? HttpClient() {
     _cmsEngine = cmsEngine ?? CmsSourceEngine(httpClient: _http);
     _panSiteEngine = panSiteEngine ?? PanSiteEngine(httpClient: _http);
@@ -43,6 +45,8 @@ class SourceManager extends ChangeNotifier {
         MediaMetaService(storage: storage, httpClient: _http);
     _doubanDiscovery =
         doubanDiscoveryEngine ?? DoubanDiscoveryEngine(httpClient: _http);
+    _pinyinSuggest =
+        pinyinSuggestService ?? PinyinSuggestService(httpClient: _http);
   }
 
   final StorageService storage;
@@ -54,6 +58,7 @@ class SourceManager extends ChangeNotifier {
   late final LiveEngine _liveEngine;
   late final MediaMetaService _mediaMetaService;
   late final DoubanDiscoveryEngine _doubanDiscovery;
+  late final PinyinSuggestService _pinyinSuggest;
 
   List<SiteConfig> _sites = const [];
   List<LiveSourceConfig> _liveSources = const [];
@@ -67,6 +72,7 @@ class SourceManager extends ChangeNotifier {
   LiveEngine get liveEngine => _liveEngine;
   MediaMetaService get mediaMetaService => _mediaMetaService;
   SubscriptionLoader get subscriptionLoader => _subscriptionLoader;
+  PinyinSuggestService get pinyinSuggest => _pinyinSuggest;
 
   List<SiteConfig> get sites => List<SiteConfig>.unmodifiable(_sites);
 
@@ -203,6 +209,36 @@ class SourceManager extends ChangeNotifier {
     _liveSources = updated;
     await storage.saveLiveSources(_liveSources);
     notifyListeners();
+  }
+
+  /// Suggests Chinese movie/TV titles for Pinyin-initial queries (e.g. `QYN`),
+  /// combining loaded Douban/site catalogs, history, favorites, and live
+  /// public suggest endpoints.
+  Future<List<String>> suggestTitles(String query, {int limit = 8}) async {
+    final candidates = <String>[
+      for (final item in _homeData.items) item.title,
+    ];
+    if (storage.isInitialized) {
+      for (final item in storage.getWatchHistory()) {
+        candidates.add(item.title);
+      }
+      for (final item in storage.getFavorites()) {
+        candidates.add(item.title);
+      }
+      candidates.addAll(storage.getSearchHistory());
+      final doubanSnap =
+          await storage.readHomeSnapshot(DoubanDiscoveryEngine.siteKey);
+      if (doubanSnap != null) {
+        for (final item in doubanSnap.items) {
+          candidates.add(item.title);
+        }
+      }
+    }
+    return _pinyinSuggest.suggest(
+      query,
+      localTitles: candidates,
+      limit: limit,
+    );
   }
 
   /// Convenience alias for [aggregateSearch].
