@@ -14,6 +14,7 @@ import 'package:cupo_x/core/models/vod_item.dart';
 import 'package:cupo_x/core/sources/cms_source_engine.dart';
 import 'package:cupo_x/core/sources/default_subscription_bootstrap.dart';
 import 'package:cupo_x/core/sources/douban_discovery_engine.dart';
+import 'package:cupo_x/core/sources/lan_push_server.dart';
 import 'package:cupo_x/core/sources/live_engine.dart';
 import 'package:cupo_x/core/sources/pan_site_engine.dart';
 import 'package:cupo_x/core/sources/source_manager.dart';
@@ -1275,5 +1276,143 @@ CCTV-1,https://live.example.net/c1_a.m3u8
         expect(preparedHls.proxyToken, isNull);
       },
     );
+  });
+
+  group('LanPushServer', () {
+    test('ranks private LAN IPv4 addresses ahead of virtual TUN and skips loopback/link-local', () {
+      expect(
+        LanPushServer.selectBestLanIpv4(const [
+          (interfaceName: 'lo0', address: '127.0.0.1'),
+          (interfaceName: 'en1', address: '169.254.12.34'),
+          (interfaceName: 'utun4', address: '198.18.0.1'),
+          (interfaceName: 'en0', address: '192.168.31.88'),
+          (interfaceName: 'bridge0', address: '10.0.0.1'),
+        ]),
+        '192.168.31.88',
+      );
+      expect(
+        LanPushServer.selectBestLanIpv4(const [
+          (interfaceName: 'utun3', address: '192.168.100.1'),
+          (interfaceName: 'wlan0', address: '10.10.1.5'),
+        ]),
+        '10.10.1.5',
+      );
+      expect(
+        LanPushServer.selectBestLanIpv4(const [
+          (interfaceName: 'eth0', address: '172.20.10.4'),
+        ]),
+        '172.20.10.4',
+      );
+      expect(LanPushServer.selectBestLanIpv4(const []), '127.0.0.1');
+    });
+
+    test('serves Chinese web UI, imports pushed JSON, rejects bad JSON with 400, and closes port on stop', () async {
+      SharedPreferences.setMockInitialValues({});
+      final tempDir = Directory.systemTemp.createTempSync('cupox_lan_push_');
+      addTearDown(() => tempDir.deleteSync(recursive: true));
+
+      final storage = StorageService(supportDirectory: tempDir);
+      await storage.init();
+      final manager = SourceManager(storage: storage);
+      await manager.init();
+
+      LanPushPayload? receivedPayload;
+      final server = LanPushServer(
+        preferredPort: 0,
+        onPush: (payload) async {
+          receivedPayload = payload;
+          return LanPushServer.applyPayloadToSourceManager(manager, payload);
+        },
+      );
+      addTearDown(server.stop);
+
+      final url = await server.start();
+      expect(server.isRunning, isTrue);
+      final port = server.port!;
+      expect(url, contains(':$port/'));
+
+      final client = HttpClient();
+      addTearDown(() => client.close(force: true));
+
+      // 1. GET / returns responsive Chinese push webpage
+      final getReq = await client.getUrl(Uri.parse('http://127.0.0.1:$port/'));
+      final getRes = await getReq.close();
+      final html = await utf8.decodeStream(getRes);
+      expect(getRes.statusCode, HttpStatus.ok);
+      expect(html, contains('CupO-'));
+      expect(html, contains('推送在线订阅 URL'));
+      expect(html, contains('/api/push'));
+
+      // 2. POST /api/push with full subscription JSON applies sites + lives
+      const sampleConfig = '''
+{
+  "sites": [
+    {
+      "key": "lan_cms",
+      "name": "局域网推送站",
+      "type": 1,
+      "api": "https://cms.example.com/api.php/provide/vod/"
+    }
+  ],
+  "lives": [
+    {
+      "name": "测试直播",
+      "url": "https://live.example.com/tv.m3u"
+    }
+  ]
+}
+''';
+      final postReq =
+          await client.postUrl(Uri.parse('http://127.0.0.1:$port/api/push'));
+      postReq.headers.contentType = ContentType.json;
+      postReq.write(
+        jsonEncode({
+          'type': 'subscription_json',
+          'value': sampleConfig,
+          'fileName': 'cupo_x_sources.json',
+        }),
+      );
+      final postRes = await postReq.close();
+      final postJson =
+          jsonDecode(await utf8.decodeStream(postRes)) as Map<String, dynamic>;
+      expect(postRes.statusCode, HttpStatus.ok);
+      expect(postJson['ok'], isTrue);
+      expect(postJson['siteCount'], 1);
+      expect(postJson['liveCount'], 1);
+      expect(receivedPayload?.type, LanPushType.subscriptionJson);
+      expect(manager.sites.map((s) => s.key).toList(), ['lan_cms']);
+      expect(manager.liveSources, hasLength(1));
+
+      // 3. POST /api/push with cookie/token saves cleanly
+      final cookieReq =
+          await client.postUrl(Uri.parse('http://127.0.0.1:$port/api/push'));
+      cookieReq.headers.contentType = ContentType.json;
+      cookieReq.write(
+        jsonEncode({'type': 'tmdb_token', 'value': 'demo_tmdb_key_123'}),
+      );
+      final cookieRes = await cookieReq.close();
+      await cookieRes.drain<void>();
+      expect(cookieRes.statusCode, HttpStatus.ok);
+      expect(storage.tmdbToken, 'demo_tmdb_key_123');
+
+      // 4. Malformed JSON returns 400
+      final badReq =
+          await client.postUrl(Uri.parse('http://127.0.0.1:$port/api/push'));
+      badReq.headers.contentType = ContentType.json;
+      badReq.write('{not valid json');
+      final badRes = await badReq.close();
+      final badJson =
+          jsonDecode(await utf8.decodeStream(badRes)) as Map<String, dynamic>;
+      expect(badRes.statusCode, HttpStatus.badRequest);
+      expect(badJson['ok'], isFalse);
+
+      // 5. stop() releases port immediately
+      await server.stop();
+      expect(server.isRunning, isFalse);
+      await expectLater(
+        () => Socket.connect('127.0.0.1', port, timeout: const Duration(seconds: 2)),
+        throwsA(isA<SocketException>()),
+      );
+    });
   });
 }

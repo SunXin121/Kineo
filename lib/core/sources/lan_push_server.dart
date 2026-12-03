@@ -1,0 +1,805 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+
+import 'source_manager.dart';
+
+/// Supported configuration payload types pushed from a phone browser over LAN.
+enum LanPushType {
+  subscriptionUrl,
+  subscriptionJson,
+  quarkCookie,
+  ucCookie,
+  tmdbToken;
+
+  String get wireName => switch (this) {
+        LanPushType.subscriptionUrl => 'subscription_url',
+        LanPushType.subscriptionJson => 'subscription_json',
+        LanPushType.quarkCookie => 'quark_cookie',
+        LanPushType.ucCookie => 'uc_cookie',
+        LanPushType.tmdbToken => 'tmdb_token',
+      };
+
+  static LanPushType? parse(String? raw) {
+    final normalized = (raw ?? '').trim().toLowerCase();
+    return switch (normalized) {
+      'subscription_url' || 'url' || 'sub_url' => LanPushType.subscriptionUrl,
+      'subscription_json' || 'json' || 'sub_json' =>
+        LanPushType.subscriptionJson,
+      'quark_cookie' || 'quark' => LanPushType.quarkCookie,
+      'uc_cookie' || 'uc' => LanPushType.ucCookie,
+      'tmdb_token' || 'tmdb' => LanPushType.tmdbToken,
+      _ => null,
+    };
+  }
+}
+
+class LanPushPayload {
+  const LanPushPayload({
+    required this.type,
+    required this.value,
+    this.fileName = '',
+  });
+
+  final LanPushType type;
+  final String value;
+  final String fileName;
+}
+
+class LanPushResult {
+  const LanPushResult({
+    required this.ok,
+    required this.message,
+    this.siteCount = 0,
+    this.liveCount = 0,
+    this.statusCode,
+  });
+
+  final bool ok;
+  final String message;
+  final int siteCount;
+  final int liveCount;
+  final int? statusCode;
+}
+
+typedef LanPushHandler = Future<LanPushResult> Function(LanPushPayload payload);
+
+/// Ephemeral pure-Dart `dart:io` LAN push server for zero-typing TV / desktop
+/// configuration via phone QR scan.
+///
+/// Listens on `0.0.0.0:9988` (falling back to an ephemeral port if occupied)
+/// ONLY while the QR modal is open, and strictly closes its socket on [stop].
+class LanPushServer {
+  LanPushServer({
+    required this.onPush,
+    this.preferredPort = defaultPort,
+    this.maxBodyBytes = defaultMaxBodyBytes,
+  });
+
+  static const int defaultPort = 9988;
+  static const int defaultMaxBodyBytes = 2 * 1024 * 1024; // 2 MB cap
+
+  final LanPushHandler onPush;
+  final int preferredPort;
+  final int maxBodyBytes;
+
+  HttpServer? _server;
+  String? _lanIp;
+
+  bool get isRunning => _server != null;
+  int? get port => _server?.port;
+  String? get lanIp => _lanIp;
+  String? get pushUrl {
+    final ip = _lanIp;
+    final p = _server?.port;
+    if (ip == null || p == null) return null;
+    return 'http://$ip:$p/';
+  }
+
+  /// Starts the LAN push HTTP server and returns the scannable `http://<ip>:<port>/` URL.
+  Future<String> start({int? portOverride}) async {
+    if (_server != null) {
+      return pushUrl!;
+    }
+
+    final targetPort = portOverride ?? preferredPort;
+    HttpServer server;
+    try {
+      server = await HttpServer.bind(InternetAddress.anyIPv4, targetPort);
+    } on SocketException {
+      server = await HttpServer.bind(InternetAddress.anyIPv4, 0);
+    }
+
+    _server = server;
+    _lanIp = await detectLocalLanIpv4();
+
+    server.listen(
+      (request) {
+        unawaited(_handleRequest(request));
+      },
+      onError: (_) {
+        // Ignore transient LAN client socket errors.
+      },
+    );
+
+    return pushUrl!;
+  }
+
+  /// Strictly closes the listening socket and releases the port immediately.
+  Future<void> stop() async {
+    final server = _server;
+    _server = null;
+    _lanIp = null;
+    if (server != null) {
+      try {
+        await server.close(force: true);
+      } catch (_) {
+        // Ignore shutdown races.
+      }
+    }
+  }
+
+  /// Applies a [LanPushPayload] directly against [SourceManager] and returns a
+  /// clear Chinese result suitable for both the TV/desktop UI and phone browser.
+  static Future<LanPushResult> applyPayloadToSourceManager(
+    SourceManager manager,
+    LanPushPayload payload,
+  ) async {
+    final value = payload.value.trim();
+    if (value.isEmpty) {
+      return const LanPushResult(
+        ok: false,
+        message: '推送内容不能为空',
+        statusCode: HttpStatus.badRequest,
+      );
+    }
+
+    switch (payload.type) {
+      case LanPushType.subscriptionUrl:
+        final uri = Uri.tryParse(value);
+        if (uri == null ||
+            (uri.scheme != 'http' && uri.scheme != 'https') ||
+            uri.host.isEmpty) {
+          return const LanPushResult(
+            ok: false,
+            message: '订阅链接必须是有效的 http:// 或 https:// 地址',
+            statusCode: HttpStatus.badRequest,
+          );
+        }
+        try {
+          final res = await manager.importSubscription(value);
+          if (res.sites.isEmpty && res.lives.isEmpty) {
+            return const LanPushResult(
+              ok: false,
+              message: '订阅解析完成，但未发现可用的跨平台站源或直播源',
+              statusCode: HttpStatus.badRequest,
+            );
+          }
+          if (res.sites.isNotEmpty) {
+            unawaited(manager.loadHome(forceRefresh: true));
+          }
+          return LanPushResult(
+            ok: true,
+            message: '已导入 ${res.sites.length} 个站源、${res.lives.length} 个直播源',
+            siteCount: res.sites.length,
+            liveCount: res.lives.length,
+          );
+        } catch (e) {
+          return LanPushResult(
+            ok: false,
+            message: '在线订阅拉取或解析失败：$e',
+            statusCode: HttpStatus.badRequest,
+          );
+        }
+
+      case LanPushType.subscriptionJson:
+        try {
+          final res = manager.subscriptionLoader.parseSubscriptionText(value);
+          if (res.sites.isEmpty && res.lives.isEmpty) {
+            return const LanPushResult(
+              ok: false,
+              message: 'JSON 内容中未找到有效的站源或直播源',
+              statusCode: HttpStatus.badRequest,
+            );
+          }
+          await manager.applySubscriptionResult(res);
+          if (res.sites.isNotEmpty) {
+            unawaited(manager.loadHome(forceRefresh: true));
+          }
+          return LanPushResult(
+            ok: true,
+            message: '已导入 ${res.sites.length} 个站源、${res.lives.length} 个直播源',
+            siteCount: res.sites.length,
+            liveCount: res.lives.length,
+          );
+        } catch (e) {
+          return LanPushResult(
+            ok: false,
+            message: 'JSON 解析失败，请检查格式是否正确：$e',
+            statusCode: HttpStatus.badRequest,
+          );
+        }
+
+      case LanPushType.quarkCookie:
+        await manager.storage.setQuarkCookie(value);
+        return const LanPushResult(
+          ok: true,
+          message: '夸克网盘 Cookie 已同步保存',
+        );
+
+      case LanPushType.ucCookie:
+        await manager.storage.setUcCookie(value);
+        return const LanPushResult(
+          ok: true,
+          message: 'UC 网盘 Cookie 已同步保存',
+        );
+
+      case LanPushType.tmdbToken:
+        await manager.storage.setTmdbToken(value);
+        return const LanPushResult(
+          ok: true,
+          message: 'TMDB Token 已同步保存',
+        );
+    }
+  }
+
+  /// Probes local network interfaces and selects the best private LAN IPv4
+  /// address (`192.168.*` > `10.*` > `172.16-31.*`), skipping loopback,
+  /// link-local (`169.254.*`), and deprioritizing virtual/TUN adapters.
+  static Future<String> detectLocalLanIpv4() async {
+    try {
+      final interfaces = await NetworkInterface.list(
+        type: InternetAddressType.IPv4,
+        includeLoopback: false,
+        includeLinkLocal: false,
+      );
+      return selectBestLanIpv4(
+        interfaces
+            .expand(
+              (iface) => iface.addresses.map(
+                (addr) => (interfaceName: iface.name, address: addr.address),
+              ),
+            )
+            .toList(),
+      );
+    } catch (_) {
+      return '127.0.0.1';
+    }
+  }
+
+  /// Pure selector exposed for deterministic testing of IPv4 ranking rules.
+  static String selectBestLanIpv4(
+    List<({String interfaceName, String address})> candidates,
+  ) {
+    String? bestIp;
+    var bestScore = -1;
+
+    for (final item in candidates) {
+      final ip = item.address.trim();
+      if (ip.isEmpty || ip.startsWith('127.') || ip.startsWith('169.254.')) {
+        continue;
+      }
+      final score = _scoreLanCandidate(item.interfaceName, ip);
+      if (score > bestScore) {
+        bestScore = score;
+        bestIp = ip;
+      }
+    }
+
+    return bestIp ?? '127.0.0.1';
+  }
+
+  static int _scoreLanCandidate(String ifaceName, String ip) {
+    final lowerName = ifaceName.toLowerCase();
+    final isVirtual = lowerName.startsWith('utun') ||
+        lowerName.startsWith('tun') ||
+        lowerName.startsWith('tap') ||
+        lowerName.startsWith('docker') ||
+        lowerName.startsWith('vmnet') ||
+        lowerName.startsWith('bridge') ||
+        lowerName.startsWith('awdl') ||
+        lowerName.startsWith('llw') ||
+        lowerName.startsWith('pdp_ip');
+
+    int base;
+    if (ip.startsWith('192.168.')) {
+      base = 300;
+    } else if (ip.startsWith('10.')) {
+      base = 240;
+    } else if (_isPrivate172(ip)) {
+      base = 200;
+    } else if (ip.startsWith('198.18.') || ip.startsWith('198.19.')) {
+      // Proxy TUN fake-IP range
+      base = 20;
+    } else {
+      base = 100;
+    }
+
+    if (isVirtual) {
+      base -= 120;
+    } else if (lowerName == 'en0' ||
+        lowerName == 'wlan0' ||
+        lowerName == 'eth0') {
+      base += 20;
+    }
+    return base;
+  }
+
+  static bool _isPrivate172(String ip) {
+    if (!ip.startsWith('172.')) return false;
+    final parts = ip.split('.');
+    if (parts.length != 4) return false;
+    final second = int.tryParse(parts[1]) ?? -1;
+    return second >= 16 && second <= 31;
+  }
+
+  // ---------------------------------------------------------------------------
+  // HTTP Handling
+  // ---------------------------------------------------------------------------
+
+  Future<void> _handleRequest(HttpRequest request) async {
+    final response = request.response;
+    response.headers.set('Cache-Control', 'no-store');
+
+    try {
+      final path = request.uri.path;
+      final method = request.method.toUpperCase();
+
+      if (method == 'GET' && (path == '/' || path == '/index.html')) {
+        response.statusCode = HttpStatus.ok;
+        response.headers.contentType = ContentType.html;
+        response.write(_pushWebHtml);
+        await response.close();
+        return;
+      }
+
+      if (method == 'POST' && path == '/api/push') {
+        await _handlePushApi(request);
+        return;
+      }
+
+      await _writeJson(
+        response,
+        HttpStatus.notFound,
+        const {'ok': false, 'message': '接口不存在'},
+      );
+    } catch (_) {
+      try {
+        await _writeJson(
+          response,
+          HttpStatus.internalServerError,
+          const {'ok': false, 'message': '本地推送服务处理异常'},
+        );
+      } catch (_) {
+        // Ignore broken client socket.
+      }
+    }
+  }
+
+  Future<void> _handlePushApi(HttpRequest request) async {
+    final response = request.response;
+
+    if (request.contentLength > maxBodyBytes) {
+      await _writeJson(
+        response,
+        HttpStatus.requestEntityTooLarge,
+        const {'ok': false, 'message': '推送内容超过 2 MB 上限'},
+      );
+      return;
+    }
+
+    final bytes = <int>[];
+    await for (final chunk in request) {
+      if (bytes.length + chunk.length > maxBodyBytes) {
+        await _writeJson(
+          response,
+          HttpStatus.requestEntityTooLarge,
+          const {'ok': false, 'message': '推送内容超过 2 MB 上限'},
+        );
+        return;
+      }
+      bytes.addAll(chunk);
+    }
+
+    final String rawBody;
+    try {
+      rawBody = utf8.decode(bytes);
+    } catch (_) {
+      await _writeJson(
+        response,
+        HttpStatus.badRequest,
+        const {'ok': false, 'message': '请求体不是有效的 UTF-8 文本'},
+      );
+      return;
+    }
+
+    final dynamic decoded;
+    try {
+      decoded = jsonDecode(rawBody);
+    } catch (_) {
+      await _writeJson(
+        response,
+        HttpStatus.badRequest,
+        const {'ok': false, 'message': '请求体不是合法的 JSON 格式'},
+      );
+      return;
+    }
+
+    if (decoded is! Map) {
+      await _writeJson(
+        response,
+        HttpStatus.badRequest,
+        const {'ok': false, 'message': '请求体必须为 JSON 对象'},
+      );
+      return;
+    }
+
+    final payload = _extractPayload(decoded);
+    if (payload == null) {
+      await _writeJson(
+        response,
+        HttpStatus.badRequest,
+        const {'ok': false, 'message': '缺少有效的推送类型 (type) 或内容 (value)'},
+      );
+      return;
+    }
+
+    final result = await onPush(payload);
+    final status =
+        result.statusCode ?? (result.ok ? HttpStatus.ok : HttpStatus.badRequest);
+    await _writeJson(response, status, {
+      'ok': result.ok,
+      'message': result.message,
+      'siteCount': result.siteCount,
+      'liveCount': result.liveCount,
+    });
+  }
+
+  static LanPushPayload? _extractPayload(Map<dynamic, dynamic> body) {
+    final explicitType = LanPushType.parse(body['type']?.toString());
+    if (explicitType != null) {
+      final rawVal = body['value'];
+      final val = rawVal is String
+          ? rawVal
+          : (rawVal != null ? jsonEncode(rawVal) : '');
+      if (val.trim().isEmpty) return null;
+      return LanPushPayload(
+        type: explicitType,
+        value: val,
+        fileName: (body['fileName'] ?? '').toString().trim(),
+      );
+    }
+
+    // Convenience fallback keys for manual curl/script pushes.
+    if (body['url'] is String && (body['url'] as String).trim().isNotEmpty) {
+      return LanPushPayload(
+        type: LanPushType.subscriptionUrl,
+        value: (body['url'] as String).trim(),
+      );
+    }
+    if (body['json'] != null) {
+      final val = body['json'] is String
+          ? (body['json'] as String)
+          : jsonEncode(body['json']);
+      if (val.trim().isNotEmpty) {
+        return LanPushPayload(type: LanPushType.subscriptionJson, value: val);
+      }
+    }
+    if (body['quarkCookie'] is String &&
+        (body['quarkCookie'] as String).trim().isNotEmpty) {
+      return LanPushPayload(
+        type: LanPushType.quarkCookie,
+        value: (body['quarkCookie'] as String).trim(),
+      );
+    }
+    if (body['ucCookie'] is String &&
+        (body['ucCookie'] as String).trim().isNotEmpty) {
+      return LanPushPayload(
+        type: LanPushType.ucCookie,
+        value: (body['ucCookie'] as String).trim(),
+      );
+    }
+    if (body['tmdbToken'] is String &&
+        (body['tmdbToken'] as String).trim().isNotEmpty) {
+      return LanPushPayload(
+        type: LanPushType.tmdbToken,
+        value: (body['tmdbToken'] as String).trim(),
+      );
+    }
+    return null;
+  }
+
+  static Future<void> _writeJson(
+    HttpResponse response,
+    int statusCode,
+    Map<String, Object?> data,
+  ) async {
+    response.statusCode = statusCode;
+    response.headers.contentType = ContentType.json;
+    response.write(jsonEncode(data));
+    await response.close();
+  }
+
+  // ---------------------------------------------------------------------------
+  // Embedded Dark Mobile-First Responsive Web UI (`GET /`)
+  // ---------------------------------------------------------------------------
+
+  static const String _pushWebHtml = r'''<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1" />
+<title>CupO-X 局域网扫码推送配置</title>
+<style>
+  :root {
+    --bg: #0A0B0E;
+    --card: #14171F;
+    --elev: #1C202B;
+    --line: rgba(255,255,255,0.09);
+    --text: #F5F6FA;
+    --muted: #9BA3B4;
+    --red: #E50914;
+    --red-hover: #F6121D;
+    --ok: #22C55E;
+    --err: #EF4444;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    min-height: 100vh;
+    background: radial-gradient(circle at top, #1A1D29 0%, var(--bg) 52%);
+    color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif;
+    padding: 20px 16px 40px;
+  }
+  .wrap { max-width: 560px; margin: 0 auto; }
+  .header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin-bottom: 18px;
+  }
+  .brand { font-size: 20px; font-weight: 800; letter-spacing: 0.4px; }
+  .brand span { color: var(--red); }
+  .badge {
+    font-size: 11px;
+    color: var(--muted);
+    background: var(--elev);
+    border: 1px solid var(--line);
+    padding: 4px 10px;
+    border-radius: 999px;
+  }
+  .tabs {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 8px;
+    margin-bottom: 14px;
+  }
+  .tab {
+    border: 1px solid var(--line);
+    background: var(--card);
+    color: var(--muted);
+    padding: 10px 8px;
+    border-radius: 12px;
+    font-size: 13px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: all .15s ease;
+  }
+  .tab.active {
+    background: var(--red);
+    border-color: var(--red);
+    color: #fff;
+  }
+  .card {
+    background: var(--card);
+    border: 1px solid var(--line);
+    border-radius: 16px;
+    padding: 18px;
+    box-shadow: 0 12px 32px rgba(0,0,0,0.35);
+  }
+  .panel { display: none; }
+  .panel.active { display: block; }
+  h2 { margin: 0 0 6px; font-size: 16px; }
+  p.desc { margin: 0 0 14px; font-size: 12.5px; color: var(--muted); line-height: 1.5; }
+  label { display: block; font-size: 12.5px; color: var(--muted); margin: 12px 0 6px; }
+  input[type="text"], textarea {
+    width: 100%;
+    background: var(--elev);
+    color: var(--text);
+    border: 1px solid var(--line);
+    border-radius: 11px;
+    padding: 11px 12px;
+    font-size: 13.5px;
+    outline: none;
+    font-family: inherit;
+  }
+  textarea { resize: vertical; min-height: 120px; line-height: 1.45; }
+  textarea.code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
+  input:focus, textarea:focus { border-color: var(--red); }
+  .file-row {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    margin-bottom: 10px;
+  }
+  .file-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 9px 14px;
+    border-radius: 10px;
+    background: var(--elev);
+    border: 1px solid var(--line);
+    color: var(--text);
+    font-size: 13px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+  .file-name { font-size: 12px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  button.primary {
+    width: 100%;
+    margin-top: 14px;
+    padding: 12px 16px;
+    border: 0;
+    border-radius: 11px;
+    background: var(--red);
+    color: #fff;
+    font-size: 14px;
+    font-weight: 700;
+    cursor: pointer;
+  }
+  button.primary:active { background: var(--red-hover); }
+  button.primary:disabled { opacity: 0.55; cursor: wait; }
+  .mini-group {
+    padding: 12px;
+    background: rgba(255,255,255,0.02);
+    border: 1px solid var(--line);
+    border-radius: 12px;
+    margin-bottom: 12px;
+  }
+  .mini-group:last-child { margin-bottom: 0; }
+  .status {
+    margin-top: 14px;
+    padding: 12px 14px;
+    border-radius: 12px;
+    font-size: 13px;
+    line-height: 1.5;
+    display: none;
+    border: 1px solid transparent;
+  }
+  .status.ok {
+    display: block;
+    background: rgba(34, 197, 94, 0.14);
+    border-color: rgba(34, 197, 94, 0.4);
+    color: #86EFAC;
+  }
+  .status.err {
+    display: block;
+    background: rgba(239, 68, 68, 0.14);
+    border-color: rgba(239, 68, 68, 0.4);
+    color: #FCA5A5;
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="header">
+    <div class="brand">CupO-<span>X</span> 局域网推送</div>
+    <div class="badge">同 Wi-Fi 直连 · 零云端中转</div>
+  </div>
+
+  <div class="tabs">
+    <button class="tab active" onclick="switchTab('url', this)">订阅链接</button>
+    <button class="tab" onclick="switchTab('json', this)">粘贴 / 传 JSON</button>
+    <button class="tab" onclick="switchTab('auth', this)">网盘 / TMDB</button>
+  </div>
+
+  <div class="card">
+    <div id="panel-url" class="panel active">
+      <h2>推送在线订阅 URL</h2>
+      <p class="desc">支持 TVBox JSON 订阅链接、单站 CMS 或网盘目录站地址，推送后设备自动导入并刷新首页。</p>
+      <label for="subUrl">订阅地址 (http / https)</label>
+      <input id="subUrl" type="text" placeholder="https://.../cupo_x_sources.json" autocomplete="off" />
+      <button class="primary" onclick="pushData('subscription_url', document.getElementById('subUrl').value, this)">一键推送订阅</button>
+    </div>
+
+    <div id="panel-json" class="panel">
+      <h2>粘贴 JSON 或上传本地 .json 文件</h2>
+      <p class="desc">可直接选择手机里的 <code>cupo_x_sources.json</code> 文件，或直接粘贴整段 JSON / Base64 订阅内容。</p>
+      <div class="file-row">
+        <label class="file-btn" style="margin:0;">
+          选择本地 .json 文件
+          <input id="jsonFile" type="file" accept=".json,.txt,application/json,text/plain" style="display:none;" onchange="loadJsonFile(this)" />
+        </label>
+        <span id="fileName" class="file-name">未选择文件</span>
+      </div>
+      <textarea id="jsonText" class="code" placeholder='{"sites": [...], "lives": [...]}'></textarea>
+      <button class="primary" onclick="pushData('subscription_json', document.getElementById('jsonText').value, this, currentFileName)">一键导入 JSON 配置</button>
+    </div>
+
+    <div id="panel-auth" class="panel">
+      <h2>零打字同步网盘 Cookie 与 TMDB</h2>
+      <p class="desc">适合电视端快速配置，所有凭据仅在当前局域网内直传到目标设备本地存储。</p>
+      <div class="mini-group">
+        <label style="margin-top:0;" for="quarkCookie">夸克网盘 Cookie</label>
+        <textarea id="quarkCookie" style="min-height:72px;" placeholder="粘贴完整夸克网页端 Cookie..."></textarea>
+        <button class="primary" style="margin-top:10px;" onclick="pushData('quark_cookie', document.getElementById('quarkCookie').value, this)">推送夸克 Cookie</button>
+      </div>
+      <div class="mini-group">
+        <label style="margin-top:0;" for="ucCookie">UC 网盘 Cookie</label>
+        <textarea id="ucCookie" style="min-height:72px;" placeholder="粘贴完整 UC 网盘 Cookie..."></textarea>
+        <button class="primary" style="margin-top:10px;" onclick="pushData('uc_cookie', document.getElementById('ucCookie').value, this)">推送 UC Cookie</button>
+      </div>
+      <div class="mini-group">
+        <label style="margin-top:0;" for="tmdbToken">TMDB API Key / Bearer Token</label>
+        <input id="tmdbToken" type="text" placeholder="可选 TMDB 刮削密钥..." autocomplete="off" />
+        <button class="primary" style="margin-top:10px;" onclick="pushData('tmdb_token', document.getElementById('tmdbToken').value, this)">推送 TMDB Token</button>
+      </div>
+    </div>
+
+    <div id="statusBox" class="status"></div>
+  </div>
+</div>
+
+<script>
+let currentFileName = '';
+function switchTab(id, btn) {
+  document.querySelectorAll('.tab').forEach(b => b.classList.remove('active'));
+  document.querySelectorAll('.panel').forEach(p => p.classList.remove('active'));
+  btn.classList.add('active');
+  document.getElementById('panel-' + id).classList.add('active');
+}
+function showStatus(ok, msg) {
+  const box = document.getElementById('statusBox');
+  box.className = 'status ' + (ok ? 'ok' : 'err');
+  box.textContent = msg;
+}
+function loadJsonFile(input) {
+  const file = input.files && input.files[0];
+  if (!file) return;
+  if (file.size > 2 * 1024 * 1024) {
+    showStatus(false, '文件超过 2 MB 上限，请精简后再上传');
+    return;
+  }
+  currentFileName = file.name || '';
+  document.getElementById('fileName').textContent = currentFileName;
+  const reader = new FileReader();
+  reader.onload = function(e) {
+    document.getElementById('jsonText').value = String(e.target.result || '');
+    showStatus(true, '已读取文件「' + currentFileName + '」，请点击下方按钮导入');
+  };
+  reader.onerror = function() {
+    showStatus(false, '读取本地文件失败');
+  };
+  reader.readAsText(file, 'utf-8');
+}
+async function pushData(type, value, btn, fileName) {
+  const trimmed = (value || '').trim();
+  if (!trimmed) {
+    showStatus(false, '请先填写或选择需要推送的内容');
+    return;
+  }
+  const origText = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = '推送中...';
+  try {
+    const res = await fetch('/api/push', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json; charset=utf-8' },
+      body: JSON.stringify({ type: type, value: trimmed, fileName: fileName || '' })
+    });
+    const data = await res.json().catch(() => ({ ok: false, message: '设备返回了非 JSON 响应' }));
+    showStatus(Boolean(res.ok && data.ok), data.message || (res.ok ? '推送成功' : '推送失败'));
+  } catch (err) {
+    showStatus(false, '无法连接到设备，请确认弹窗未关闭且手机与设备在同一 Wi-Fi：' + err);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = origText;
+  }
+}
+</script>
+</body>
+</html>
+''';
+}
