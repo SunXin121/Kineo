@@ -1,13 +1,114 @@
 import 'dart:io';
 
 import 'package:cupo_x/core/models/playback_models.dart';
+import 'package:cupo_x/core/models/site_config.dart';
+import 'package:cupo_x/core/models/vod_item.dart';
+import 'package:cupo_x/core/sources/douban_discovery_engine.dart';
 import 'package:cupo_x/core/sources/source_manager.dart';
 import 'package:cupo_x/core/storage/storage_service.dart';
+import 'package:cupo_x/core/utils/title_cleaner.dart';
 import 'package:cupo_x/main.dart';
+import 'package:cupo_x/ui/pages/browse_page.dart';
+import 'package:cupo_x/ui/shell/cupo_shell.dart';
+import 'package:cupo_x/ui/theme/cupo_theme.dart';
+import 'package:cupo_x/ui/widgets/poster_card.dart';
+import 'package:cupo_x/ui/widgets/tv_focusable.dart';
 import 'package:flutter/gestures.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+
+class _OfflineDoubanEngine extends DoubanDiscoveryEngine {
+  _OfflineDoubanEngine(this.items);
+
+  final List<VodItem> items;
+
+  @override
+  Future<List<VodItem>> fetchCategory(
+    String collectionId, {
+    int page = 1,
+    int pageSize = 20,
+  }) async {
+    if (page > 1) return const [];
+    return items
+        .map(
+          (e) => VodItem(
+            id: '${collectionId}_${e.id}',
+            siteKey: e.siteKey,
+            siteName: e.siteName,
+            title: '$collectionId-${e.title}',
+            remarks: e.remarks,
+            score: e.score,
+            year: e.year,
+          ),
+        )
+        .toList();
+  }
+}
+
+Future<({Directory tempDir, StorageService storage, SourceManager manager})>
+    _createSeededTvEnv(WidgetTester tester) async {
+  SharedPreferences.setMockInitialValues({});
+  final tempDir = Directory.systemTemp.createTempSync('cupox_tv_test_');
+
+  final result = await tester.runAsync(() async {
+    final storage = StorageService(supportDirectory: tempDir);
+    await storage.init();
+    await storage.setDoubanScrapeEnabled(false);
+
+    // Seed one playable site so tapping a Douban discovery card navigates
+    // directly into SearchPage instead of showing the "no sites" prompt dialog.
+    await storage.saveSites(const [
+      SiteConfig(
+        key: 'test_cms',
+        name: '测试极速站',
+        type: SiteType.cmsJson,
+        apiUrl: 'https://example.invalid/api.php/provide/vod/',
+      ),
+    ]);
+    await storage.setActiveSiteKey(DoubanDiscoveryEngine.siteKey);
+
+    final sampleItems = List<VodItem>.generate(
+      10,
+      (i) => VodItem(
+        id: 'db_$i',
+        siteKey: DoubanDiscoveryEngine.siteKey,
+        siteName: '豆瓣热播',
+        title: '豆瓣热片 ${i + 1}',
+        remarks: 'HD',
+        score: '8.${i % 9}',
+        year: '2025',
+      ),
+    );
+    await storage.writeHomeSnapshot(
+      DoubanDiscoveryEngine.siteKey,
+      HomePageData(
+        categories: const [
+          VodCategory(typeId: 'movie', typeName: '热播电影'),
+          VodCategory(typeId: 'tv', typeName: '热播剧集'),
+          VodCategory(typeId: 'anime', typeName: '热门动漫'),
+        ],
+        items: sampleItems,
+      ),
+    );
+
+    final manager = SourceManager(
+      storage: storage,
+      doubanDiscoveryEngine: _OfflineDoubanEngine(sampleItems),
+    );
+    await manager.init();
+    return (tempDir: tempDir, storage: storage, manager: manager);
+  });
+
+  return result!;
+}
+
+double _railWidth(WidgetTester tester) {
+  final railFinder = find.byKey(const ValueKey('cupo_wide_rail'));
+  expect(railFinder, findsOneWidget);
+  return tester.getSize(railFinder).width;
+}
 
 void main() {
   testWidgets('CupoXApp renders adaptive shell, onboarding, and settings tab',
@@ -41,8 +142,10 @@ void main() {
     await tester.pump(const Duration(milliseconds: 300));
 
     expect(find.text('影院设置'), findsOneWidget);
+    expect(find.text('TV / 快捷操作'), findsOneWidget);
     expect(find.text('站源与订阅'), findsOneWidget);
     expect(find.text('夸克 / UC 4K 原画绑定'), findsOneWidget);
+    expect(find.text('CupO-X v1.0.4 · 跨平台原生 4K 影院'), findsOneWidget);
   });
 
   testWidgets('CupoXApp renders mobile bottom bar on narrow screen',
@@ -112,6 +215,7 @@ void main() {
     await tester.tap(find.text('设置'));
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 200));
+    expect(find.text('TV / 快捷操作'), findsOneWidget);
     expect(find.text('默认倍速'), findsOneWidget);
     expect(find.text('默认画面比例'), findsOneWidget);
   });
@@ -147,5 +251,370 @@ void main() {
     expect(find.text('首页'), findsOneWidget);
     expect(find.text('设置'), findsOneWidget);
     expect(tester.takeException(), isNull);
+  });
+
+  testWidgets(
+      'TV D-Pad Test 1: content navigation never accidentally pops left rail',
+      (WidgetTester tester) async {
+    final env = await _createSeededTvEnv(tester);
+    addTearDown(() => env.tempDir.deleteSync(recursive: true));
+
+    tester.view.physicalSize = const Size(1280, 720);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    await tester.pumpWidget(CupoXApp(sourceManager: env.manager));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+
+    // Cold start must keep rail collapsed (72px) and focus inside content.
+    expect(_railWidth(tester), closeTo(72.0, 1.0));
+
+    // Repeated right/down/up D-Pad movements inside Home content must never
+    // accidentally open the left navigation rail.
+    for (final key in const [
+      LogicalKeyboardKey.arrowRight,
+      LogicalKeyboardKey.arrowDown,
+      LogicalKeyboardKey.arrowRight,
+      LogicalKeyboardKey.arrowDown,
+      LogicalKeyboardKey.arrowUp,
+      LogicalKeyboardKey.arrowUp,
+      LogicalKeyboardKey.arrowUp,
+      LogicalKeyboardKey.arrowRight,
+    ]) {
+      await tester.sendKeyEvent(key);
+      await tester.pump(const Duration(milliseconds: 120));
+      expect(_railWidth(tester), closeTo(72.0, 1.0));
+    }
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets(
+      'TV D-Pad Test 2: left-edge opens rail, down auto-switches tab in 120ms, right closes rail into content',
+      (WidgetTester tester) async {
+    final env = await _createSeededTvEnv(tester);
+    addTearDown(() => env.tempDir.deleteSync(recursive: true));
+
+    tester.view.physicalSize = const Size(1280, 720);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    await tester.pumpWidget(CupoXApp(sourceManager: env.manager));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+
+    // Initial focus is on the left-most hero CTA ("立即播放").
+    expect(_railWidth(tester), closeTo(72.0, 1.0));
+
+    // Press arrowLeft at left-most content edge -> explicitly reveal rail.
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowLeft);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 280));
+    expect(_railWidth(tester), closeTo(204.0, 1.0));
+    expect(find.text('首页'), findsOneWidget);
+    expect(find.text('片库'), findsOneWidget);
+
+    // Press arrowDown to move focus from 首页 -> 片库 WITHOUT pressing Enter/Select.
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+    await tester.pump(const Duration(milliseconds: 150));
+
+    // Tab switches automatically to BrowsePage while rail remains expanded!
+    final stack = tester.widget<IndexedStack>(find.byType(IndexedStack));
+    expect(stack.index, 1);
+    expect(_railWidth(tester), closeTo(204.0, 1.0));
+
+    // Press arrowRight -> collapses rail cleanly and moves focus into BrowsePage.
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 280));
+    expect(_railWidth(tester), closeTo(72.0, 1.0));
+
+    // Verify BrowsePage category pills auto-switch on D-Pad right after 120ms.
+    final moviePill = tester.widget<CupoFocusPill>(
+      find.byKey(const ValueKey('browse_cat_movie')),
+    );
+    expect(moviePill.selected, isTrue);
+
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
+    await tester.pump(const Duration(milliseconds: 160));
+    final tvPill = tester.widget<CupoFocusPill>(
+      find.byKey(const ValueKey('browse_cat_tv')),
+    );
+    expect(tvPill.selected, isTrue);
+    expect(_railWidth(tester), closeTo(72.0, 1.0));
+
+    // Focus must stay on the active category pill after async load so pressing
+    // arrowLeft returns to 热播电影 WITHOUT accidentally popping the left rail.
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowLeft);
+    await tester.pump(const Duration(milliseconds: 160));
+    final moviePillAgain = tester.widget<CupoFocusPill>(
+      find.byKey(const ValueKey('browse_cat_movie')),
+    );
+    expect(moviePillAgain.selected, isTrue);
+    expect(_railWidth(tester), closeTo(72.0, 1.0));
+  });
+
+  testWidgets(
+      'TV D-Pad Test 3: complete 4-layer back stack (rail collapse, Douban return tab, non-home to home, double-back exit prompt)',
+      (WidgetTester tester) async {
+    final env = await _createSeededTvEnv(tester);
+    addTearDown(() => env.tempDir.deleteSync(recursive: true));
+
+    tester.view.physicalSize = const Size(1280, 720);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    await tester.pumpWidget(CupoXApp(sourceManager: env.manager));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+
+    // Open rail -> auto-switch to Browse (index 1) -> close rail into Browse.
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowLeft);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 260));
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 160));
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 260));
+    expect(
+      tester.widget<IndexedStack>(find.byType(IndexedStack)).index,
+      1,
+    );
+
+    // Layer 3 check: open rail on Browse, press Android system Back (PopScope)
+    // -> collapses rail & stays on Browse.
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowLeft);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 260));
+    expect(_railWidth(tester), closeTo(204.0, 1.0));
+
+    await tester.binding.handlePopRoute();
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 260));
+    expect(_railWidth(tester), closeTo(72.0, 1.0));
+    expect(
+      tester.widget<IndexedStack>(find.byType(IndexedStack)).index,
+      1,
+    );
+
+    // Layer 4a check: on Browse (non-Home) with rail collapsed, press Escape -> Home (0).
+    await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 200));
+    expect(
+      tester.widget<IndexedStack>(find.byType(IndexedStack)).index,
+      0,
+    );
+    expect(_railWidth(tester), closeTo(72.0, 1.0));
+
+    // Layer 2 check: from Browse (1), tap a Douban item to jump to Search (2),
+    // then press Back -> returns precisely to Browse (1), NOT Home (0)!
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowLeft);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 260));
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 160));
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 260));
+    expect(
+      tester.widget<IndexedStack>(find.byType(IndexedStack)).index,
+      1,
+    );
+
+    await tester.tap(
+      find
+          .descendant(
+            of: find.byType(BrowsePage),
+            matching: find.byType(PosterCard),
+          )
+          .first,
+    );
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 200));
+    expect(
+      tester.widget<IndexedStack>(find.byType(IndexedStack)).index,
+      2,
+    );
+
+    // Press Android system Back (PopScope) on Search -> returns cleanly to Browse (1).
+    await tester.binding.handlePopRoute();
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 160));
+    expect(
+      tester.widget<IndexedStack>(find.byType(IndexedStack)).index,
+      1,
+    );
+    expect(_railWidth(tester), closeTo(72.0, 1.0));
+
+    // Press Back once more on Browse (1) -> returns cleanly to Home (0).
+    await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 160));
+    expect(
+      tester.widget<IndexedStack>(find.byType(IndexedStack)).index,
+      0,
+    );
+    expect(_railWidth(tester), closeTo(72.0, 1.0));
+
+    // Layer 4b check: on Home with rail collapsed, first Back shows double-back exit SnackBar.
+    await tester.binding.handlePopRoute();
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 150));
+    expect(find.text('再按一次返回键退出 CupO-X'), findsOneWidget);
+    expect(_railWidth(tester), closeTo(72.0, 1.0));
+  });
+
+  testWidgets(
+      'TV D-Pad Test 4: Settings top TV Quick Actions receives first focus on right-arrow entry',
+      (WidgetTester tester) async {
+    final env = await _createSeededTvEnv(tester);
+    addTearDown(() => env.tempDir.deleteSync(recursive: true));
+
+    tester.view.physicalSize = const Size(1280, 720);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    await tester.pumpWidget(CupoXApp(sourceManager: env.manager));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 250));
+
+    // Open rail and navigate down 5 times: 0(首页) -> 5(设置)
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowLeft);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 250));
+    for (var i = 0; i < 5; i++) {
+      await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+      await tester.pump(const Duration(milliseconds: 40));
+    }
+    await tester.pump(const Duration(milliseconds: 160));
+    expect(
+      tester.widget<IndexedStack>(find.byType(IndexedStack)).index,
+      5,
+    );
+
+    // Press arrowRight to close rail and land directly on Settings first focusable card.
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 260));
+    expect(_railWidth(tester), closeTo(72.0, 1.0));
+
+    final quarkFinder = find.byKey(const ValueKey('settings_quick_quark_qr'));
+    final lanFinder = find.byKey(const ValueKey('settings_quick_lan_push'));
+    expect(quarkFinder, findsOneWidget);
+    expect(lanFinder, findsOneWidget);
+
+    // First focus in Settings must be inside the left quick-action card (夸克扫码登录).
+    final primaryCtx = FocusManager.instance.primaryFocus?.context;
+    expect(primaryCtx, isNotNull);
+    final focusedInsideQuark = find.descendant(
+      of: quarkFinder,
+      matching: find.byElementPredicate((e) => e == primaryCtx),
+    );
+    expect(focusedInsideQuark, findsOneWidget);
+
+    // Pressing arrowRight moves focus cleanly to the right quick-action card (手机扫码推送).
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
+    await tester.pump(const Duration(milliseconds: 120));
+    final secondCtx = FocusManager.instance.primaryFocus?.context;
+    expect(secondCtx, isNotNull);
+    final focusedInsideLan = find.descendant(
+      of: lanFinder,
+      matching: find.byElementPredicate((e) => e == secondCtx),
+    );
+    expect(focusedInsideLan, findsOneWidget);
+    expect(_railWidth(tester), closeTo(72.0, 1.0));
+  });
+
+  testWidgets(
+      'iPhone Duo / notched iOS widescreen SafeArea preserves rail logo and all 6 nav icons with zero overflow',
+      (WidgetTester tester) async {
+    final env = await _createSeededTvEnv(tester);
+    addTearDown(() => env.tempDir.deleteSync(recursive: true));
+
+    tester.view.physicalSize = const Size(1100, 800);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    await tester.pumpWidget(
+      MediaQuery(
+        data: const MediaQueryData(
+          size: Size(1100, 800),
+          padding: EdgeInsets.only(left: 59, right: 59, top: 20, bottom: 21),
+        ),
+        child: MaterialApp(
+          theme: CupoTheme.build(),
+          home: CupoShell(sourceManager: env.manager),
+        ),
+      ),
+    );
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+
+    // Rail total width must be 72 (net icon column) + 59 (left SafeArea) = 131.
+    expect(_railWidth(tester), closeTo(131.0, 1.0));
+
+    final railFinder = find.byKey(const ValueKey('cupo_wide_rail'));
+    final logoFinder = find.descendant(
+      of: railFinder,
+      matching: find.byType(CupoBrandMark),
+    );
+    expect(logoFinder, findsOneWidget);
+    final logoSize = tester.getSize(logoFinder);
+    expect(logoSize.width, greaterThan(0));
+    expect(logoSize.height, greaterThan(0));
+
+    // All 6 navigation icons + bottom site switcher icon must be visibly rendered (> 0 size).
+    const expectedIcons = [
+      Icons.home_rounded,
+      Icons.grid_view_outlined,
+      Icons.search_rounded,
+      Icons.bookmarks_outlined,
+      Icons.live_tv_outlined,
+      Icons.settings_outlined,
+      Icons.swap_horiz_rounded,
+    ];
+    for (final iconData in expectedIcons) {
+      final iconFinder = find.descendant(
+        of: railFinder,
+        matching: find.byIcon(iconData),
+      );
+      expect(iconFinder, findsOneWidget);
+      final rect = tester.getRect(iconFinder);
+      expect(rect.width, greaterThan(0));
+      expect(rect.height, greaterThan(0));
+      // Must be safely positioned past the 59pt Dynamic Island / notch inset.
+      expect(rect.left, greaterThanOrEqualTo(59.0));
+    }
+
+    expect(tester.takeException(), isNull);
+  });
+
+  test('TitleCleaner.isDuplicateRemarks deduplicates genre-identical remarks',
+      () {
+    expect(
+      TitleCleaner.isDuplicateRemarks('剧情 爱情', const ['剧情', '爱情']),
+      isTrue,
+    );
+    expect(
+      TitleCleaner.isDuplicateRemarks('剧情/爱情', const ['剧情', '爱情']),
+      isTrue,
+    );
+    expect(
+      TitleCleaner.isDuplicateRemarks('更新至12集', const ['剧情', '爱情']),
+      isFalse,
+    );
+    expect(
+      TitleCleaner.isDuplicateRemarks('4K HDR', const ['科幻', '冒险']),
+      isFalse,
+    );
   });
 }

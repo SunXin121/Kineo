@@ -1,0 +1,444 @@
+import 'dart:async';
+
+import 'package:flutter/services.dart';
+import 'package:material_ui/material_ui.dart';
+
+import '../theme/cupo_theme.dart';
+
+bool isTvActivateKey(LogicalKeyboardKey key) =>
+    key == LogicalKeyboardKey.select ||
+    key == LogicalKeyboardKey.enter ||
+    key == LogicalKeyboardKey.numpadEnter ||
+    key == LogicalKeyboardKey.space ||
+    key == LogicalKeyboardKey.gameButtonA;
+
+/// Unified TV/Desktop/Mobile focusable pill with crisp white D-Pad focus rim
+/// and optional 120ms debounced focus-to-switch behavior (while keeping instant
+/// tap/click/confirm responsiveness across mouse, touch, and TV remote).
+class CupoFocusPill extends StatefulWidget {
+  const CupoFocusPill({
+    super.key,
+    required this.label,
+    required this.selected,
+    required this.onSelect,
+    this.autoSelectOnFocus = false,
+    this.autoSelectDelay = const Duration(milliseconds: 120),
+    this.leading,
+    this.trailing,
+    this.focusNode,
+    this.padding = const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+    this.borderRadius = 12,
+    this.fontSize = 13,
+    this.selectedColor = CupoColors.red,
+    this.backgroundColor = CupoColors.surface,
+  });
+
+  final String label;
+  final bool selected;
+  final VoidCallback onSelect;
+  final bool autoSelectOnFocus;
+  final Duration autoSelectDelay;
+  final Widget? leading;
+  final Widget? trailing;
+  final FocusNode? focusNode;
+  final EdgeInsetsGeometry padding;
+  final double borderRadius;
+  final double fontSize;
+  final Color selectedColor;
+  final Color backgroundColor;
+
+  @override
+  State<CupoFocusPill> createState() => _CupoFocusPillState();
+}
+
+class _CupoFocusPillState extends State<CupoFocusPill> {
+  Timer? _autoSelectTimer;
+  bool _focused = false;
+  bool _hovered = false;
+
+  @override
+  void dispose() {
+    _autoSelectTimer?.cancel();
+    super.dispose();
+  }
+
+  void _activateNow() {
+    _autoSelectTimer?.cancel();
+    widget.onSelect();
+  }
+
+  void _handleFocusChange(bool focused) {
+    if (_focused != focused) {
+      setState(() => _focused = focused);
+    }
+    _autoSelectTimer?.cancel();
+    if (!focused) return;
+
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || !_focused) return;
+      if (Scrollable.maybeOf(context) != null) {
+        Scrollable.ensureVisible(
+          context,
+          alignment: 0.45,
+          duration: const Duration(milliseconds: 140),
+          curve: Curves.easeOutCubic,
+        );
+      }
+    });
+
+    if (widget.autoSelectOnFocus && !widget.selected) {
+      _autoSelectTimer = Timer(widget.autoSelectDelay, () {
+        if (!mounted || !_focused || widget.selected) return;
+        widget.onSelect();
+      });
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final bgColor = widget.selected
+        ? widget.selectedColor
+        : (_focused || _hovered
+            ? CupoColors.surfaceElevated
+            : widget.backgroundColor);
+
+    final borderColor = _focused
+        ? Colors.white.withValues(alpha: 0.96)
+        : (widget.selected
+            ? widget.selectedColor
+            : (_hovered ? CupoColors.hairlineStrong : CupoColors.hairline));
+
+    return Focus(
+      focusNode: widget.focusNode,
+      onFocusChange: _handleFocusChange,
+      onKeyEvent: (_, event) {
+        if (event is KeyDownEvent && isTvActivateKey(event.logicalKey)) {
+          _activateNow();
+          return KeyEventResult.handled;
+        }
+        return KeyEventResult.ignored;
+      },
+      child: MouseRegion(
+        cursor: SystemMouseCursors.click,
+        onEnter: (_) {
+          if (!_hovered) setState(() => _hovered = true);
+        },
+        onExit: (_) {
+          if (_hovered) setState(() => _hovered = false);
+        },
+        child: GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          onTap: _activateNow,
+          child: AnimatedScale(
+            scale: _focused ? 1.04 : 1.0,
+            duration: const Duration(milliseconds: 140),
+            curve: Curves.easeOutCubic,
+            child: AnimatedContainer(
+              duration: const Duration(milliseconds: 150),
+              curve: Curves.easeOutCubic,
+              padding: widget.padding,
+              decoration: BoxDecoration(
+                color: bgColor,
+                borderRadius: BorderRadius.circular(widget.borderRadius),
+                border: Border.all(
+                  color: borderColor,
+                  width: _focused ? 2.0 : 1.0,
+                ),
+                boxShadow: _focused
+                    ? [
+                        BoxShadow(
+                          color: Colors.white.withValues(alpha: 0.22),
+                          blurRadius: 10,
+                          spreadRadius: 0.5,
+                        ),
+                      ]
+                    : const [],
+              ),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  if (widget.leading != null) ...[
+                    widget.leading!,
+                    const SizedBox(width: 6),
+                  ],
+                  Text(
+                    widget.label,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      color: widget.selected || _focused
+                          ? Colors.white
+                          : CupoColors.textPrimary,
+                      fontSize: widget.fontSize,
+                      fontWeight: widget.selected || _focused
+                          ? FontWeight.w700
+                          : FontWeight.w600,
+                    ),
+                  ),
+                  if (widget.trailing != null) ...[
+                    const SizedBox(width: 6),
+                    widget.trailing!,
+                  ],
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// Single-FocusNode interactive container for TV D-Pad cards/tiles/buttons.
+/// Avoids double focus stops (Focus + InkWell) and always activates on tap or
+/// TV Select/Enter/GameButtonA.
+class CupoFocusableBox extends StatefulWidget {
+  const CupoFocusableBox({
+    super.key,
+    required this.onTap,
+    required this.builder,
+    this.focusNode,
+    this.autofocus = false,
+    this.canRequestFocus = true,
+    this.skipTraversal = false,
+    this.ensureVisibleOnFocus = true,
+    this.onFocusChange,
+    this.onLongPress,
+  });
+
+  final VoidCallback? onTap;
+  final VoidCallback? onLongPress;
+  final Widget Function(BuildContext context, bool focused, bool hovered) builder;
+  final FocusNode? focusNode;
+  final bool autofocus;
+  final bool canRequestFocus;
+  final bool skipTraversal;
+  final bool ensureVisibleOnFocus;
+  final ValueChanged<bool>? onFocusChange;
+
+  @override
+  State<CupoFocusableBox> createState() => _CupoFocusableBoxState();
+}
+
+class _CupoFocusableBoxState extends State<CupoFocusableBox> {
+  bool _focused = false;
+  bool _hovered = false;
+
+  @override
+  Widget build(BuildContext context) {
+    return Focus(
+      focusNode: widget.focusNode,
+      autofocus: widget.autofocus,
+      canRequestFocus: widget.canRequestFocus,
+      skipTraversal: widget.skipTraversal,
+      onFocusChange: (focused) {
+        if (_focused != focused) setState(() => _focused = focused);
+        if (focused && widget.ensureVisibleOnFocus) {
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            if (!mounted || !_focused) return;
+            if (Scrollable.maybeOf(context) != null) {
+              Scrollable.ensureVisible(
+                context,
+                alignment: 0.35,
+                duration: const Duration(milliseconds: 160),
+                curve: Curves.easeOutCubic,
+              );
+            }
+          });
+        }
+        widget.onFocusChange?.call(focused);
+      },
+      onKeyEvent: (_, event) {
+        if (event is KeyDownEvent &&
+            widget.onTap != null &&
+            isTvActivateKey(event.logicalKey)) {
+          widget.onTap!();
+          return KeyEventResult.handled;
+        }
+        return KeyEventResult.ignored;
+      },
+      child: MouseRegion(
+        cursor: widget.onTap != null
+            ? SystemMouseCursors.click
+            : MouseCursor.defer,
+        onEnter: (_) {
+          if (!_hovered) setState(() => _hovered = true);
+        },
+        onExit: (_) {
+          if (_hovered) setState(() => _hovered = false);
+        },
+        child: GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          onTap: widget.onTap,
+          onLongPress: widget.onLongPress,
+          child: widget.builder(context, _focused, _hovered),
+        ),
+      ),
+    );
+  }
+}
+
+/// TV-friendly TextField wrapper: D-Pad traversal focuses the outer shell
+/// without forcing Android TV's soft keyboard to pop up and trap arrow keys.
+/// Pressing Select/Enter (or tapping/clicking on mobile/desktop) enters real
+/// text editing; pressing Back/Escape or submitting exits editing cleanly.
+class CupoTvTextField extends StatefulWidget {
+  const CupoTvTextField({
+    super.key,
+    required this.controller,
+    required this.decoration,
+    this.onSubmitted,
+    this.onChanged,
+    this.textInputAction,
+    this.style,
+  });
+
+  final TextEditingController controller;
+  final InputDecoration decoration;
+  final ValueChanged<String>? onSubmitted;
+  final ValueChanged<String>? onChanged;
+  final TextInputAction? textInputAction;
+  final TextStyle? style;
+
+  @override
+  State<CupoTvTextField> createState() => _CupoTvTextFieldState();
+}
+
+class _CupoTvTextFieldState extends State<CupoTvTextField> {
+  final FocusNode _outerFocus = FocusNode(debugLabel: 'CupoTvFieldOuter');
+  final FocusNode _inputFocus = FocusNode(debugLabel: 'CupoTvFieldInput');
+  bool _outerFocused = false;
+  bool _editing = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _inputFocus.addListener(_onInputFocusChanged);
+  }
+
+  @override
+  void dispose() {
+    _inputFocus.removeListener(_onInputFocusChanged);
+    _inputFocus.dispose();
+    _outerFocus.dispose();
+    super.dispose();
+  }
+
+  void _onInputFocusChanged() {
+    if (!_inputFocus.hasFocus && _editing && mounted) {
+      setState(() => _editing = false);
+    }
+  }
+
+  void _beginEditing() {
+    if (!_editing) {
+      setState(() => _editing = true);
+    }
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      _inputFocus.requestFocus();
+    });
+  }
+
+  void _endEditing({bool restoreOuterFocus = true}) {
+    if (_editing) {
+      setState(() => _editing = false);
+    }
+    if (restoreOuterFocus) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _outerFocus.requestFocus();
+      });
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final highlighted = _outerFocused || _editing;
+    return Focus(
+      focusNode: _outerFocus,
+      canRequestFocus: !_editing,
+      skipTraversal: _editing,
+      onFocusChange: (focused) {
+        if (_outerFocused != focused) setState(() => _outerFocused = focused);
+        if (focused) {
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            if (!mounted || !_outerFocused) return;
+            if (Scrollable.maybeOf(context) != null) {
+              Scrollable.ensureVisible(
+                context,
+                alignment: 0.35,
+                duration: const Duration(milliseconds: 160),
+                curve: Curves.easeOutCubic,
+              );
+            }
+          });
+        }
+      },
+      onKeyEvent: (_, event) {
+        if (event is KeyDownEvent &&
+            !_editing &&
+            isTvActivateKey(event.logicalKey)) {
+          _beginEditing();
+          return KeyEventResult.handled;
+        }
+        return KeyEventResult.ignored;
+      },
+      child: GestureDetector(
+        behavior: HitTestBehavior.translucent,
+        onTap: _editing ? null : _beginEditing,
+        child: AnimatedContainer(
+          duration: const Duration(milliseconds: 150),
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(13),
+            border: Border.all(
+              color: highlighted
+                  ? Colors.white.withValues(alpha: 0.95)
+                  : Colors.transparent,
+              width: highlighted ? 1.8 : 0.0,
+            ),
+            boxShadow: highlighted
+                ? [
+                    BoxShadow(
+                      color: Colors.white.withValues(alpha: 0.14),
+                      blurRadius: 10,
+                    ),
+                  ]
+                : const [],
+          ),
+          child: Focus(
+            canRequestFocus: false,
+            skipTraversal: true,
+            onKeyEvent: (_, event) {
+              if (_editing &&
+                  event is KeyDownEvent &&
+                  (event.logicalKey == LogicalKeyboardKey.escape ||
+                      event.logicalKey == LogicalKeyboardKey.goBack)) {
+                _endEditing(restoreOuterFocus: true);
+                return KeyEventResult.handled;
+              }
+              return KeyEventResult.ignored;
+            },
+            child: IgnorePointer(
+              ignoring: !_editing,
+              child: TextField(
+                controller: widget.controller,
+                focusNode: _inputFocus,
+                readOnly: !_editing,
+                canRequestFocus: _editing,
+                textInputAction: widget.textInputAction,
+                style: widget.style ??
+                    const TextStyle(color: CupoColors.textPrimary),
+                decoration: widget.decoration,
+                onChanged: widget.onChanged,
+                onSubmitted: (value) {
+                  widget.onSubmitted?.call(value);
+                  _endEditing(restoreOuterFocus: true);
+                },
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}

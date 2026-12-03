@@ -97,9 +97,15 @@ class _HomePageState extends State<HomePage> {
         ? manager.storage.getWatchHistory()
         : const <WatchHistoryItem>[];
     final isWide = CupoBreakpoints.isWide(context);
+    final viewPadding = MediaQuery.paddingOf(context);
+    final rightInset = viewPadding.right;
+    final topInset = viewPadding.top;
+    final bottomInset = viewPadding.bottom;
+    final leftPad = isWide ? 32.0 : 16.0;
+    final rightPad = (isWide ? 32.0 : 16.0) + rightInset;
 
     if (sites.isEmpty && items.isEmpty && !manager.isLoadingHome) {
-      return _buildOnboarding(isWide);
+      return _buildOnboarding(isWide, viewPadding);
     }
 
     final heroItem = _featuredItem ?? (items.isNotEmpty ? items.first : null);
@@ -112,7 +118,7 @@ class _HomePageState extends State<HomePage> {
         slivers: [
           if (heroItem != null)
             SliverToBoxAdapter(
-              child: _buildHeroStage(heroItem, isWide),
+              child: _buildHeroStage(heroItem, isWide, topInset, rightInset),
             )
           else if (manager.isLoadingHome)
             const SliverToBoxAdapter(
@@ -128,9 +134,9 @@ class _HomePageState extends State<HomePage> {
             SliverToBoxAdapter(
               child: Padding(
                 padding: EdgeInsets.fromLTRB(
-                  isWide ? 32 : 16,
+                  leftPad,
                   10,
-                  isWide ? 32 : 16,
+                  rightPad,
                   4,
                 ),
                 child: Container(
@@ -177,7 +183,7 @@ class _HomePageState extends State<HomePage> {
           if (manager.homeError.isNotEmpty)
             SliverToBoxAdapter(
               child: Padding(
-                padding: EdgeInsets.fromLTRB(isWide ? 32 : 16, 8, isWide ? 32 : 16, 4),
+                padding: EdgeInsets.fromLTRB(leftPad, 8, rightPad, 4),
                 child: Container(
                   padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
                   decoration: BoxDecoration(
@@ -219,9 +225,9 @@ class _HomePageState extends State<HomePage> {
             SliverToBoxAdapter(
               child: Padding(
                 padding: EdgeInsets.fromLTRB(
-                  isWide ? 32 : 16,
+                  leftPad,
                   18,
-                  isWide ? 32 : 16,
+                  rightPad,
                   12,
                 ),
                 child: const Text(
@@ -239,7 +245,7 @@ class _HomePageState extends State<HomePage> {
                 height: 248,
                 child: ListView.separated(
                   scrollDirection: Axis.horizontal,
-                  padding: EdgeInsets.symmetric(horizontal: isWide ? 32 : 16),
+                  padding: EdgeInsets.only(left: leftPad, right: rightPad),
                   itemCount: history.length.clamp(0, 16),
                   separatorBuilder: (_, _) => const SizedBox(width: 14),
                   itemBuilder: (_, idx) {
@@ -265,9 +271,9 @@ class _HomePageState extends State<HomePage> {
           SliverToBoxAdapter(
             child: Padding(
               padding: EdgeInsets.fromLTRB(
-                isWide ? 32 : 16,
+                leftPad,
                 16,
-                isWide ? 32 : 16,
+                rightPad,
                 12,
               ),
               child: Row(
@@ -335,10 +341,10 @@ class _HomePageState extends State<HomePage> {
           else
             SliverPadding(
               padding: EdgeInsets.fromLTRB(
-                isWide ? 32 : 16,
+                leftPad,
                 4,
-                isWide ? 32 : 16,
-                36,
+                rightPad,
+                36 + bottomInset,
               ),
               sliver: SliverGrid(
                 gridDelegate: SliverGridDelegateWithMaxCrossAxisExtent(
@@ -368,7 +374,12 @@ class _HomePageState extends State<HomePage> {
     );
   }
 
-  Widget _buildHeroStage(VodItem item, bool isWide) {
+  Widget _buildHeroStage(
+    VodItem item,
+    bool isWide,
+    double topInset,
+    double rightInset,
+  ) {
     final cleanTitle = TitleCleaner.cleanTitle(item.title);
     final score = TitleCleaner.extractScore(item.score) ??
         ((_featuredMeta != null && _featuredMeta!.hasValidRating)
@@ -380,17 +391,20 @@ class _HomePageState extends State<HomePage> {
         ? _featuredMeta!.overview
         : item.content;
     final logoUrl = _featuredMeta?.clearLogoUrl ?? '';
+    final cleanRemark = TitleCleaner.cleanRemarks(item.remarks);
+    final showRemarkTag = cleanRemark.isNotEmpty &&
+        !TitleCleaner.isDuplicateRemarks(cleanRemark, genres);
 
     return CinemaBackdrop(
       title: cleanTitle,
       posterUrl: item.posterUrl,
       meta: _featuredMeta,
-      height: isWide ? 380 : 320,
+      height: (isWide ? 380 : 320) + topInset,
       overlay: Padding(
         padding: EdgeInsets.fromLTRB(
           isWide ? 32 : 18,
-          isWide ? 28 : 20,
-          isWide ? 32 : 18,
+          (isWide ? 28 : 20) + topInset,
+          (isWide ? 32 : 18) + rightInset,
           20,
         ),
         child: Align(
@@ -446,8 +460,7 @@ class _HomePageState extends State<HomePage> {
                       ),
                     if (year.isNotEmpty) _HeroTag(label: year),
                     for (final g in genres.take(3)) _HeroTag(label: g),
-                    if (TitleCleaner.cleanRemarks(item.remarks).isNotEmpty)
-                      _HeroTag(label: TitleCleaner.cleanRemarks(item.remarks)),
+                    if (showRemarkTag) _HeroTag(label: cleanRemark),
                   ],
                 ),
                 if (overview.isNotEmpty) ...[
@@ -490,10 +503,15 @@ class _HomePageState extends State<HomePage> {
     );
   }
 
-  Widget _buildOnboarding(bool isWide) {
+  Widget _buildOnboarding(bool isWide, EdgeInsets viewPadding) {
     return Center(
       child: SingleChildScrollView(
-        padding: EdgeInsets.all(isWide ? 40 : 20),
+        padding: EdgeInsets.fromLTRB(
+          isWide ? 40 : 20,
+          (isWide ? 40 : 20) + viewPadding.top,
+          (isWide ? 40 : 20) + viewPadding.right,
+          (isWide ? 40 : 20) + viewPadding.bottom,
+        ),
         child: Container(
           constraints: const BoxConstraints(maxWidth: 640),
           padding: EdgeInsets.all(isWide ? 36 : 24),

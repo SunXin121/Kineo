@@ -5,6 +5,7 @@ import '../../core/models/vod_item.dart';
 import '../../core/sources/source_manager.dart';
 import '../theme/cupo_theme.dart';
 import '../widgets/poster_card.dart';
+import '../widgets/tv_focusable.dart';
 
 /// Library Page: segmented switch between "观影历史" (with red progress bar,
 /// episode timestamp, one-tap resume, per-item delete & clear all) and
@@ -82,8 +83,14 @@ class _LibraryPageState extends State<LibraryPage> {
         ? (MediaQuery.sizeOf(context).width >= 1240 ? 6 : 5)
         : 3;
 
+    final viewPadding = MediaQuery.paddingOf(context);
     return Padding(
-      padding: EdgeInsets.fromLTRB(isWide ? 32 : 16, 20, isWide ? 32 : 16, 0),
+      padding: EdgeInsets.fromLTRB(
+        isWide ? 32 : 16,
+        20 + viewPadding.top,
+        (isWide ? 32 : 16) + viewPadding.right,
+        viewPadding.bottom,
+      ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
@@ -92,18 +99,33 @@ class _LibraryPageState extends State<LibraryPage> {
               Expanded(
                 child: SingleChildScrollView(
                   scrollDirection: Axis.horizontal,
+                  padding: const EdgeInsets.symmetric(vertical: 4),
                   child: Row(
                     children: [
-                      _SegmentPill(
+                      CupoFocusPill(
+                        key: const ValueKey('library_seg_history'),
                         label: '观影历史 (${history.length})',
                         selected: _segment == 0,
-                        onTap: () => setState(() => _segment = 0),
+                        autoSelectOnFocus: true,
+                        fontSize: 13.5,
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 16,
+                          vertical: 9,
+                        ),
+                        onSelect: () => setState(() => _segment = 0),
                       ),
                       const SizedBox(width: 10),
-                      _SegmentPill(
+                      CupoFocusPill(
+                        key: const ValueKey('library_seg_favorites'),
                         label: '我的收藏 (${favorites.length})',
                         selected: _segment == 1,
-                        onTap: () => setState(() => _segment = 1),
+                        autoSelectOnFocus: true,
+                        fontSize: 13.5,
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 16,
+                          vertical: 9,
+                        ),
+                        onSelect: () => setState(() => _segment = 1),
                       ),
                     ],
                   ),
@@ -194,19 +216,23 @@ class _LibraryPageState extends State<LibraryPage> {
             Positioned(
               top: 6,
               right: 6,
-              child: InkWell(
-                borderRadius: BorderRadius.circular(14),
+              child: CupoFocusableBox(
                 onTap: () async {
                   await widget.sourceManager.storage
                       .removeWatchHistory(item.vodKey);
                   if (mounted) setState(() {});
                 },
-                child: Container(
+                builder: (_, focused, hovered) => Container(
                   padding: const EdgeInsets.all(4),
                   decoration: BoxDecoration(
-                    color: const Color(0xCC0A0B0E),
+                    color: focused
+                        ? CupoColors.red
+                        : const Color(0xCC0A0B0E),
                     borderRadius: BorderRadius.circular(14),
-                    border: Border.all(color: CupoColors.hairline),
+                    border: Border.all(
+                      color: focused ? Colors.white : CupoColors.hairline,
+                      width: focused ? 1.8 : 1.0,
+                    ),
                   ),
                   child: const Icon(
                     Icons.close_rounded,
@@ -280,19 +306,23 @@ class _LibraryPageState extends State<LibraryPage> {
             Positioned(
               top: 6,
               right: 6,
-              child: InkWell(
-                borderRadius: BorderRadius.circular(14),
+              child: CupoFocusableBox(
                 onTap: () async {
                   await widget.sourceManager.storage
                       .removeFavorite(fav.siteKey, fav.vodId);
                   if (mounted) setState(() {});
                 },
-                child: Container(
+                builder: (_, focused, hovered) => Container(
                   padding: const EdgeInsets.all(4),
                   decoration: BoxDecoration(
-                    color: const Color(0xCC0A0B0E),
+                    color: focused
+                        ? CupoColors.red
+                        : const Color(0xCC0A0B0E),
                     borderRadius: BorderRadius.circular(14),
-                    border: Border.all(color: CupoColors.hairline),
+                    border: Border.all(
+                      color: focused ? Colors.white : CupoColors.hairline,
+                      width: focused ? 1.8 : 1.0,
+                    ),
                   ),
                   child: const Icon(
                     Icons.close_rounded,
@@ -305,45 +335,6 @@ class _LibraryPageState extends State<LibraryPage> {
           ],
         );
       },
-    );
-  }
-}
-
-class _SegmentPill extends StatelessWidget {
-  const _SegmentPill({
-    required this.label,
-    required this.selected,
-    required this.onTap,
-  });
-
-  final String label;
-  final bool selected;
-  final VoidCallback onTap;
-
-  @override
-  Widget build(BuildContext context) {
-    return InkWell(
-      onTap: onTap,
-      borderRadius: BorderRadius.circular(12),
-      child: AnimatedContainer(
-        duration: const Duration(milliseconds: 180),
-        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 9),
-        decoration: BoxDecoration(
-          color: selected ? CupoColors.red : CupoColors.surface,
-          borderRadius: BorderRadius.circular(12),
-          border: Border.all(
-            color: selected ? CupoColors.red : CupoColors.hairline,
-          ),
-        ),
-        child: Text(
-          label,
-          style: TextStyle(
-            color: selected ? Colors.white : CupoColors.textPrimary,
-            fontSize: 13.5,
-            fontWeight: FontWeight.w700,
-          ),
-        ),
-      ),
     );
   }
 }

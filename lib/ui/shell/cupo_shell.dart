@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:ui';
 
 import 'package:flutter/services.dart';
@@ -17,6 +18,7 @@ import '../pages/player_page.dart';
 import '../pages/search_page.dart';
 import '../pages/settings_page.dart';
 import '../theme/cupo_theme.dart';
+import '../widgets/tv_focusable.dart';
 
 class _NavDestination {
   const _NavDestination({
@@ -31,9 +33,11 @@ class _NavDestination {
 }
 
 /// 5-platform adaptive single-shell host:
-/// - Widescreen (`width >= 840`: macOS / Windows / Android TV): collapsible
-///   frosted-glass left rail (`72px` ⇄ `204px`), B2 SVG logo, 6 Chinese tabs,
-///   bottom quick site switcher, keyboard/TV D-pad traversal, and `Cmd/Ctrl+K`.
+/// - Widescreen (`width >= 840`: macOS / Windows / Android TV): strictly
+///   isolated dual-`FocusScopeNode` architecture (`_railScopeNode` vs
+///   `_contentScopeNode`), explicit D-Pad left-edge rail reveal, 120ms
+///   debounced focus-to-switch navigation, mouse hover expansion, and 4-layer
+///   Android TV / desktop back-button state machine.
 /// - Mobile (`width < 840`: iPhone / Android phone): slim cinema top bar with
 ///   quick site capsule + frosted bottom bar with `SafeArea`.
 class CupoShell extends StatefulWidget {
@@ -82,42 +86,431 @@ class _CupoShellState extends State<CupoShell> {
     ),
   ];
 
+  static const Duration _railAutoSwitchDelay = Duration(milliseconds: 120);
+
+  final FocusScopeNode _railScopeNode =
+      FocusScopeNode(debugLabel: 'CupoRailScope');
+  final FocusScopeNode _contentScopeNode =
+      FocusScopeNode(debugLabel: 'CupoContentScope');
+  late final List<FocusNode> _railItemNodes = List<FocusNode>.generate(
+    _destinations.length,
+    (i) => FocusNode(debugLabel: 'CupoRailTab_$i'),
+  );
+  final FocusNode _siteSwitchNode =
+      FocusNode(debugLabel: 'CupoRailSiteSwitch');
+
   int _selectedIndex = 0;
+  int? _searchReturnTab;
   bool _railHovered = false;
   bool _railFocused = false;
   bool _isOpeningPlayer = false;
   String? _pendingSearchQuery;
   int _searchQueryNonce = 0;
 
+  Timer? _tabFocusTimer;
+  Timer? _exitPromptTimer;
+  FocusNode? _lastContentFocusNode;
+  int _railOpenedFromTab = 0;
+  bool _backHandledThisFrame = false;
+  bool _exitArmed = false;
+
   bool get _railExpanded => _railHovered || _railFocused;
+  bool get _railFocusable => _railFocused || _railHovered;
+
+  List<FocusNode> get _railOrderNodes => [
+        ..._railItemNodes,
+        _siteSwitchNode,
+      ];
 
   @override
   void initState() {
     super.initState();
+    _syncRailFocusLock();
     widget.sourceManager.addListener(_onManagerChanged);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _focusContentFirst();
+    });
+  }
+
+  void _syncRailFocusLock() {
+    final enabled = _railFocusable;
+    _railScopeNode.canRequestFocus = enabled;
+    _railScopeNode.skipTraversal = !enabled;
+    _railScopeNode.descendantsAreFocusable = enabled;
+    _railScopeNode.descendantsAreTraversable = enabled;
+    for (final n in _railOrderNodes) {
+      n.canRequestFocus = enabled;
+      n.skipTraversal = !enabled;
+    }
   }
 
   @override
   void dispose() {
+    _tabFocusTimer?.cancel();
+    _exitPromptTimer?.cancel();
     widget.sourceManager.removeListener(_onManagerChanged);
+    for (final node in _railItemNodes) {
+      node.dispose();
+    }
+    _siteSwitchNode.dispose();
+    _railScopeNode.dispose();
+    _contentScopeNode.dispose();
     super.dispose();
   }
 
   void _onManagerChanged() {
-    if (mounted) setState(() {});
+    if (!mounted) return;
+    setState(() {});
+    // During cold boot, HomePage initially renders only a loading spinner while
+    // loadHome() fetches Douban / site posters. Once real content mounts, pull
+    // initial focus onto the first content CTA automatically so the focus ring
+    // is visible immediately and the very first D-Pad key navigates cleanly.
+    if (!_railFocused) {
+      final primary = FocusManager.instance.primaryFocus;
+      if (primary == null ||
+          primary == _contentScopeNode ||
+          !_isDescendantOf(primary, _contentScopeNode)) {
+        _focusContentFirst();
+      }
+    }
   }
 
-  void _selectTab(int index) {
-    if (_selectedIndex == index) return;
-    setState(() => _selectedIndex = index);
+  bool _isDescendantOf(FocusNode? node, FocusNode ancestor) {
+    var current = node;
+    while (current != null) {
+      if (current == ancestor) return true;
+      current = current.parent;
+    }
+    return false;
   }
 
-  void _searchTitle(String query) {
+  EditableTextState? _focusedEditableTextState() {
+    final primary = FocusManager.instance.primaryFocus;
+    final ctx = primary?.context;
+    if (ctx == null) return null;
+    if (ctx is StatefulElement && ctx.state is EditableTextState) {
+      return ctx.state as EditableTextState;
+    }
+    return ctx.findAncestorStateOfType<EditableTextState>();
+  }
+
+  bool _isTextInputFocused() => _focusedEditableTextState() != null;
+
+  void _focusContentFirst({FocusNode? preferredNode}) {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || _railFocused) return;
+      if (!CupoBreakpoints.isWide(context)) return;
+      final route = ModalRoute.of(context);
+      if (route != null && !route.isCurrent) return;
+
+      if (preferredNode != null &&
+          preferredNode.canRequestFocus &&
+          !preferredNode.skipTraversal &&
+          preferredNode.context != null &&
+          _isDescendantOf(preferredNode, _contentScopeNode)) {
+        preferredNode.requestFocus();
+        return;
+      }
+
+      final candidates = _contentScopeNode.traversalDescendants.where(
+        (node) =>
+            node.canRequestFocus &&
+            !node.skipTraversal &&
+            node.context != null &&
+            node.rect.width > 0 &&
+            node.rect.height > 0,
+      );
+      if (candidates.isNotEmpty) {
+        final ordered = ReadingOrderTraversalPolicy()
+            .sortDescendants(candidates, _contentScopeNode);
+        if (ordered.isNotEmpty) {
+          ordered.first.requestFocus();
+          return;
+        }
+      }
+      _contentScopeNode.requestFocus();
+    });
+  }
+
+  void _openRailFromRemote() {
+    if (!mounted) return;
+    _tabFocusTimer?.cancel();
+    final primary = FocusManager.instance.primaryFocus;
+    if (primary != null &&
+        primary != _contentScopeNode &&
+        _isDescendantOf(primary, _contentScopeNode)) {
+      _lastContentFocusNode = primary;
+    } else {
+      _lastContentFocusNode = null;
+    }
+    _railOpenedFromTab = _selectedIndex;
+
+    if (!_railFocused) {
+      setState(() {
+        _railFocused = true;
+        _syncRailFocusLock();
+      });
+    } else {
+      _syncRailFocusLock();
+    }
+
+    final targetIndex = _selectedIndex.clamp(0, _railItemNodes.length - 1);
+    _railItemNodes[targetIndex].requestFocus();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || !_railFocused) return;
+      _syncRailFocusLock();
+      if (!_railItemNodes[targetIndex].hasFocus) {
+        _railItemNodes[targetIndex].requestFocus();
+      }
+    });
+  }
+
+  void _closeRailToContent({bool preferPreviousFocus = true}) {
+    _tabFocusTimer?.cancel();
+    final sameTab = _selectedIndex == _railOpenedFromTab;
+    final restoreNode =
+        preferPreviousFocus && sameTab ? _lastContentFocusNode : null;
+
+    if (_railFocused) {
+      setState(() {
+        _railFocused = false;
+        _syncRailFocusLock();
+      });
+    } else {
+      _syncRailFocusLock();
+    }
+    if (_railScopeNode.hasFocus) {
+      _railScopeNode.unfocus();
+    }
+    _focusContentFirst(preferredNode: restoreNode);
+  }
+
+  void _scheduleTabAutoSwitch(int index) {
+    if (!_railFocused) return;
+    _tabFocusTimer?.cancel();
+    if (index == _selectedIndex) return;
+    _tabFocusTimer = Timer(_railAutoSwitchDelay, () {
+      if (!mounted || !_railFocused) return;
+      if (_railItemNodes[index].hasFocus && _selectedIndex != index) {
+        setState(() {
+          _selectedIndex = index;
+          if (index != 2) _searchReturnTab = null;
+        });
+      }
+    });
+  }
+
+  void _selectTab(
+    int index, {
+    bool closeRail = false,
+    bool focusContent = false,
+  }) {
+    _tabFocusTimer?.cancel();
+    final changed = _selectedIndex != index;
+    setState(() {
+      _selectedIndex = index;
+      if (index != 2) _searchReturnTab = null;
+      if (closeRail) {
+        _railFocused = false;
+        _syncRailFocusLock();
+      }
+    });
+    if (closeRail && _railScopeNode.hasFocus) {
+      _railScopeNode.unfocus();
+    }
+    if (focusContent || closeRail || (changed && !_railFocused)) {
+      _focusContentFirst();
+    }
+  }
+
+  void _searchTitle(String query, {int? returnTab}) {
+    _tabFocusTimer?.cancel();
     setState(() {
       _pendingSearchQuery = query;
       _searchQueryNonce++;
+      if (returnTab != null && returnTab != 2) {
+        _searchReturnTab = returnTab;
+      }
       _selectedIndex = 2;
+      _railFocused = false;
+      _syncRailFocusLock();
     });
+    _focusContentFirst();
+  }
+
+  KeyEventResult _handleContentKeyEvent(FocusNode node, KeyEvent event) {
+    if (event is! KeyDownEvent) return KeyEventResult.ignored;
+    if (event.logicalKey != LogicalKeyboardKey.arrowLeft) {
+      return KeyEventResult.ignored;
+    }
+
+    // Do not hijack left arrow while editing text inside a TextField unless
+    // the field is empty and cursor is already at index 0.
+    final editable = _focusedEditableTextState();
+    if (editable != null) {
+      final value = editable.textEditingValue;
+      if (value.text.isNotEmpty) {
+        return KeyEventResult.ignored;
+      }
+    }
+
+    final primary = FocusManager.instance.primaryFocus;
+    if (primary != null &&
+        primary != _contentScopeNode &&
+        _isDescendantOf(primary, _contentScopeNode)) {
+      final moved = primary.focusInDirection(TraversalDirection.left);
+      if (moved) {
+        return KeyEventResult.handled;
+      }
+    }
+
+    _openRailFromRemote();
+    return KeyEventResult.handled;
+  }
+
+  KeyEventResult _handleRailKeyEvent(FocusNode node, KeyEvent event) {
+    if (event is! KeyDownEvent) return KeyEventResult.ignored;
+    final key = event.logicalKey;
+
+    if (key == LogicalKeyboardKey.arrowRight) {
+      _closeRailToContent();
+      return KeyEventResult.handled;
+    }
+
+    if (key == LogicalKeyboardKey.arrowLeft) {
+      return KeyEventResult.handled;
+    }
+
+    if (key == LogicalKeyboardKey.arrowDown ||
+        key == LogicalKeyboardKey.arrowUp) {
+      final ordered = _railOrderNodes;
+      final primary = FocusManager.instance.primaryFocus;
+      var currentIdx = ordered.indexWhere((n) => n == primary || n.hasFocus);
+      if (currentIdx == -1) {
+        currentIdx = _selectedIndex.clamp(0, _railItemNodes.length - 1);
+      }
+      final nextIdx = key == LogicalKeyboardKey.arrowDown
+          ? (currentIdx + 1).clamp(0, ordered.length - 1)
+          : (currentIdx - 1).clamp(0, ordered.length - 1);
+      ordered[nextIdx].requestFocus();
+      return KeyEventResult.handled;
+    }
+
+    if (isTvActivateKey(key)) {
+      final primary = FocusManager.instance.primaryFocus;
+      if (primary == _siteSwitchNode || _siteSwitchNode.hasFocus) {
+        _tabFocusTimer?.cancel();
+        if (_railFocused) {
+          setState(() {
+            _railFocused = false;
+            _syncRailFocusLock();
+          });
+        }
+        _showSiteSwitcherDialog();
+        return KeyEventResult.handled;
+      }
+      final tabIdx =
+          _railItemNodes.indexWhere((n) => n == primary || n.hasFocus);
+      if (tabIdx != -1) {
+        _selectTab(tabIdx, closeRail: true, focusContent: true);
+        return KeyEventResult.handled;
+      }
+    }
+
+    return KeyEventResult.ignored;
+  }
+
+  KeyEventResult _handleShellKeyEvent(FocusNode node, KeyEvent event) {
+    if (event is! KeyDownEvent) return KeyEventResult.ignored;
+    final key = event.logicalKey;
+
+    // Desktop quick search shortcut: Cmd/Ctrl + K
+    if (key == LogicalKeyboardKey.keyK &&
+        (HardwareKeyboard.instance.isMetaPressed ||
+            HardwareKeyboard.instance.isControlPressed)) {
+      _selectTab(2, closeRail: true, focusContent: true);
+      return KeyEventResult.handled;
+    }
+
+    // On Android / Android TV, hardware KEYCODE_BACK (LogicalKeyboardKey.goBack)
+    // natively dispatches Navigator.didPopRoute -> PopScope on key-up. Handling
+    // goBack here on key-down would double-fire or collide with child route pops.
+    if (key == LogicalKeyboardKey.escape ||
+        key == LogicalKeyboardKey.browserBack) {
+      final route = ModalRoute.of(context);
+      if (route != null && !route.isCurrent) {
+        return KeyEventResult.ignored;
+      }
+      if (_isTextInputFocused()) {
+        return KeyEventResult.ignored;
+      }
+      _handleBackAction();
+      return KeyEventResult.handled;
+    }
+
+    return KeyEventResult.ignored;
+  }
+
+  void _handleBackAction() {
+    if (!mounted) return;
+    final route = ModalRoute.of(context);
+    if (route != null && !route.isCurrent) return;
+    if (_isTextInputFocused()) return;
+
+    // Guard against same-frame duplicate dispatch (hardware key + popRoute).
+    if (_backHandledThisFrame) return;
+    _backHandledThisFrame = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _backHandledThisFrame = false;
+    });
+
+    // Layer 3: Expanded rail collapses cleanly back into content.
+    if (_railFocused) {
+      _closeRailToContent();
+      return;
+    }
+
+    // Layer 2: Douban-triggered SearchPage returns to its origin tab (Home/Browse).
+    if (_selectedIndex == 2 && _searchReturnTab != null) {
+      final targetTab = _searchReturnTab!;
+      setState(() {
+        _searchReturnTab = null;
+        _selectedIndex = targetTab;
+      });
+      _focusContentFirst();
+      return;
+    }
+
+    // Layer 4a: Non-Home primary tab returns to Home with rail collapsed.
+    if (_selectedIndex != 0) {
+      setState(() {
+        _searchReturnTab = null;
+        _selectedIndex = 0;
+      });
+      _focusContentFirst();
+      return;
+    }
+
+    // Layer 4b: On Home with rail collapsed -> double-press within 2s to exit.
+    if (_exitArmed) {
+      _exitPromptTimer?.cancel();
+      _exitArmed = false;
+      SystemNavigator.pop();
+      return;
+    }
+    _exitArmed = true;
+    _exitPromptTimer?.cancel();
+    _exitPromptTimer = Timer(const Duration(seconds: 2), () {
+      _exitArmed = false;
+    });
+    final messenger = ScaffoldMessenger.maybeOf(context);
+    messenger?.hideCurrentSnackBar();
+    messenger?.showSnackBar(
+      const SnackBar(
+        content: Text('再按一次返回键退出 CupO-X'),
+        duration: Duration(seconds: 2),
+      ),
+    );
   }
 
   Future<void> _handleDoubanDiscoveryTap(VodItem item) async {
@@ -138,7 +531,7 @@ class _CupoShellState extends State<CupoShell> {
             FilledButton.icon(
               onPressed: () {
                 Navigator.of(ctx).pop();
-                _selectTab(5);
+                _selectTab(5, closeRail: true, focusContent: true);
               },
               icon: const Icon(Icons.settings_rounded, size: 17),
               label: const Text('前往设置导入站源'),
@@ -146,11 +539,16 @@ class _CupoShellState extends State<CupoShell> {
           ],
         ),
       );
+      if (mounted) _focusContentFirst();
       return;
     }
 
     final cleanTitle = TitleCleaner.cleanTitle(item.title);
-    _searchTitle(cleanTitle.isNotEmpty ? cleanTitle : item.title);
+    final originTab = _selectedIndex;
+    _searchTitle(
+      cleanTitle.isNotEmpty ? cleanTitle : item.title,
+      returnTab: originTab,
+    );
   }
 
   Future<void> _openDetail(VodItem item) async {
@@ -158,17 +556,22 @@ class _CupoShellState extends State<CupoShell> {
       await _handleDoubanDiscoveryTap(item);
       return;
     }
+    final originTab = _selectedIndex;
     await Navigator.of(context).push(
       MaterialPageRoute<void>(
         builder: (_) => DetailPage(
           sourceManager: widget.sourceManager,
           initialItem: item,
-          onSearchSameTitle: _searchTitle,
-          onOpenCloudSettings: () => _selectTab(5),
+          onSearchSameTitle: (q) => _searchTitle(q, returnTab: originTab),
+          onOpenCloudSettings: () =>
+              _selectTab(5, closeRail: true, focusContent: true),
         ),
       ),
     );
-    if (mounted) setState(() {});
+    if (mounted) {
+      setState(() => _railFocused = false);
+      _focusContentFirst();
+    }
   }
 
   Future<void> _playItemDirect(VodItem item) async {
@@ -206,11 +609,15 @@ class _CupoShellState extends State<CupoShell> {
             initialRouteIndex: history?.routeIndex ?? 0,
             initialEpisodeIndex: history?.episodeIndex ?? 0,
             initialPositionMs: history?.positionMs ?? 0,
-            onOpenCloudSettings: () => _selectTab(5),
+            onOpenCloudSettings: () =>
+                _selectTab(5, closeRail: true, focusContent: true),
           ),
         ),
       );
-      if (mounted) setState(() {});
+      if (mounted) {
+        setState(() => _railFocused = false);
+        _focusContentFirst();
+      }
     } finally {
       _isOpeningPlayer = false;
     }
@@ -245,51 +652,85 @@ class _CupoShellState extends State<CupoShell> {
               final s = sites[idx];
               final isCurrent = s.key == activeKey;
               final isDouban = DoubanDiscoveryEngine.isDoubanSiteKey(s.key);
-              return ListTile(
-                dense: true,
-                shape: RoundedRectangleBorder(
-                  borderRadius: BorderRadius.circular(12),
-                  side: BorderSide(
-                    color: isCurrent ? CupoColors.red : CupoColors.hairline,
-                  ),
-                ),
-                tileColor: isCurrent
-                    ? CupoColors.red.withValues(alpha: 0.16)
-                    : CupoColors.surfaceElevated,
-                leading: Icon(
-                  isDouban
-                      ? Icons.local_fire_department_rounded
-                      : (s.isPanSite
-                          ? Icons.cloud_done_rounded
-                          : Icons.dns_outlined),
-                  color: isDouban
-                      ? CupoColors.red
-                      : (s.isPanSite
-                          ? CupoColors.gold
-                          : CupoColors.textSecondary),
-                  size: 19,
-                ),
-                title: Text(
-                  s.name,
-                  style: TextStyle(
-                    color: isCurrent ? Colors.white : CupoColors.textPrimary,
-                    fontWeight: isCurrent ? FontWeight.w700 : FontWeight.w500,
-                  ),
-                ),
-                subtitle: Text(
-                  isDouban ? '内置影院发现 · 点击聚搜播放' : s.type.name,
-                  style: const TextStyle(
-                    color: CupoColors.textMuted,
-                    fontSize: 11,
-                  ),
-                ),
-                trailing: isCurrent
-                    ? const Icon(Icons.check_rounded, color: CupoColors.red)
-                    : null,
+              return CupoFocusableBox(
+                autofocus: isCurrent,
                 onTap: () {
                   Navigator.of(ctx).pop();
                   widget.sourceManager.setActiveSite(s.key);
                 },
+                builder: (_, focused, hovered) => Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 12,
+                    vertical: 10,
+                  ),
+                  decoration: BoxDecoration(
+                    color: isCurrent
+                        ? CupoColors.red.withValues(alpha: 0.18)
+                        : (focused || hovered
+                            ? CupoColors.surfaceElevated
+                            : CupoColors.surface),
+                    borderRadius: BorderRadius.circular(12),
+                    border: Border.all(
+                      color: focused
+                          ? Colors.white
+                          : (isCurrent ? CupoColors.red : CupoColors.hairline),
+                      width: focused ? 2.0 : 1.0,
+                    ),
+                  ),
+                  child: Row(
+                    children: [
+                      Icon(
+                        isDouban
+                            ? Icons.local_fire_department_rounded
+                            : (s.isPanSite
+                                ? Icons.cloud_done_rounded
+                                : Icons.dns_outlined),
+                        color: isDouban
+                            ? CupoColors.red
+                            : (s.isPanSite
+                                ? CupoColors.gold
+                                : CupoColors.textSecondary),
+                        size: 19,
+                      ),
+                      const SizedBox(width: 12),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Text(
+                              s.name,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                color: isCurrent || focused
+                                    ? Colors.white
+                                    : CupoColors.textPrimary,
+                                fontSize: 13.5,
+                                fontWeight: isCurrent || focused
+                                    ? FontWeight.w700
+                                    : FontWeight.w500,
+                              ),
+                            ),
+                            Text(
+                              isDouban ? '内置影院发现 · 点击聚搜播放' : s.type.name,
+                              style: const TextStyle(
+                                color: CupoColors.textMuted,
+                                fontSize: 11,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                      if (isCurrent)
+                        const Icon(
+                          Icons.check_rounded,
+                          color: CupoColors.red,
+                          size: 19,
+                        ),
+                    ],
+                  ),
+                ),
               );
             },
           ),
@@ -298,7 +739,7 @@ class _CupoShellState extends State<CupoShell> {
           TextButton(
             onPressed: () {
               Navigator.of(ctx).pop();
-              _selectTab(5);
+              _selectTab(5, closeRail: true, focusContent: true);
             },
             child: const Text('管理站源'),
           ),
@@ -309,18 +750,22 @@ class _CupoShellState extends State<CupoShell> {
         ],
       ),
     );
+    if (mounted) {
+      setState(() => _railFocused = false);
+      _focusContentFirst();
+    }
   }
 
   @override
   Widget build(BuildContext context) {
     final isWide = CupoBreakpoints.isWide(context);
-    final pages = <Widget>[
+    final rawPages = <Widget>[
       HomePage(
         sourceManager: widget.sourceManager,
         onOpenDetail: _openDetail,
         onPlayItem: _playItemDirect,
         onResumeHistory: _resumeHistory,
-        onGoSettings: () => _selectTab(5),
+        onGoSettings: () => _selectTab(5, closeRail: true, focusContent: true),
       ),
       BrowsePage(
         sourceManager: widget.sourceManager,
@@ -339,11 +784,24 @@ class _CupoShellState extends State<CupoShell> {
       ),
       LivePage(
         sourceManager: widget.sourceManager,
-        onGoSettings: () => _selectTab(5),
+        onGoSettings: () => _selectTab(5, closeRail: true, focusContent: true),
       ),
       SettingsPage(
         sourceManager: widget.sourceManager,
       ),
+    ];
+
+    // Strictly isolate hidden IndexedStack tabs so their offstage FocusNodes
+    // can never steal or receive directional focus.
+    final pages = <Widget>[
+      for (var i = 0; i < rawPages.length; i++)
+        Focus(
+          canRequestFocus: false,
+          skipTraversal: true,
+          descendantsAreFocusable: i == _selectedIndex,
+          descendantsAreTraversable: i == _selectedIndex,
+          child: rawPages[i],
+        ),
     ];
 
     final bodyContent = IndexedStack(
@@ -351,17 +809,16 @@ class _CupoShellState extends State<CupoShell> {
       children: pages,
     );
 
-    return CallbackShortcuts(
-      bindings: <ShortcutActivator, VoidCallback>{
-        const SingleActivator(LogicalKeyboardKey.keyK, meta: true): () =>
-            _selectTab(2),
-        const SingleActivator(LogicalKeyboardKey.keyK, control: true): () =>
-            _selectTab(2),
-        const SingleActivator(LogicalKeyboardKey.escape): () {
-          if (_selectedIndex != 0) _selectTab(0);
-        },
+    return PopScope(
+      canPop: false,
+      onPopInvokedWithResult: (didPop, _) {
+        if (didPop) return;
+        _handleBackAction();
       },
-      child: FocusTraversalGroup(
+      child: Focus(
+        canRequestFocus: false,
+        skipTraversal: true,
+        onKeyEvent: _handleShellKeyEvent,
         child: isWide
             ? _buildWideLayout(bodyContent)
             : _buildMobileLayout(bodyContent),
@@ -371,116 +828,181 @@ class _CupoShellState extends State<CupoShell> {
 
   Widget _buildWideLayout(Widget content) {
     final activeSiteName = widget.sourceManager.activeSite?.name ?? '未选站源';
+    final viewPadding = MediaQuery.paddingOf(context);
+    final leftInset = viewPadding.left;
+    final topInset = viewPadding.top;
+    final bottomInset = viewPadding.bottom;
+    const collapsedRailWidth = 72.0;
+    const expandedRailWidth = 204.0;
 
     return Scaffold(
       backgroundColor: CupoColors.canvas,
       body: Stack(
         children: [
-          // Content offset by collapsed rail width (72px) so rail hovers cleanly
+          // Content offset by collapsed rail width + horizontal left SafeArea
+          // so notched/foldable iOS landscape devices never crowd the rail.
           Positioned.fill(
-            left: 72,
-            child: FocusTraversalGroup(child: content),
+            left: collapsedRailWidth + leftInset,
+            child: MediaQuery.removePadding(
+              context: context,
+              removeLeft: true,
+              child: FocusScope(
+                node: _contentScopeNode,
+                onKeyEvent: _handleContentKeyEvent,
+                child: content,
+              ),
+            ),
           ),
 
-          // Collapsible frosted-glass navigation rail (72px ⇄ 204px)
+          // Collapsible frosted-glass navigation rail (72px ⇄ 204px net icon/nav
+          // area + leftInset) isolated in _railScopeNode and locked out of focus
+          // traversal unless explicitly opened via left-edge D-Pad or hover.
           Positioned(
             top: 0,
             bottom: 0,
             left: 0,
-            child: FocusTraversalGroup(
-              child: MouseRegion(
-                onEnter: (_) => setState(() => _railHovered = true),
-                onExit: (_) => setState(() => _railHovered = false),
-                child: Focus(
-                  canRequestFocus: false,
-                  onFocusChange: (hasFocus) {
-                    if (_railFocused != hasFocus) {
-                      setState(() => _railFocused = hasFocus);
-                    }
-                  },
-                  child: ClipRect(
-                    child: BackdropFilter(
-                      filter: ImageFilter.blur(sigmaX: 22, sigmaY: 22),
-                      child: AnimatedContainer(
-                        duration: const Duration(milliseconds: 220),
-                        curve: Curves.easeOutCubic,
-                        width: _railExpanded ? 204 : 72,
-                        decoration: BoxDecoration(
-                          color: CupoColors.surfaceGlass,
-                          border: const Border(
-                            right: BorderSide(color: CupoColors.hairline),
-                          ),
-                          boxShadow: _railExpanded
-                              ? [
-                                  BoxShadow(
-                                    color: Colors.black.withValues(alpha: 0.48),
-                                    blurRadius: 28,
-                                  ),
-                                ]
-                              : const [],
+            child: MouseRegion(
+              onEnter: (_) => setState(() {
+                _railHovered = true;
+                _syncRailFocusLock();
+              }),
+              onExit: (_) {
+                setState(() {
+                  _railHovered = false;
+                  _syncRailFocusLock();
+                });
+                if (!_railFocused && _railScopeNode.hasFocus) {
+                  _railScopeNode.unfocus();
+                  _focusContentFirst();
+                }
+              },
+              child: FocusScope(
+                node: _railScopeNode,
+                canRequestFocus: _railFocusable,
+                skipTraversal: !_railFocusable,
+                descendantsAreFocusable: _railFocusable,
+                descendantsAreTraversable: _railFocusable,
+                onKeyEvent: _handleRailKeyEvent,
+                onFocusChange: (hasFocus) {
+                  if (!hasFocus && _railFocused) {
+                    _tabFocusTimer?.cancel();
+                    setState(() {
+                      _railFocused = false;
+                      _syncRailFocusLock();
+                    });
+                  }
+                },
+                child: ClipRect(
+                  child: BackdropFilter(
+                    filter: ImageFilter.blur(sigmaX: 22, sigmaY: 22),
+                    child: AnimatedContainer(
+                      key: const ValueKey('cupo_wide_rail'),
+                      duration: const Duration(milliseconds: 220),
+                      curve: Curves.easeOutCubic,
+                      width: (_railExpanded
+                              ? expandedRailWidth
+                              : collapsedRailWidth) +
+                          leftInset,
+                      decoration: BoxDecoration(
+                        color: CupoColors.surfaceGlass,
+                        border: const Border(
+                          right: BorderSide(color: CupoColors.hairline),
                         ),
-                        child: SafeArea(
-                          child: Column(
-                            children: [
-                              // Top Brand Mark
-                              Padding(
-                                padding:
-                                    const EdgeInsets.fromLTRB(16, 20, 12, 22),
-                                child: Align(
-                                  alignment: Alignment.centerLeft,
-                                  child: SingleChildScrollView(
-                                    scrollDirection: Axis.horizontal,
-                                    physics:
-                                        const NeverScrollableScrollPhysics(),
-                                    child: CupoBrandMark(
-                                      logoSize: 34,
-                                      showWordmark: _railExpanded,
-                                      fontSize: 18,
+                        boxShadow: _railExpanded
+                            ? [
+                                BoxShadow(
+                                  color: Colors.black.withValues(alpha: 0.48),
+                                  blurRadius: 28,
+                                ),
+                              ]
+                            : const [],
+                      ),
+                      child: Padding(
+                        padding: EdgeInsets.only(
+                          left: leftInset,
+                          top: topInset,
+                          bottom: bottomInset,
+                        ),
+                        child: Column(
+                          children: [
+                            // Top Brand Mark
+                            Padding(
+                              padding:
+                                  const EdgeInsets.fromLTRB(16, 20, 12, 22),
+                              child: Align(
+                                alignment: Alignment.centerLeft,
+                                child: SingleChildScrollView(
+                                  scrollDirection: Axis.horizontal,
+                                  physics:
+                                      const NeverScrollableScrollPhysics(),
+                                  child: CupoBrandMark(
+                                    logoSize: 34,
+                                    showWordmark: _railExpanded,
+                                    fontSize: 18,
+                                  ),
+                                ),
+                              ),
+                            ),
+
+                            // 6 Nav Destinations (focus-to-switch 120ms debounced)
+                            Expanded(
+                              child: ListView.separated(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 10,
+                                ),
+                                itemCount: _destinations.length,
+                                separatorBuilder: (_, _) =>
+                                    const SizedBox(height: 6),
+                                itemBuilder: (_, idx) {
+                                  final dest = _destinations[idx];
+                                  final selected = idx == _selectedIndex;
+                                  return _RailNavTile(
+                                    focusNode: _railItemNodes[idx],
+                                    canRequestFocus: _railFocusable,
+                                    skipTraversal: !_railFocusable,
+                                    icon: selected
+                                        ? dest.activeIcon
+                                        : dest.icon,
+                                    label: dest.label,
+                                    selected: selected,
+                                    expanded: _railExpanded,
+                                    onFocusGained: () =>
+                                        _scheduleTabAutoSwitch(idx),
+                                    onTap: () => _selectTab(
+                                      idx,
+                                      closeRail: _railFocused,
+                                      focusContent: _railFocused,
                                     ),
-                                  ),
-                                ),
+                                  );
+                                },
                               ),
+                            ),
 
-                              // 6 Nav Destinations
-                              Expanded(
-                                child: ListView.separated(
-                                  padding: const EdgeInsets.symmetric(
-                                    horizontal: 10,
-                                  ),
-                                  itemCount: _destinations.length,
-                                  separatorBuilder: (_, _) =>
-                                      const SizedBox(height: 6),
-                                  itemBuilder: (_, idx) {
-                                    final dest = _destinations[idx];
-                                    final selected = idx == _selectedIndex;
-                                    return _RailNavTile(
-                                      icon: selected
-                                          ? dest.activeIcon
-                                          : dest.icon,
-                                      label: dest.label,
-                                      selected: selected,
-                                      expanded: _railExpanded,
-                                      onTap: () => _selectTab(idx),
-                                    );
-                                  },
-                                ),
+                            // Bottom quick site switcher (confirm-only, never
+                            // auto-opens dialog when merely focused)
+                            Padding(
+                              padding:
+                                  const EdgeInsets.fromLTRB(10, 8, 10, 14),
+                              child: _RailNavTile(
+                                focusNode: _siteSwitchNode,
+                                canRequestFocus: _railFocusable,
+                                skipTraversal: !_railFocusable,
+                                icon: Icons.swap_horiz_rounded,
+                                label: activeSiteName,
+                                selected: false,
+                                expanded: _railExpanded,
+                                accentIconColor: CupoColors.gold,
+                                onFocusGained: () => _tabFocusTimer?.cancel(),
+                                onTap: () {
+                                  _tabFocusTimer?.cancel();
+                                  if (_railFocused) {
+                                    setState(() => _railFocused = false);
+                                  }
+                                  _showSiteSwitcherDialog();
+                                },
                               ),
-
-                              // Bottom quick site switcher
-                              Padding(
-                                padding:
-                                    const EdgeInsets.fromLTRB(10, 8, 10, 14),
-                                child: _RailNavTile(
-                                  icon: Icons.swap_horiz_rounded,
-                                  label: activeSiteName,
-                                  selected: false,
-                                  expanded: _railExpanded,
-                                  accentIconColor: CupoColors.gold,
-                                  onTap: _showSiteSwitcherDialog,
-                                ),
-                              ),
-                            ],
-                          ),
+                            ),
+                          ],
                         ),
                       ),
                     ),
@@ -553,7 +1075,14 @@ class _CupoShellState extends State<CupoShell> {
               ),
             ),
           ),
-          Expanded(child: content),
+          Expanded(
+            child: MediaQuery.removePadding(
+              context: context,
+              removeTop: true,
+              removeBottom: true,
+              child: content,
+            ),
+          ),
         ],
       ),
       bottomNavigationBar: ClipRect(
@@ -593,19 +1122,27 @@ class _CupoShellState extends State<CupoShell> {
 
 class _RailNavTile extends StatefulWidget {
   const _RailNavTile({
+    required this.focusNode,
+    required this.canRequestFocus,
+    required this.skipTraversal,
     required this.icon,
     required this.label,
     required this.selected,
     required this.expanded,
     required this.onTap,
+    this.onFocusGained,
     this.accentIconColor,
   });
 
+  final FocusNode focusNode;
+  final bool canRequestFocus;
+  final bool skipTraversal;
   final IconData icon;
   final String label;
   final bool selected;
   final bool expanded;
   final VoidCallback onTap;
+  final VoidCallback? onFocusGained;
   final Color? accentIconColor;
 
   @override
@@ -614,71 +1151,98 @@ class _RailNavTile extends StatefulWidget {
 
 class _RailNavTileState extends State<_RailNavTile> {
   bool _focused = false;
+  bool _hovered = false;
 
   @override
   Widget build(BuildContext context) {
     return LayoutBuilder(
       builder: (context, constraints) {
         final showLabel = widget.expanded && constraints.maxWidth >= 110;
-        return InkWell(
-          onTap: widget.onTap,
+        return Focus(
+          focusNode: widget.focusNode,
+          canRequestFocus: widget.canRequestFocus,
+          skipTraversal: widget.skipTraversal,
           onFocusChange: (f) {
             if (_focused != f) setState(() => _focused = f);
+            if (f) widget.onFocusGained?.call();
           },
-          borderRadius: BorderRadius.circular(12),
-          child: AnimatedContainer(
-            duration: const Duration(milliseconds: 160),
-            height: 46,
-            padding: EdgeInsets.symmetric(horizontal: showLabel ? 14 : 0),
-            decoration: BoxDecoration(
-              color: widget.selected
-                  ? CupoColors.red.withValues(alpha: 0.18)
-                  : (_focused
-                      ? Colors.white.withValues(alpha: 0.08)
-                      : Colors.transparent),
-              borderRadius: BorderRadius.circular(12),
-              border: Border.all(
-                color: _focused
-                    ? Colors.white.withValues(alpha: 0.92)
-                    : (widget.selected
-                        ? CupoColors.red.withValues(alpha: 0.65)
-                        : Colors.transparent),
-                width: _focused ? 1.5 : 1.0,
-              ),
-            ),
-            child: ClipRect(
-              child: Row(
-                mainAxisAlignment: showLabel
-                    ? MainAxisAlignment.start
-                    : MainAxisAlignment.center,
-                children: [
-                  Icon(
-                    widget.icon,
-                    size: 22,
-                    color: widget.selected
-                        ? CupoColors.red
-                        : (widget.accentIconColor ?? CupoColors.textSecondary),
+          child: MouseRegion(
+            cursor: SystemMouseCursors.click,
+            onEnter: (_) {
+              if (!_hovered) setState(() => _hovered = true);
+            },
+            onExit: (_) {
+              if (_hovered) setState(() => _hovered = false);
+            },
+            child: GestureDetector(
+              behavior: HitTestBehavior.opaque,
+              onTap: widget.onTap,
+              child: AnimatedContainer(
+                duration: const Duration(milliseconds: 160),
+                height: 46,
+                padding: EdgeInsets.symmetric(horizontal: showLabel ? 14 : 0),
+                decoration: BoxDecoration(
+                  color: widget.selected
+                      ? CupoColors.red.withValues(alpha: 0.22)
+                      : (_focused || _hovered
+                          ? Colors.white.withValues(alpha: 0.10)
+                          : Colors.transparent),
+                  borderRadius: BorderRadius.circular(12),
+                  border: Border.all(
+                    color: _focused
+                        ? Colors.white.withValues(alpha: 0.96)
+                        : (widget.selected
+                            ? CupoColors.red.withValues(alpha: 0.65)
+                            : Colors.transparent),
+                    width: _focused ? 2.0 : 1.0,
                   ),
-                  if (showLabel) ...[
-                    const SizedBox(width: 14),
-                    Expanded(
-                      child: Text(
-                        widget.label,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(
-                          color: widget.selected
-                              ? Colors.white
-                              : CupoColors.textPrimary,
-                          fontSize: 14,
-                          fontWeight: widget.selected
-                              ? FontWeight.w700
-                              : FontWeight.w500,
-                        ),
+                  boxShadow: _focused
+                      ? [
+                          BoxShadow(
+                            color: Colors.white.withValues(alpha: 0.18),
+                            blurRadius: 10,
+                          ),
+                        ]
+                      : const [],
+                ),
+                child: ClipRect(
+                  child: Row(
+                    mainAxisAlignment: showLabel
+                        ? MainAxisAlignment.start
+                        : MainAxisAlignment.center,
+                    children: [
+                      Icon(
+                        widget.icon,
+                        size: 22,
+                        color: widget.selected
+                            ? CupoColors.red
+                            : (_focused
+                                ? Colors.white
+                                : (widget.accentIconColor ??
+                                    CupoColors.textSecondary)),
                       ),
-                    ),
-                  ],
-                ],
+                      if (showLabel) ...[
+                        const SizedBox(width: 14),
+                        Expanded(
+                          child: Text(
+                            widget.label,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              color: widget.selected || _focused
+                                  ? Colors.white
+                                  : CupoColors.textPrimary,
+                              fontSize: 14,
+                              fontWeight: widget.selected || _focused
+                                  ? FontWeight.w700
+                                  : FontWeight.w500,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ],
+                  ),
+                ),
               ),
             ),
           ),

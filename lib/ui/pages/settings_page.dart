@@ -9,6 +9,7 @@ import '../../core/models/site_config.dart';
 import '../../core/sources/lan_push_server.dart';
 import '../../core/sources/source_manager.dart';
 import '../theme/cupo_theme.dart';
+import '../widgets/tv_focusable.dart';
 
 /// Complete Cinema Settings Page:
 /// 1. Subscription import, custom site creation (`panHtml`/`cmsJson`/`cmsXml`),
@@ -32,6 +33,7 @@ class SettingsPage extends StatefulWidget {
 class _SettingsPageState extends State<SettingsPage> {
   final TextEditingController _subUrlController = TextEditingController();
   final TextEditingController _tmdbController = TextEditingController();
+  final FocusNode _settingsRootFocus = FocusNode(debugLabel: 'SettingsRoot');
 
   bool _isImporting = false;
   CloudAccountInfo? _quarkAccount;
@@ -50,14 +52,45 @@ class _SettingsPageState extends State<SettingsPage> {
       _loadAsyncStatuses();
     }
     widget.sourceManager.addListener(_onManagerChanged);
+    FocusManager.instance.addListener(_onGlobalFocusChanged);
   }
 
   @override
   void dispose() {
+    FocusManager.instance.removeListener(_onGlobalFocusChanged);
     widget.sourceManager.removeListener(_onManagerChanged);
+    _settingsRootFocus.dispose();
     _subUrlController.dispose();
     _tmdbController.dispose();
     super.dispose();
+  }
+
+  void _onGlobalFocusChanged() {
+    if (!mounted) return;
+    final primary = FocusManager.instance.primaryFocus;
+    if (primary == null || primary.context == null) return;
+    var cur = primary.parent;
+    var insideSettings = false;
+    while (cur != null) {
+      if (cur == _settingsRootFocus) {
+        insideSettings = true;
+        break;
+      }
+      cur = cur.parent;
+    }
+    if (!insideSettings) return;
+    final ctx = primary.context!;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || !ctx.mounted) return;
+      if (Scrollable.maybeOf(ctx) != null) {
+        Scrollable.ensureVisible(
+          ctx,
+          alignment: 0.35,
+          duration: const Duration(milliseconds: 160),
+          curve: Curves.easeOutCubic,
+        );
+      }
+    });
   }
 
   void _onManagerChanged() {
@@ -318,51 +351,65 @@ class _SettingsPageState extends State<SettingsPage> {
     final activeKey = widget.sourceManager.activeSite?.key ?? '';
     final lives = widget.sourceManager.liveSources;
 
-    return SingleChildScrollView(
-      padding: EdgeInsets.fromLTRB(
-        isWide ? 36 : 16,
-        22,
-        isWide ? 36 : 16,
-        42,
-      ),
-      child: Center(
-        child: ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: 920),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              const Text(
-                '影院设置',
-                style: TextStyle(
-                  color: CupoColors.textPrimary,
-                  fontSize: 24,
-                  fontWeight: FontWeight.w800,
-                ),
-              ),
-              const SizedBox(height: 18),
+    final quarkBound = initialized && storage.quarkCookie.trim().isNotEmpty;
+    final viewPadding = MediaQuery.paddingOf(context);
 
-              // 1. Subscription & Sites
-              _SettingsSection(
-                title: '站源与订阅',
-                subtitle: '支持 TVBox JSON 订阅、网盘目录站 (panHtml) 与苹果 CMS JSON/XML',
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Row(
-                      children: [
-                        Expanded(
-                          child: TextField(
-                            controller: _subUrlController,
-                            decoration: const InputDecoration(
-                              hintText: '输入 TVBox JSON 订阅 URL 或单站地址...',
-                              prefixIcon: Icon(
-                                Icons.link_rounded,
-                                color: CupoColors.textSecondary,
+    return Focus(
+      focusNode: _settingsRootFocus,
+      canRequestFocus: false,
+      skipTraversal: true,
+      child: SingleChildScrollView(
+        padding: EdgeInsets.fromLTRB(
+          isWide ? 36 : 16,
+          22 + viewPadding.top,
+          (isWide ? 36 : 16) + viewPadding.right,
+          42 + viewPadding.bottom,
+        ),
+        child: Center(
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 920),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Text(
+                  '影院设置',
+                  style: TextStyle(
+                    color: CupoColors.textPrimary,
+                    fontSize: 24,
+                    fontWeight: FontWeight.w800,
+                  ),
+                ),
+                const SizedBox(height: 16),
+
+                // 0. Top TV / Quick Actions card (first D-Pad focus landing target!)
+                _buildTvQuickActionsCard(
+                  quarkBound: quarkBound,
+                  quarkAccount: _quarkAccount,
+                ),
+                const SizedBox(height: 18),
+
+                // 1. Subscription & Sites
+                _SettingsSection(
+                  title: '站源与订阅',
+                  subtitle: '支持 TVBox JSON 订阅、网盘目录站 (panHtml) 与苹果 CMS JSON/XML',
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Row(
+                        children: [
+                          Expanded(
+                            child: CupoTvTextField(
+                              controller: _subUrlController,
+                              decoration: const InputDecoration(
+                                hintText: '输入 TVBox JSON 订阅 URL 或单站地址（按确定编辑）',
+                                prefixIcon: Icon(
+                                  Icons.link_rounded,
+                                  color: CupoColors.textSecondary,
+                                ),
                               ),
+                              onSubmitted: (_) => _importSubscription(),
                             ),
-                            onSubmitted: (_) => _importSubscription(),
                           ),
-                        ),
                         const SizedBox(width: 10),
                         FilledButton.icon(
                           onPressed: _isImporting ? null : _importSubscription,
@@ -639,23 +686,9 @@ class _SettingsPageState extends State<SettingsPage> {
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    SwitchListTile(
-                      contentPadding: EdgeInsets.zero,
-                      title: const Text(
-                        '启用豆瓣免 Key 高清剧照刮削',
-                        style: TextStyle(
-                          color: CupoColors.textPrimary,
-                          fontSize: 14,
-                          fontWeight: FontWeight.w600,
-                        ),
-                      ),
-                      subtitle: const Text(
-                        '自动拉取 16:9 横版剧照、评分与简介，本地磁盘缓存 30 天',
-                        style: TextStyle(
-                          color: CupoColors.textSecondary,
-                          fontSize: 12,
-                        ),
-                      ),
+                    _TvSwitchTile(
+                      title: '启用豆瓣免 Key 高清剧照刮削',
+                      subtitle: '自动拉取 16:9 横版剧照、评分与简介，本地磁盘缓存 30 天',
                       value: initialized ? storage.doubanScrapeEnabled : true,
                       onChanged: (v) async {
                         await storage.setDoubanScrapeEnabled(v);
@@ -666,11 +699,11 @@ class _SettingsPageState extends State<SettingsPage> {
                     Row(
                       children: [
                         Expanded(
-                          child: TextField(
+                          child: CupoTvTextField(
                             controller: _tmdbController,
                             decoration: const InputDecoration(
                               labelText: '可选 TMDB API Key / Bearer Token',
-                              hintText: '留空则纯免 Key 走豆瓣高清剧照',
+                              hintText: '留空则纯免 Key 走豆瓣高清剧照（按确定编辑）',
                             ),
                           ),
                         ),
@@ -730,16 +763,9 @@ class _SettingsPageState extends State<SettingsPage> {
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    SwitchListTile(
-                      contentPadding: EdgeInsets.zero,
-                      title: const Text(
-                        '启用 GPU 硬件解码 (VideoToolbox / D3D11 / MediaCodec)',
-                        style: TextStyle(
-                          color: CupoColors.textPrimary,
-                          fontSize: 14,
-                          fontWeight: FontWeight.w600,
-                        ),
-                      ),
+                    _TvSwitchTile(
+                      title:
+                          '启用 GPU 硬件解码 (VideoToolbox / D3D11 / MediaCodec)',
                       value: initialized ? storage.hardwareDecode : true,
                       onChanged: (v) async {
                         await storage.setHardwareDecode(v);
@@ -762,28 +788,24 @@ class _SettingsPageState extends State<SettingsPage> {
                           child: Align(
                             alignment: Alignment.centerRight,
                             child: Wrap(
-                              spacing: 6,
-                              runSpacing: 6,
+                              spacing: 8,
+                              runSpacing: 8,
                               alignment: WrapAlignment.end,
                               children: [
                                 for (final rate in const [1.0, 1.25, 1.5, 2.0])
-                                  ChoiceChip(
-                                    label: Text('${rate}x'),
+                                  CupoFocusPill(
+                                    label: '${rate}x',
                                     selected: initialized &&
                                         (storage.defaultSpeed - rate).abs() <
                                             0.01,
-                                    selectedColor: CupoColors.red,
+                                    fontSize: 12,
+                                    borderRadius: 10,
                                     backgroundColor: CupoColors.surfaceElevated,
-                                    labelStyle: TextStyle(
-                                      color: initialized &&
-                                              (storage.defaultSpeed - rate)
-                                                      .abs() <
-                                                  0.01
-                                          ? Colors.white
-                                          : CupoColors.textPrimary,
-                                      fontSize: 12,
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 12,
+                                      vertical: 6,
                                     ),
-                                    onSelected: (_) async {
+                                    onSelect: () async {
                                       await storage.setDefaultSpeed(rate);
                                       if (mounted) setState(() {});
                                     },
@@ -810,8 +832,8 @@ class _SettingsPageState extends State<SettingsPage> {
                           child: Align(
                             alignment: Alignment.centerRight,
                             child: Wrap(
-                              spacing: 6,
-                              runSpacing: 6,
+                              spacing: 8,
+                              runSpacing: 8,
                               alignment: WrapAlignment.end,
                               children: [
                                 for (final mode in const [
@@ -820,20 +842,18 @@ class _SettingsPageState extends State<SettingsPage> {
                                   ('16:9', '16:9'),
                                   ('4:3', '4:3'),
                                 ])
-                                  ChoiceChip(
-                                    label: Text(mode.$2),
+                                  CupoFocusPill(
+                                    label: mode.$2,
                                     selected: initialized &&
                                         storage.aspectRatioMode == mode.$1,
-                                    selectedColor: CupoColors.red,
+                                    fontSize: 12,
+                                    borderRadius: 10,
                                     backgroundColor: CupoColors.surfaceElevated,
-                                    labelStyle: TextStyle(
-                                      color: initialized &&
-                                              storage.aspectRatioMode == mode.$1
-                                          ? Colors.white
-                                          : CupoColors.textPrimary,
-                                      fontSize: 12,
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 12,
+                                      vertical: 6,
                                     ),
-                                    onSelected: (_) async {
+                                    onSelect: () async {
                                       await storage.setAspectRatioMode(mode.$1);
                                       if (mounted) setState(() {});
                                     },
@@ -851,7 +871,7 @@ class _SettingsPageState extends State<SettingsPage> {
                         SizedBox(width: 12),
                         Expanded(
                           child: Text(
-                            'CupO-X v1.0.3 · 跨平台原生 4K 影院',
+                            'CupO-X v1.0.4 · 跨平台原生 4K 影院',
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
                             textAlign: TextAlign.end,
@@ -868,6 +888,275 @@ class _SettingsPageState extends State<SettingsPage> {
               ),
             ],
           ),
+        ),
+      ),
+    ),
+    );
+  }
+
+  Widget _buildTvQuickActionsCard({
+    required bool quarkBound,
+    required CloudAccountInfo? quarkAccount,
+  }) {
+    final quarkSubtitle = quarkBound
+        ? (quarkAccount != null
+            ? '已绑定：${quarkAccount.nickname} · 按确定重新扫码'
+            : '已绑定夸克网盘 · 按确定刷新或重新扫码')
+        : '手机夸克扫码 · 免填 Cookie 秒开 4K 无损原画';
+
+    return _SettingsSection(
+      title: 'TV / 快捷操作',
+      subtitle: '遥控器进设置首屏直达，按确定即可呼出大屏二维码',
+      child: LayoutBuilder(
+        builder: (_, constraints) {
+          final sideBySide = constraints.maxWidth >= 520;
+          final leftCard = _TvQuickActionTile(
+            key: const ValueKey('settings_quick_quark_qr'),
+            icon: quarkBound
+                ? Icons.verified_rounded
+                : Icons.qr_code_scanner_rounded,
+            accentColor: quarkBound ? CupoColors.success : CupoColors.red,
+            badgeText: quarkBound ? '已绑定' : '4K 推荐',
+            title: '夸克扫码登录（4K 原盘）',
+            subtitle: quarkSubtitle,
+            onTap: _showQuarkQrLoginDialog,
+          );
+          final rightCard = _TvQuickActionTile(
+            key: const ValueKey('settings_quick_lan_push'),
+            icon: Icons.qr_code_2_rounded,
+            accentColor: CupoColors.gold,
+            badgeText: 'TV 导源',
+            title: '手机扫码推送配置（TV 导源）',
+            subtitle: '手机浏览器扫码 · 一键推送订阅链接、Cookie 或 TMDB',
+            onTap: _showLanPushQrDialog,
+          );
+
+          if (sideBySide) {
+            return Row(
+              children: [
+                Expanded(child: leftCard),
+                const SizedBox(width: 14),
+                Expanded(child: rightCard),
+              ],
+            );
+          }
+          return Column(
+            children: [
+              leftCard,
+              const SizedBox(height: 12),
+              rightCard,
+            ],
+          );
+        },
+      ),
+    );
+  }
+}
+
+class _TvQuickActionTile extends StatelessWidget {
+  const _TvQuickActionTile({
+    super.key,
+    required this.icon,
+    required this.accentColor,
+    required this.badgeText,
+    required this.title,
+    required this.subtitle,
+    required this.onTap,
+  });
+
+  final IconData icon;
+  final Color accentColor;
+  final String badgeText;
+  final String title;
+  final String subtitle;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    return CupoFocusableBox(
+      onTap: onTap,
+      builder: (_, focused, hovered) => AnimatedScale(
+        scale: focused ? 1.02 : 1.0,
+        duration: const Duration(milliseconds: 140),
+        curve: Curves.easeOutCubic,
+        child: AnimatedContainer(
+          duration: const Duration(milliseconds: 150),
+          padding: const EdgeInsets.all(16),
+          decoration: BoxDecoration(
+            gradient: LinearGradient(
+              begin: Alignment.topLeft,
+              end: Alignment.bottomRight,
+              colors: [
+                accentColor.withValues(alpha: focused ? 0.26 : 0.14),
+                CupoColors.surfaceElevated,
+              ],
+            ),
+            borderRadius: BorderRadius.circular(15),
+            border: Border.all(
+              color: focused
+                  ? Colors.white
+                  : accentColor.withValues(alpha: hovered ? 0.72 : 0.45),
+              width: focused ? 2.2 : 1.2,
+            ),
+            boxShadow: focused
+                ? [
+                    BoxShadow(
+                      color: Colors.white.withValues(alpha: 0.2),
+                      blurRadius: 14,
+                    ),
+                  ]
+                : const [],
+          ),
+          child: Row(
+            children: [
+              Container(
+                width: 46,
+                height: 46,
+                decoration: BoxDecoration(
+                  color: accentColor.withValues(alpha: 0.2),
+                  borderRadius: BorderRadius.circular(12),
+                  border: Border.all(
+                    color: accentColor.withValues(alpha: 0.45),
+                  ),
+                ),
+                child: Icon(icon, color: accentColor, size: 24),
+              ),
+              const SizedBox(width: 14),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Row(
+                      children: [
+                        Expanded(
+                          child: Text(
+                            title,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
+                              color: Colors.white,
+                              fontSize: 14.5,
+                              fontWeight: FontWeight.w800,
+                            ),
+                          ),
+                        ),
+                        const SizedBox(width: 6),
+                        Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 7,
+                            vertical: 2,
+                          ),
+                          decoration: BoxDecoration(
+                            color: accentColor.withValues(alpha: 0.22),
+                            borderRadius: BorderRadius.circular(6),
+                            border: Border.all(
+                              color: accentColor.withValues(alpha: 0.55),
+                            ),
+                          ),
+                          child: Text(
+                            badgeText,
+                            style: TextStyle(
+                              color: accentColor,
+                              fontSize: 10.5,
+                              fontWeight: FontWeight.w700,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 5),
+                    Text(
+                      subtitle,
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        color: CupoColors.textSecondary,
+                        fontSize: 12,
+                        height: 1.35,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _TvSwitchTile extends StatelessWidget {
+  const _TvSwitchTile({
+    required this.title,
+    this.subtitle,
+    required this.value,
+    required this.onChanged,
+  });
+
+  final String title;
+  final String? subtitle;
+  final bool value;
+  final ValueChanged<bool> onChanged;
+
+  @override
+  Widget build(BuildContext context) {
+    return CupoFocusableBox(
+      onTap: () => onChanged(!value),
+      builder: (_, focused, hovered) => AnimatedContainer(
+        duration: const Duration(milliseconds: 140),
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+        decoration: BoxDecoration(
+          color: focused || hovered
+              ? CupoColors.surfaceElevated
+              : Colors.transparent,
+          borderRadius: BorderRadius.circular(12),
+          border: Border.all(
+            color: focused
+                ? Colors.white
+                : (hovered ? CupoColors.hairlineStrong : CupoColors.hairline),
+            width: focused ? 2.0 : 1.0,
+          ),
+        ),
+        child: Row(
+          children: [
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Text(
+                    title,
+                    style: TextStyle(
+                      color: focused ? Colors.white : CupoColors.textPrimary,
+                      fontSize: 14,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                  if (subtitle != null && subtitle!.isNotEmpty) ...[
+                    const SizedBox(height: 3),
+                    Text(
+                      subtitle!,
+                      style: const TextStyle(
+                        color: CupoColors.textSecondary,
+                        fontSize: 12,
+                      ),
+                    ),
+                  ],
+                ],
+              ),
+            ),
+            const SizedBox(width: 12),
+            ExcludeFocus(
+              child: IgnorePointer(
+                child: Switch(
+                  value: value,
+                  onChanged: (_) {},
+                ),
+              ),
+            ),
+          ],
         ),
       ),
     );
@@ -1151,6 +1440,7 @@ class _QuarkQrLoginDialogState extends State<_QuarkQrLoginDialog> {
       ),
       actions: [
         TextButton(
+          autofocus: true,
           onPressed: () => Navigator.of(context).pop(),
           child: const Text('关闭'),
         ),
@@ -1637,6 +1927,7 @@ class _LanPushQrDialogState extends State<_LanPushQrDialog> {
       ),
       actions: [
         FilledButton(
+          autofocus: true,
           onPressed: () => Navigator.of(context).pop(),
           child: const Text('完成并关闭服务'),
         ),

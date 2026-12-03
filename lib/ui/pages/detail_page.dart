@@ -10,6 +10,7 @@ import '../../core/sources/source_manager.dart';
 import '../../core/utils/title_cleaner.dart';
 import '../theme/cupo_theme.dart';
 import '../widgets/cinema_backdrop.dart';
+import '../widgets/tv_focusable.dart';
 import 'player_page.dart';
 
 /// Full-bleed immersive detail page (zero mini-player window!) featuring
@@ -167,6 +168,7 @@ class _DetailPageState extends State<DetailPage> {
   @override
   Widget build(BuildContext context) {
     final isWide = CupoBreakpoints.isWide(context);
+    final viewPadding = MediaQuery.paddingOf(context);
     final cleanTitle = TitleCleaner.cleanTitle(_vod.title);
     final effectiveYear =
         _vod.year.isNotEmpty ? _vod.year : (_meta?.year ?? '');
@@ -174,6 +176,14 @@ class _DetailPageState extends State<DetailPage> {
         ((_meta != null && _meta!.hasValidRating) ? _meta!.rating : null);
     final overview =
         _vod.content.isNotEmpty ? _vod.content : (_meta?.overview ?? '');
+    final metaGenres = _meta?.genres ?? const <String>[];
+    final existingGenreTags = <String>[
+      if (_vod.typeName.isNotEmpty) _vod.typeName,
+      ...metaGenres,
+    ];
+    final cleanRemark = TitleCleaner.cleanRemarks(_vod.remarks);
+    final showRemarkPill = cleanRemark.isNotEmpty &&
+        !TitleCleaner.isDuplicateRemarks(cleanRemark, existingGenreTags);
 
     final cleanDirector = TitleCleaner.cleanPeopleList(_vod.director);
     final cleanActor = TitleCleaner.cleanPeopleList(_vod.actor);
@@ -184,12 +194,18 @@ class _DetailPageState extends State<DetailPage> {
 
     return CallbackShortcuts(
       bindings: <ShortcutActivator, VoidCallback>{
+        // Keep Escape / browserBack for desktop keyboards; Android TV hardware
+        // KEYCODE_BACK natively pops this route once via didPopRoute without
+        // leaking a second back event to the underlying CupoShell.
         const SingleActivator(LogicalKeyboardKey.escape): () {
+          Navigator.of(context).maybePop();
+        },
+        const SingleActivator(LogicalKeyboardKey.browserBack): () {
           Navigator.of(context).maybePop();
         },
       },
       child: Focus(
-        autofocus: true,
+        canRequestFocus: false,
         child: Scaffold(
           backgroundColor: CupoColors.canvas,
           body: Stack(
@@ -256,14 +272,8 @@ class _DetailPageState extends State<DetailPage> {
                                           _MetaPill(text: _vod.typeName),
                                         if (_vod.siteName.isNotEmpty)
                                           _MetaPill(text: _vod.siteName),
-                                        if (TitleCleaner.cleanRemarks(
-                                          _vod.remarks,
-                                        ).isNotEmpty)
-                                          _MetaPill(
-                                            text: TitleCleaner.cleanRemarks(
-                                              _vod.remarks,
-                                            ),
-                                          ),
+                                        if (showRemarkPill)
+                                          _MetaPill(text: cleanRemark),
                                       ],
                                     ),
                                   ],
@@ -279,8 +289,11 @@ class _DetailPageState extends State<DetailPage> {
                   // Actions, Cast & Synopsis
                   SliverToBoxAdapter(
                     child: Padding(
-                      padding: EdgeInsets.symmetric(
-                        horizontal: isWide ? 36 : 18,
+                      padding: EdgeInsets.fromLTRB(
+                        (isWide ? 36 : 18) + viewPadding.left,
+                        0,
+                        (isWide ? 36 : 18) + viewPadding.right,
+                        viewPadding.bottom,
                       ),
                       child: Column(
                         crossAxisAlignment: CrossAxisAlignment.start,
@@ -315,33 +328,51 @@ class _DetailPageState extends State<DetailPage> {
                           ],
                           if (overview.isNotEmpty) ...[
                             const SizedBox(height: 12),
-                            GestureDetector(
+                            CupoFocusableBox(
                               onTap: () => setState(
                                 () => _synopsisExpanded = !_synopsisExpanded,
                               ),
-                              child: Column(
-                                crossAxisAlignment: CrossAxisAlignment.start,
-                                children: [
-                                  Text(
-                                    overview,
-                                    maxLines: _synopsisExpanded ? 20 : 3,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: const TextStyle(
-                                      color: CupoColors.textSecondary,
-                                      fontSize: 14,
-                                      height: 1.6,
-                                    ),
+                              builder: (_, focused, hovered) => Container(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 10,
+                                  vertical: 8,
+                                ),
+                                decoration: BoxDecoration(
+                                  color: focused
+                                      ? Colors.white.withValues(alpha: 0.06)
+                                      : Colors.transparent,
+                                  borderRadius: BorderRadius.circular(10),
+                                  border: Border.all(
+                                    color: focused
+                                        ? Colors.white.withValues(alpha: 0.85)
+                                        : Colors.transparent,
+                                    width: 1.5,
                                   ),
-                                  const SizedBox(height: 4),
-                                  Text(
-                                    _synopsisExpanded ? '收起简介' : '展开完整简介',
-                                    style: const TextStyle(
-                                      color: CupoColors.textPrimary,
-                                      fontSize: 12,
-                                      fontWeight: FontWeight.w600,
+                                ),
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    Text(
+                                      overview,
+                                      maxLines: _synopsisExpanded ? 20 : 3,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: const TextStyle(
+                                        color: CupoColors.textSecondary,
+                                        fontSize: 14,
+                                        height: 1.6,
+                                      ),
                                     ),
-                                  ),
-                                ],
+                                    const SizedBox(height: 4),
+                                    Text(
+                                      _synopsisExpanded ? '收起简介' : '展开完整简介',
+                                      style: const TextStyle(
+                                        color: CupoColors.textPrimary,
+                                        fontSize: 12,
+                                        fontWeight: FontWeight.w600,
+                                      ),
+                                    ),
+                                  ],
+                                ),
                               ),
                             ),
                           ],
@@ -363,45 +394,49 @@ class _DetailPageState extends State<DetailPage> {
                   bottom: false,
                   child: Padding(
                     padding: const EdgeInsets.only(top: 16, left: 20),
-                    child: ClipRRect(
-                      borderRadius: BorderRadius.circular(24),
-                      child: BackdropFilter(
-                        filter: ImageFilter.blur(sigmaX: 16, sigmaY: 16),
-                        child: Material(
-                          color: const Color(0xB814171F),
-                          shape: RoundedRectangleBorder(
-                            borderRadius: BorderRadius.circular(24),
-                            side: const BorderSide(
-                              color: CupoColors.hairlineStrong,
+                    child: CupoFocusableBox(
+                      ensureVisibleOnFocus: false,
+                      onTap: () => Navigator.of(context).maybePop(),
+                      builder: (_, focused, hovered) => ClipRRect(
+                        borderRadius: BorderRadius.circular(24),
+                        child: BackdropFilter(
+                          filter: ImageFilter.blur(sigmaX: 16, sigmaY: 16),
+                          child: AnimatedContainer(
+                            duration: const Duration(milliseconds: 140),
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 14,
+                              vertical: 9,
                             ),
-                          ),
-                          child: InkWell(
-                            onTap: () => Navigator.of(context).maybePop(),
-                            borderRadius: BorderRadius.circular(24),
-                            child: const Padding(
-                              padding: EdgeInsets.symmetric(
-                                horizontal: 14,
-                                vertical: 9,
+                            decoration: BoxDecoration(
+                              color: focused || hovered
+                                  ? const Color(0xDD222736)
+                                  : const Color(0xB814171F),
+                              borderRadius: BorderRadius.circular(24),
+                              border: Border.all(
+                                color: focused
+                                    ? Colors.white
+                                    : CupoColors.hairlineStrong,
+                                width: focused ? 2.0 : 1.0,
                               ),
-                              child: Row(
-                                mainAxisSize: MainAxisSize.min,
-                                children: [
-                                  Icon(
-                                    Icons.arrow_back_ios_new_rounded,
-                                    size: 15,
+                            ),
+                            child: const Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Icon(
+                                  Icons.arrow_back_ios_new_rounded,
+                                  size: 15,
+                                  color: Colors.white,
+                                ),
+                                SizedBox(width: 6),
+                                Text(
+                                  '返回',
+                                  style: TextStyle(
                                     color: Colors.white,
+                                    fontSize: 13,
+                                    fontWeight: FontWeight.w600,
                                   ),
-                                  SizedBox(width: 6),
-                                  Text(
-                                    '返回',
-                                    style: TextStyle(
-                                      color: Colors.white,
-                                      fontSize: 13,
-                                      fontWeight: FontWeight.w600,
-                                    ),
-                                  ),
-                                ],
-                              ),
+                                ),
+                              ],
                             ),
                           ),
                         ),
@@ -428,6 +463,7 @@ class _DetailPageState extends State<DetailPage> {
       runSpacing: 10,
       children: [
         FilledButton.icon(
+          autofocus: true,
           onPressed: () {
             if (hasResume) {
               _openPlayer(
@@ -558,30 +594,18 @@ class _DetailPageState extends State<DetailPage> {
         const SizedBox(height: 10),
         SingleChildScrollView(
           scrollDirection: Axis.horizontal,
+          padding: const EdgeInsets.symmetric(vertical: 4),
           child: Row(
             children: [
               for (var i = 0; i < _vod.playSources.length; i++) ...[
-                if (i > 0) const SizedBox(width: 8),
-                ChoiceChip(
-                  label: Text(
-                    '${_vod.playSources[i].name} (${_vod.playSources[i].episodes.length})',
-                  ),
+                if (i > 0) const SizedBox(width: 10),
+                CupoFocusPill(
+                  key: ValueKey('detail_route_$i'),
+                  label:
+                      '${_vod.playSources[i].name} (${_vod.playSources[i].episodes.length})',
                   selected: i == _selectedRouteIndex,
-                  selectedColor: CupoColors.red,
-                  backgroundColor: CupoColors.surface,
-                  side: BorderSide(
-                    color: i == _selectedRouteIndex
-                        ? CupoColors.red
-                        : CupoColors.hairline,
-                  ),
-                  labelStyle: TextStyle(
-                    color: i == _selectedRouteIndex
-                        ? Colors.white
-                        : CupoColors.textPrimary,
-                    fontSize: 13,
-                    fontWeight: FontWeight.w600,
-                  ),
-                  onSelected: (_) {
+                  autoSelectOnFocus: true,
+                  onSelect: () {
                     setState(() {
                       _selectedRouteIndex = i;
                       _selectedChunkIndex = 0;
@@ -632,15 +656,25 @@ class _DetailPageState extends State<DetailPage> {
           const SizedBox(height: 14),
           SingleChildScrollView(
             scrollDirection: Axis.horizontal,
+            padding: const EdgeInsets.symmetric(vertical: 4),
             child: Row(
               children: [
                 for (var c = 0; c < chunkCount; c++) ...[
                   if (c > 0) const SizedBox(width: 8),
-                  _ChunkTab(
+                  CupoFocusPill(
+                    key: ValueKey('detail_chunk_$c'),
                     label:
                         '${c * _pageChunkSize + 1}-${((c + 1) * _pageChunkSize).clamp(1, ordered.length)}',
                     selected: c == safeChunk,
-                    onTap: () => setState(() => _selectedChunkIndex = c),
+                    autoSelectOnFocus: true,
+                    fontSize: 12,
+                    borderRadius: 8,
+                    selectedColor: CupoColors.surfaceElevated,
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 12,
+                      vertical: 6,
+                    ),
+                    onSelect: () => setState(() => _selectedChunkIndex = c),
                   ),
                 ],
               ],
@@ -680,26 +714,38 @@ class _DetailPageState extends State<DetailPage> {
                 return Tooltip(
                   message: fullName,
                   waitDuration: const Duration(milliseconds: 350),
-                  child: InkWell(
-                    borderRadius: BorderRadius.circular(10),
+                  child: CupoFocusableBox(
                     onTap: () => _openPlayer(
                       routeIndex: _selectedRouteIndex,
                       episodeIndex: entry.originalIndex,
                       positionMs: isResumedEp ? _history!.positionMs : 0,
                     ),
-                    child: Container(
+                    builder: (_, focused, hovered) => AnimatedContainer(
+                      duration: const Duration(milliseconds: 140),
                       padding: const EdgeInsets.symmetric(horizontal: 12),
                       decoration: BoxDecoration(
                         color: isResumedEp
-                            ? CupoColors.red.withValues(alpha: 0.18)
-                            : CupoColors.surface,
+                            ? CupoColors.red.withValues(alpha: 0.22)
+                            : (focused || hovered
+                                ? CupoColors.surfaceElevated
+                                : CupoColors.surface),
                         borderRadius: BorderRadius.circular(10),
                         border: Border.all(
-                          color: isResumedEp
-                              ? CupoColors.red
-                              : CupoColors.hairline,
-                          width: isResumedEp ? 1.3 : 1.0,
+                          color: focused
+                              ? Colors.white
+                              : (isResumedEp
+                                  ? CupoColors.red
+                                  : CupoColors.hairline),
+                          width: focused ? 2.0 : (isResumedEp ? 1.3 : 1.0),
                         ),
+                        boxShadow: focused
+                            ? [
+                                BoxShadow(
+                                  color: Colors.white.withValues(alpha: 0.16),
+                                  blurRadius: 10,
+                                ),
+                              ]
+                            : const [],
                       ),
                       alignment: hasLongNames
                           ? Alignment.centerLeft
@@ -723,11 +769,11 @@ class _DetailPageState extends State<DetailPage> {
                               maxLines: 1,
                               overflow: TextOverflow.ellipsis,
                               style: TextStyle(
-                                color: isResumedEp
+                                color: isResumedEp || focused
                                     ? Colors.white
                                     : CupoColors.textPrimary,
                                 fontSize: 13,
-                                fontWeight: isResumedEp
+                                fontWeight: isResumedEp || focused
                                     ? FontWeight.w700
                                     : FontWeight.w500,
                               ),
@@ -784,44 +830,6 @@ class _MetaPill extends StatelessWidget {
           color: color,
           fontSize: 12,
           fontWeight: FontWeight.w600,
-        ),
-      ),
-    );
-  }
-}
-
-class _ChunkTab extends StatelessWidget {
-  const _ChunkTab({
-    required this.label,
-    required this.selected,
-    required this.onTap,
-  });
-
-  final String label;
-  final bool selected;
-  final VoidCallback onTap;
-
-  @override
-  Widget build(BuildContext context) {
-    return InkWell(
-      onTap: onTap,
-      borderRadius: BorderRadius.circular(8),
-      child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-        decoration: BoxDecoration(
-          color: selected ? CupoColors.surfaceElevated : Colors.transparent,
-          borderRadius: BorderRadius.circular(8),
-          border: Border.all(
-            color: selected ? CupoColors.hairlineStrong : CupoColors.hairline,
-          ),
-        ),
-        child: Text(
-          label,
-          style: TextStyle(
-            color: selected ? Colors.white : CupoColors.textSecondary,
-            fontSize: 12,
-            fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
-          ),
         ),
       ),
     );

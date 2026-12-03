@@ -141,6 +141,29 @@ abstract final class TitleCleaner {
     return s.isNotEmpty && _pureRatingRemark.hasMatch(s);
   }
 
+  /// Returns true when [remarks] duplicates [genres] (for example,
+  /// `genres: ['剧情', '爱情']` and `remarks: '剧情 爱情'` or `'剧情/爱情'`).
+  static bool isDuplicateRemarks(String remarks, Iterable<String> genres) {
+    final cleaned = cleanRemarks(remarks).trim();
+    if (cleaned.isEmpty) return true;
+    final normalizedGenres = genres
+        .expand((g) => g.split(RegExp(r'[\s/|,，、·]+')))
+        .map((g) => g.trim().toLowerCase())
+        .where((g) => g.isNotEmpty)
+        .toList();
+    if (normalizedGenres.isEmpty) return false;
+    final genreSet = normalizedGenres.toSet();
+    final joined = normalizedGenres.join(' ');
+    if (cleaned.toLowerCase() == joined) return true;
+    final tokens = cleaned
+        .split(RegExp(r'[\s/|,，、·]+'))
+        .map((t) => t.trim().toLowerCase())
+        .where((t) => t.isNotEmpty)
+        .toList();
+    if (tokens.isEmpty) return true;
+    return tokens.every(genreSet.contains);
+  }
+
   /// Extracts a valid score in `(0.05, 10.0]`, returning `null` for `0` / `0.0` / invalid text.
   static double? extractScore(String raw) {
     final cleaned = cleanRemarks(raw);

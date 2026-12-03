@@ -7,6 +7,7 @@ import '../../core/models/vod_item.dart';
 import '../../core/sources/source_manager.dart';
 import '../theme/cupo_theme.dart';
 import '../widgets/poster_card.dart';
+import '../widgets/tv_focusable.dart';
 
 /// Single-shell multi-source live aggregate search page.
 /// Streams results concurrently from `SourceManager.searchStream`, pins
@@ -32,7 +33,6 @@ class SearchPage extends StatefulWidget {
 
 class _SearchPageState extends State<SearchPage> {
   final TextEditingController _controller = TextEditingController();
-  final FocusNode _inputFocus = FocusNode();
 
   StreamSubscription<SearchChunk>? _searchSub;
   final List<SearchChunk> _chunks = [];
@@ -69,7 +69,6 @@ class _SearchPageState extends State<SearchPage> {
   void dispose() {
     _searchSub?.cancel();
     _controller.dispose();
-    _inputFocus.dispose();
     super.dispose();
   }
 
@@ -142,8 +141,14 @@ class _SearchPageState extends State<SearchPage> {
         ? (MediaQuery.sizeOf(context).width >= 1240 ? 6 : 5)
         : 3;
 
+    final viewPadding = MediaQuery.paddingOf(context);
     return Padding(
-      padding: EdgeInsets.fromLTRB(isWide ? 32 : 16, 18, isWide ? 32 : 16, 0),
+      padding: EdgeInsets.fromLTRB(
+        isWide ? 32 : 16,
+        18 + viewPadding.top,
+        (isWide ? 32 : 16) + viewPadding.right,
+        viewPadding.bottom,
+      ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
@@ -151,9 +156,8 @@ class _SearchPageState extends State<SearchPage> {
           Row(
             children: [
               Expanded(
-                child: TextField(
+                child: CupoTvTextField(
                   controller: _controller,
-                  focusNode: _inputFocus,
                   textInputAction: TextInputAction.search,
                   onSubmitted: _startSearch,
                   style: const TextStyle(color: CupoColors.textPrimary),
@@ -224,27 +228,36 @@ class _SearchPageState extends State<SearchPage> {
               runSpacing: 8,
               children: [
                 for (final kw in history.take(16))
-                  InputChip(
-                    label: Text(kw),
-                    backgroundColor: CupoColors.surface,
-                    side: const BorderSide(color: CupoColors.hairline),
-                    labelStyle: const TextStyle(
-                      color: CupoColors.textPrimary,
-                      fontSize: 12.5,
+                  CupoFocusPill(
+                    key: ValueKey('search_hist_$kw'),
+                    label: kw,
+                    selected: false,
+                    autoSelectOnFocus: false,
+                    fontSize: 12.5,
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 12,
+                      vertical: 7,
                     ),
-                    deleteIcon: const Icon(
-                      Icons.close_rounded,
-                      size: 14,
-                      color: CupoColors.textMuted,
+                    borderRadius: 10,
+                    trailing: GestureDetector(
+                      behavior: HitTestBehavior.opaque,
+                      onTap: () async {
+                        await widget.sourceManager.storage
+                            .removeSearchHistory(kw);
+                        if (mounted) setState(() {});
+                      },
+                      child: const Padding(
+                        padding: EdgeInsets.all(2),
+                        child: Icon(
+                          Icons.close_rounded,
+                          size: 14,
+                          color: CupoColors.textMuted,
+                        ),
+                      ),
                     ),
-                    onPressed: () {
+                    onSelect: () {
                       _controller.text = kw;
                       _startSearch(kw);
-                    },
-                    onDeleted: () async {
-                      await widget.sourceManager.storage
-                          .removeSearchHistory(kw);
-                      if (mounted) setState(() {});
                     },
                   ),
               ],
@@ -281,53 +294,41 @@ class _SearchPageState extends State<SearchPage> {
               const SizedBox(height: 10),
               SingleChildScrollView(
                 scrollDirection: Axis.horizontal,
+                padding: const EdgeInsets.symmetric(vertical: 4),
                 child: Row(
                   children: [
-                    ChoiceChip(
-                      label: Text('全部 ($_totalResultCount)'),
+                    CupoFocusPill(
+                      key: const ValueKey('search_site_all'),
+                      label: '全部 ($_totalResultCount)',
                       selected: _selectedSiteFilter.isEmpty,
-                      selectedColor: CupoColors.red,
-                      backgroundColor: CupoColors.surface,
-                      side: BorderSide(
-                        color: _selectedSiteFilter.isEmpty
-                            ? CupoColors.red
-                            : CupoColors.hairline,
+                      autoSelectOnFocus: true,
+                      fontSize: 12.5,
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 14,
+                        vertical: 7,
                       ),
-                      labelStyle: TextStyle(
-                        color: _selectedSiteFilter.isEmpty
-                            ? Colors.white
-                            : CupoColors.textPrimary,
-                        fontSize: 12.5,
-                      ),
-                      onSelected: (_) =>
-                          setState(() => _selectedSiteFilter = ''),
+                      onSelect: () => setState(() => _selectedSiteFilter = ''),
                     ),
                     for (final chunk in _chunks) ...[
-                      const SizedBox(width: 8),
-                      ChoiceChip(
-                        avatar: chunk.isPanSite
+                      const SizedBox(width: 10),
+                      CupoFocusPill(
+                        key: ValueKey('search_site_${chunk.siteKey}'),
+                        leading: chunk.isPanSite
                             ? const Icon(
                                 Icons.cloud_done_rounded,
                                 size: 15,
                                 color: CupoColors.gold,
                               )
                             : null,
-                        label: Text('${chunk.siteName} (${chunk.items.length})'),
+                        label: '${chunk.siteName} (${chunk.items.length})',
                         selected: _selectedSiteFilter == chunk.siteKey,
-                        selectedColor: CupoColors.red,
-                        backgroundColor: CupoColors.surface,
-                        side: BorderSide(
-                          color: _selectedSiteFilter == chunk.siteKey
-                              ? CupoColors.red
-                              : CupoColors.hairline,
+                        autoSelectOnFocus: true,
+                        fontSize: 12.5,
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 14,
+                          vertical: 7,
                         ),
-                        labelStyle: TextStyle(
-                          color: _selectedSiteFilter == chunk.siteKey
-                              ? Colors.white
-                              : CupoColors.textPrimary,
-                          fontSize: 12.5,
-                        ),
-                        onSelected: (_) => setState(
+                        onSelect: () => setState(
                           () => _selectedSiteFilter = chunk.siteKey,
                         ),
                       ),

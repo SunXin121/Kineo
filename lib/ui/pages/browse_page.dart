@@ -7,6 +7,7 @@ import '../../core/utils/title_cleaner.dart';
 import '../theme/cupo_theme.dart';
 import '../widgets/cinema_backdrop.dart';
 import '../widgets/poster_card.dart';
+import '../widgets/tv_focusable.dart';
 
 /// Browse Cinema Wall: compact `CinemaBackdrop` synced to hovered/focused card,
 /// category pill strip, adaptive multi-column poster grid (3 cols mobile, 5-6
@@ -37,6 +38,7 @@ class _BrowsePageState extends State<BrowsePage> {
   final List<VodItem> _items = [];
 
   VodItem? _previewItem;
+  String _previewCategoryId = '';
   MediaMeta? _previewMeta;
   String _lastMetaKey = '';
 
@@ -71,6 +73,7 @@ class _BrowsePageState extends State<BrowsePage> {
   void _syncSiteAndLoad() {
     _lastSiteKey = widget.sourceManager.activeSite?.key ?? '';
     _previewItem = null;
+    _previewCategoryId = '';
     _previewMeta = null;
     _lastMetaKey = '';
     final categories = widget.sourceManager.homeData.categories;
@@ -98,9 +101,9 @@ class _BrowsePageState extends State<BrowsePage> {
       _isLoading = false;
       _hasMore = true;
       _items.clear();
-      _previewItem = null;
-      _previewMeta = null;
-      _lastMetaKey = '';
+      // Keep the existing _previewItem mounted while the new category loads so
+      // the hero sliver never unmounts and the category pill FocusNode is never
+      // dropped during D-Pad left/right browsing.
     });
     await _loadNextPage();
   }
@@ -126,7 +129,10 @@ class _BrowsePageState extends State<BrowsePage> {
             }
           }
           _page++;
-          if (_previewItem == null && _items.isNotEmpty) {
+          if (_items.isNotEmpty &&
+              (_previewItem == null ||
+                  _previewCategoryId != _selectedTypeId)) {
+            _previewCategoryId = _selectedTypeId;
             _updatePreview(_items.first, notify: false);
           }
         }
@@ -165,6 +171,12 @@ class _BrowsePageState extends State<BrowsePage> {
   @override
   Widget build(BuildContext context) {
     final isWide = CupoBreakpoints.isWide(context);
+    final viewPadding = MediaQuery.paddingOf(context);
+    final topInset = viewPadding.top;
+    final rightInset = viewPadding.right;
+    final bottomInset = viewPadding.bottom;
+    final leftPad = isWide ? 32.0 : 16.0;
+    final rightPad = (isWide ? 32.0 : 16.0) + rightInset;
     final categories = widget.sourceManager.homeData.categories;
     final preview = _previewItem ?? (_items.isNotEmpty ? _items.first : null);
     final columns = isWide
@@ -174,99 +186,105 @@ class _BrowsePageState extends State<BrowsePage> {
     return CustomScrollView(
       controller: _scrollController,
       slivers: [
-        if (preview != null)
-          SliverToBoxAdapter(
-            child: CinemaBackdrop(
-              title: preview.title,
-              posterUrl: preview.posterUrl,
-              meta: _previewMeta,
-              height: isWide ? 245 : 210,
-              compact: true,
-              overlay: Padding(
-                padding: EdgeInsets.fromLTRB(
-                  isWide ? 32 : 16,
-                  18,
-                  isWide ? 32 : 16,
-                  18,
-                ),
-                child: Align(
-                  alignment: Alignment.bottomLeft,
-                  child: ConstrainedBox(
-                    constraints: BoxConstraints(
-                      maxWidth: isWide ? 540 : double.infinity,
+        SliverToBoxAdapter(
+          key: const ValueKey('browse_hero_backdrop'),
+          child: preview == null
+              ? const SizedBox.shrink()
+              : CinemaBackdrop(
+                  title: preview.title,
+                  posterUrl: preview.posterUrl,
+                  meta: _previewMeta,
+                  height: (isWide ? 245 : 210) + topInset,
+                  compact: true,
+                  overlay: Padding(
+                    padding: EdgeInsets.fromLTRB(
+                      leftPad,
+                      18 + topInset,
+                      rightPad,
+                      18,
                     ),
-                    child: Column(
-                      mainAxisSize: MainAxisSize.min,
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(
-                          TitleCleaner.cleanTitle(preview.title),
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: TextStyle(
-                            color: CupoColors.textPrimary,
-                            fontSize: isWide ? 24 : 20,
-                            fontWeight: FontWeight.w800,
-                          ),
+                    child: Align(
+                      alignment: Alignment.bottomLeft,
+                      child: ConstrainedBox(
+                        constraints: BoxConstraints(
+                          maxWidth: isWide ? 540 : double.infinity,
                         ),
-                        const SizedBox(height: 6),
-                        Text(
-                          (_previewMeta?.overview.isNotEmpty == true)
-                              ? _previewMeta!.overview
-                              : (TitleCleaner.cleanRemarks(preview.remarks)
-                                      .isNotEmpty
-                                  ? TitleCleaner.cleanRemarks(preview.remarks)
-                                  : preview.siteName),
-                          maxLines: 2,
-                          overflow: TextOverflow.ellipsis,
-                          style: const TextStyle(
-                            color: CupoColors.textSecondary,
-                            fontSize: 13,
-                            height: 1.45,
-                          ),
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              TitleCleaner.cleanTitle(preview.title),
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                color: CupoColors.textPrimary,
+                                fontSize: isWide ? 24 : 20,
+                                fontWeight: FontWeight.w800,
+                              ),
+                            ),
+                            const SizedBox(height: 6),
+                            Text(
+                              (_previewMeta?.overview.isNotEmpty == true)
+                                  ? _previewMeta!.overview
+                                  : (TitleCleaner.cleanRemarks(preview.remarks)
+                                          .isNotEmpty
+                                      ? TitleCleaner.cleanRemarks(
+                                          preview.remarks,
+                                        )
+                                      : preview.siteName),
+                              maxLines: 2,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(
+                                color: CupoColors.textSecondary,
+                                fontSize: 13,
+                                height: 1.45,
+                              ),
+                            ),
+                          ],
                         ),
-                      ],
+                      ),
                     ),
                   ),
                 ),
-              ),
-            ),
-          ),
+        ),
 
-        // Category pills
+        // Category pills (120ms debounced focus-to-switch on TV D-Pad)
         if (categories.isNotEmpty)
           SliverToBoxAdapter(
-            child: SizedBox(
-              height: 52,
-              child: ListView.separated(
-                scrollDirection: Axis.horizontal,
-                padding: EdgeInsets.symmetric(
-                  horizontal: isWide ? 32 : 16,
-                  vertical: 8,
-                ),
+            key: const ValueKey('browse_category_strip'),
+            child: Padding(
+              padding: EdgeInsets.only(top: preview == null ? topInset : 0),
+              child: SizedBox(
+                height: 56,
+                child: ListView.separated(
+                  scrollDirection: Axis.horizontal,
+                  padding: EdgeInsets.fromLTRB(
+                    leftPad,
+                    9,
+                    rightPad,
+                    9,
+                  ),
                 itemCount: categories.length,
-                separatorBuilder: (_, _) => const SizedBox(width: 8),
+                separatorBuilder: (_, _) => const SizedBox(width: 10),
                 itemBuilder: (_, idx) {
                   final cat = categories[idx];
                   final selected = cat.typeId == _selectedTypeId;
-                  return ChoiceChip(
-                    label: Text(cat.typeName),
+                  return CupoFocusPill(
+                    key: ValueKey('browse_cat_${cat.typeId}'),
+                    label: cat.typeName,
                     selected: selected,
-                    selectedColor: CupoColors.red,
-                    backgroundColor: CupoColors.surface,
-                    side: BorderSide(
-                      color: selected ? CupoColors.red : CupoColors.hairline,
+                    autoSelectOnFocus: true,
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 15,
+                      vertical: 8,
                     ),
-                    labelStyle: TextStyle(
-                      color: selected ? Colors.white : CupoColors.textPrimary,
-                      fontSize: 13,
-                      fontWeight: FontWeight.w600,
-                    ),
-                    onSelected: (_) => _selectCategory(cat.typeId),
+                    onSelect: () => _selectCategory(cat.typeId),
                   );
                 },
               ),
             ),
+          ),
           ),
 
         if (_items.isEmpty && !_isLoading)
@@ -282,10 +300,10 @@ class _BrowsePageState extends State<BrowsePage> {
         else
           SliverPadding(
             padding: EdgeInsets.fromLTRB(
-              isWide ? 32 : 16,
+              leftPad,
               10,
-              isWide ? 32 : 16,
-              32,
+              rightPad,
+              32 + bottomInset,
             ),
             sliver: SliverGrid(
               gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(

@@ -811,7 +811,8 @@ class _PlayerPageState extends State<PlayerPage> {
       _toggleMute();
       return KeyEventResult.handled;
     }
-    if (key == LogicalKeyboardKey.escape) {
+    if (key == LogicalKeyboardKey.escape ||
+        key == LogicalKeyboardKey.browserBack) {
       if (_isDesktop && _isDesktopFullscreen) {
         _toggleDesktopFullscreen();
       } else {

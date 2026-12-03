@@ -118,7 +118,10 @@ abstract final class CupoTheme {
         ),
         focusedBorder: OutlineInputBorder(
           borderRadius: BorderRadius.circular(12),
-          borderSide: const BorderSide(color: CupoColors.red, width: 1.4),
+          borderSide: BorderSide(
+            color: Colors.white.withValues(alpha: 0.92),
+            width: 1.8,
+          ),
         ),
       ),
       filledButtonTheme: FilledButtonThemeData(
@@ -133,6 +136,19 @@ abstract final class CupoTheme {
             fontSize: 14,
             fontWeight: FontWeight.w600,
           ),
+        ).copyWith(
+          side: WidgetStateProperty.resolveWith((states) {
+            if (states.contains(WidgetState.focused)) {
+              return const BorderSide(color: Colors.white, width: 2.0);
+            }
+            return BorderSide.none;
+          }),
+          overlayColor: WidgetStateProperty.resolveWith((states) {
+            if (states.contains(WidgetState.focused)) {
+              return Colors.white.withValues(alpha: 0.16);
+            }
+            return null;
+          }),
         ),
       ),
       outlinedButtonTheme: OutlinedButtonThemeData(
@@ -147,6 +163,19 @@ abstract final class CupoTheme {
             fontSize: 14,
             fontWeight: FontWeight.w600,
           ),
+        ).copyWith(
+          side: WidgetStateProperty.resolveWith((states) {
+            if (states.contains(WidgetState.focused)) {
+              return const BorderSide(color: Colors.white, width: 2.0);
+            }
+            return const BorderSide(color: CupoColors.hairlineStrong);
+          }),
+          backgroundColor: WidgetStateProperty.resolveWith((states) {
+            if (states.contains(WidgetState.focused)) {
+              return Colors.white.withValues(alpha: 0.12);
+            }
+            return null;
+          }),
         ),
       ),
       textButtonTheme: TextButtonThemeData(
@@ -155,6 +184,38 @@ abstract final class CupoTheme {
           shape: RoundedRectangleBorder(
             borderRadius: BorderRadius.circular(10),
           ),
+        ).copyWith(
+          side: WidgetStateProperty.resolveWith((states) {
+            if (states.contains(WidgetState.focused)) {
+              return const BorderSide(color: Colors.white, width: 1.8);
+            }
+            return BorderSide.none;
+          }),
+          backgroundColor: WidgetStateProperty.resolveWith((states) {
+            if (states.contains(WidgetState.focused)) {
+              return Colors.white.withValues(alpha: 0.10);
+            }
+            return null;
+          }),
+        ),
+      ),
+      iconButtonTheme: IconButtonThemeData(
+        style: ButtonStyle(
+          shape: WidgetStateProperty.all(
+            RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+          ),
+          side: WidgetStateProperty.resolveWith((states) {
+            if (states.contains(WidgetState.focused)) {
+              return const BorderSide(color: Colors.white, width: 1.8);
+            }
+            return BorderSide.none;
+          }),
+          backgroundColor: WidgetStateProperty.resolveWith((states) {
+            if (states.contains(WidgetState.focused)) {
+              return Colors.white.withValues(alpha: 0.12);
+            }
+            return null;
+          }),
         ),
       ),
       switchTheme: SwitchThemeData(

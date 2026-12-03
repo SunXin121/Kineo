@@ -4,6 +4,7 @@ import '../../core/models/live_models.dart';
 import '../../core/models/site_config.dart';
 import '../../core/sources/source_manager.dart';
 import '../theme/cupo_theme.dart';
+import '../widgets/tv_focusable.dart';
 import 'player_page.dart';
 
 /// Live TV Page: source selector, group bar, multi-line channel grid, and
@@ -154,8 +155,14 @@ class _LivePageState extends State<LivePage> {
         : _selectedGroupIndex.clamp(0, _groups.length - 1);
     final currentGroup = _groups.isNotEmpty ? _groups[safeGroupIdx] : null;
 
+    final viewPadding = MediaQuery.paddingOf(context);
     return Padding(
-      padding: EdgeInsets.fromLTRB(isWide ? 32 : 16, 18, isWide ? 32 : 16, 0),
+      padding: EdgeInsets.fromLTRB(
+        isWide ? 32 : 16,
+        18 + viewPadding.top,
+        (isWide ? 32 : 16) + viewPadding.right,
+        viewPadding.bottom,
+      ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
@@ -174,27 +181,22 @@ class _LivePageState extends State<LivePage> {
               Expanded(
                 child: SingleChildScrollView(
                   scrollDirection: Axis.horizontal,
+                  padding: const EdgeInsets.symmetric(vertical: 4),
                   child: Row(
                     children: [
                       for (var i = 0; i < sources.length; i++) ...[
                         if (i > 0) const SizedBox(width: 8),
-                        ChoiceChip(
-                          label: Text(sources[i].name),
+                        CupoFocusPill(
+                          key: ValueKey('live_src_$i'),
+                          label: sources[i].name,
                           selected: i == _selectedSourceIndex,
-                          selectedColor: CupoColors.red,
-                          backgroundColor: CupoColors.surface,
-                          side: BorderSide(
-                            color: i == _selectedSourceIndex
-                                ? CupoColors.red
-                                : CupoColors.hairline,
+                          autoSelectOnFocus: false,
+                          fontSize: 12.5,
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 14,
+                            vertical: 7,
                           ),
-                          labelStyle: TextStyle(
-                            color: i == _selectedSourceIndex
-                                ? Colors.white
-                                : CupoColors.textPrimary,
-                            fontSize: 12.5,
-                          ),
-                          onSelected: (_) => _loadSource(i, sources[i]),
+                          onSelect: () => _loadSource(i, sources[i]),
                         ),
                       ],
                     ],
@@ -216,45 +218,28 @@ class _LivePageState extends State<LivePage> {
           if (_groups.isNotEmpty) ...[
             const SizedBox(height: 12),
             SizedBox(
-              height: 40,
+              height: 46,
               child: ListView.separated(
                 scrollDirection: Axis.horizontal,
+                padding: const EdgeInsets.symmetric(vertical: 4),
                 itemCount: _groups.length,
                 separatorBuilder: (_, _) => const SizedBox(width: 8),
                 itemBuilder: (_, idx) {
                   final g = _groups[idx];
                   final selected = idx == safeGroupIdx;
-                  return InkWell(
-                    onTap: () => setState(() => _selectedGroupIndex = idx),
-                    borderRadius: BorderRadius.circular(10),
-                    child: Container(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 14,
-                        vertical: 8,
-                      ),
-                      decoration: BoxDecoration(
-                        color: selected
-                            ? CupoColors.surfaceElevated
-                            : CupoColors.surface,
-                        borderRadius: BorderRadius.circular(10),
-                        border: Border.all(
-                          color: selected
-                              ? CupoColors.hairlineStrong
-                              : CupoColors.hairline,
-                        ),
-                      ),
-                      child: Text(
-                        '${g.name} (${g.channels.length})',
-                        style: TextStyle(
-                          color: selected
-                              ? Colors.white
-                              : CupoColors.textSecondary,
-                          fontSize: 12.5,
-                          fontWeight:
-                              selected ? FontWeight.w700 : FontWeight.w500,
-                        ),
-                      ),
+                  return CupoFocusPill(
+                    key: ValueKey('live_group_${g.name}_$idx'),
+                    label: '${g.name} (${g.channels.length})',
+                    selected: selected,
+                    autoSelectOnFocus: true,
+                    fontSize: 12.5,
+                    borderRadius: 10,
+                    selectedColor: CupoColors.surfaceElevated,
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 14,
+                      vertical: 8,
                     ),
+                    onSelect: () => setState(() => _selectedGroupIndex = idx),
                   );
                 },
               ),
@@ -294,69 +279,93 @@ class _LivePageState extends State<LivePage> {
                             itemCount: currentGroup.channels.length,
                             itemBuilder: (_, idx) {
                               final ch = currentGroup.channels[idx];
-                              return InkWell(
-                                borderRadius: BorderRadius.circular(14),
+                              return CupoFocusableBox(
                                 onTap: () => _openLivePlayer(safeGroupIdx, idx),
-                                child: Container(
-                                  padding: const EdgeInsets.symmetric(
-                                    horizontal: 14,
-                                    vertical: 12,
-                                  ),
-                                  decoration: BoxDecoration(
-                                    color: CupoColors.surface,
-                                    borderRadius: BorderRadius.circular(14),
-                                    border:
-                                        Border.all(color: CupoColors.hairline),
-                                  ),
-                                  child: Row(
-                                    children: [
-                                      Container(
-                                        width: 36,
-                                        height: 36,
-                                        decoration: BoxDecoration(
-                                          color: CupoColors.red
-                                              .withValues(alpha: 0.16),
-                                          borderRadius:
-                                              BorderRadius.circular(10),
-                                        ),
-                                        child: const Icon(
-                                          Icons.live_tv_rounded,
-                                          color: CupoColors.red,
-                                          size: 19,
-                                        ),
+                                builder: (_, focused, hovered) => AnimatedScale(
+                                  scale: focused ? 1.03 : 1.0,
+                                  duration: const Duration(milliseconds: 140),
+                                  child: AnimatedContainer(
+                                    duration: const Duration(milliseconds: 150),
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 14,
+                                      vertical: 12,
+                                    ),
+                                    decoration: BoxDecoration(
+                                      color: focused || hovered
+                                          ? CupoColors.surfaceElevated
+                                          : CupoColors.surface,
+                                      borderRadius: BorderRadius.circular(14),
+                                      border: Border.all(
+                                        color: focused
+                                            ? Colors.white
+                                            : (hovered
+                                                ? CupoColors.hairlineStrong
+                                                : CupoColors.hairline),
+                                        width: focused ? 2.0 : 1.0,
                                       ),
-                                      const SizedBox(width: 12),
-                                      Expanded(
-                                        child: Column(
-                                          mainAxisAlignment:
-                                              MainAxisAlignment.center,
-                                          crossAxisAlignment:
-                                              CrossAxisAlignment.start,
-                                          children: [
-                                            Text(
-                                              ch.name,
-                                              maxLines: 1,
-                                              overflow: TextOverflow.ellipsis,
-                                              style: const TextStyle(
-                                                color: CupoColors.textPrimary,
-                                                fontSize: 13.5,
-                                                fontWeight: FontWeight.w700,
+                                      boxShadow: focused
+                                          ? [
+                                              BoxShadow(
+                                                color: Colors.white
+                                                    .withValues(alpha: 0.16),
+                                                blurRadius: 12,
                                               ),
-                                            ),
-                                            const SizedBox(height: 3),
-                                            Text(
-                                              ch.urls.length > 1
-                                                  ? '${ch.urls.length} 条备用线路'
-                                                  : '高清直播流',
-                                              style: const TextStyle(
-                                                color: CupoColors.textSecondary,
-                                                fontSize: 11.5,
-                                              ),
-                                            ),
-                                          ],
+                                            ]
+                                          : const [],
+                                    ),
+                                    child: Row(
+                                      children: [
+                                        Container(
+                                          width: 36,
+                                          height: 36,
+                                          decoration: BoxDecoration(
+                                            color: CupoColors.red
+                                                .withValues(alpha: 0.16),
+                                            borderRadius:
+                                                BorderRadius.circular(10),
+                                          ),
+                                          child: const Icon(
+                                            Icons.live_tv_rounded,
+                                            color: CupoColors.red,
+                                            size: 19,
+                                          ),
                                         ),
-                                      ),
-                                    ],
+                                        const SizedBox(width: 12),
+                                        Expanded(
+                                          child: Column(
+                                            mainAxisAlignment:
+                                                MainAxisAlignment.center,
+                                            crossAxisAlignment:
+                                                CrossAxisAlignment.start,
+                                            children: [
+                                              Text(
+                                                ch.name,
+                                                maxLines: 1,
+                                                overflow: TextOverflow.ellipsis,
+                                                style: TextStyle(
+                                                  color: focused
+                                                      ? Colors.white
+                                                      : CupoColors.textPrimary,
+                                                  fontSize: 13.5,
+                                                  fontWeight: FontWeight.w700,
+                                                ),
+                                              ),
+                                              const SizedBox(height: 3),
+                                              Text(
+                                                ch.urls.length > 1
+                                                    ? '${ch.urls.length} 条备用线路'
+                                                    : '高清直播流',
+                                                style: const TextStyle(
+                                                  color:
+                                                      CupoColors.textSecondary,
+                                                  fontSize: 11.5,
+                                                ),
+                                              ),
+                                            ],
+                                          ),
+                                        ),
+                                      ],
+                                    ),
                                   ),
                                 ),
                               );
