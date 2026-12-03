@@ -21,6 +21,7 @@ import 'package:cupo_x/core/sources/pinyin_suggest_service.dart';
 import 'package:cupo_x/core/sources/source_manager.dart';
 import 'package:cupo_x/core/sources/subscription_loader.dart';
 import 'package:cupo_x/core/storage/storage_service.dart';
+import 'package:cupo_x/core/utils/doh_resolver.dart';
 import 'package:cupo_x/core/utils/http_client.dart' as cupo_http;
 import 'package:cupo_x/core/utils/json_comment_stripper.dart';
 import 'package:cupo_x/core/utils/title_cleaner.dart';
@@ -1659,6 +1660,240 @@ CCTV-1,https://live.example.net/c1_a.m3u8
       expect(await onlineService.suggest('庆余年'), isEmpty);
     });
   });
+
+  group('DohResolver & PanSiteEngine EdgeOne/Fake-IP bypass', () {
+    test('detects Clash Fake-IP 198.18.0.0/15, public IPv4, DoH JSON, and WAF blocks', () {
+      expect(DohResolver.isFakeIp('198.18.0.1'), isTrue);
+      expect(DohResolver.isFakeIp('198.19.255.254'), isTrue);
+      expect(DohResolver.isFakeIp('43.174.241.53'), isFalse);
+      expect(DohResolver.isFakeIp('192.168.1.1'), isFalse);
+
+      expect(DohResolver.isPublicIpv4('43.174.241.53'), isTrue);
+      expect(DohResolver.isPublicIpv4('198.18.0.10'), isFalse);
+      expect(DohResolver.isPublicIpv4('127.0.0.1'), isFalse);
+      expect(DohResolver.isPublicIpv4('10.0.0.1'), isFalse);
+      expect(DohResolver.isPublicIpv4('192.168.1.5'), isFalse);
+
+      final parsedIps = DohResolver.parseDohJson({
+        'Status': 0,
+        'Answer': [
+          {'type': 5, 'data': 'edge.example.net.'},
+          {'type': 1, 'data': '198.18.0.5'},
+          {'type': 1, 'data': '43.174.241.53'},
+          {'type': 1, 'data': '43.174.240.230'},
+          {'type': 1, 'data': '43.174.241.53'},
+        ],
+      });
+      expect(parsedIps, ['43.174.241.53', '43.174.240.230']);
+
+      expect(DohResolver.isBlockedResponse(statusCode: 567), isTrue);
+      expect(
+        DohResolver.isBlockedResponse(
+          statusCode: 404,
+          body: 'MCP_VCLOUD_LIVE error',
+        ),
+        isTrue,
+      );
+      expect(
+        DohResolver.isBlockedResponse(
+          statusCode: 200,
+          body: 'Protected by TencentEdgeOne 567',
+        ),
+        isTrue,
+      );
+      expect(
+        DohResolver.isBlockedResponse(statusCode: 200, body: '<html>ok</html>'),
+        isFalse,
+      );
+    });
+
+    test('bypasses Fake-IP via AliDoH, rotates failed IPs, upgrades WAF UA, and caches 10 min', () async {
+      final requestedUrls = <String>[];
+      var dohCalls = 0;
+
+      final dohDio = Dio()
+        ..httpClientAdapter = _MockDohAdapter((options) async {
+          dohCalls++;
+          return ResponseBody.fromString(
+            jsonEncode({
+              'Status': 0,
+              'Answer': [
+                {'type': 1, 'data': '43.174.241.10'},
+                {'type': 1, 'data': '43.174.241.53'},
+              ],
+            }),
+            200,
+            headers: {
+              Headers.contentTypeHeader: ['application/json'],
+            },
+          );
+        });
+
+      final directDio = Dio()
+        ..httpClientAdapter = _MockDohAdapter((options) async {
+          requestedUrls.add('${options.uri} ua=${options.headers['User-Agent']}');
+          final url = options.uri.toString();
+          if (url.startsWith('http://43.174.241.10/')) {
+            throw DioException(
+              requestOptions: options,
+              type: DioExceptionType.connectionTimeout,
+            );
+          }
+          if (url.startsWith('http://43.174.241.53/')) {
+            expect(options.headers['Host'], 'pan-demo.example.com');
+            final ua = (options.headers['User-Agent'] ?? '').toString();
+            if (!ua.contains('AppleWebKlt')) {
+              return ResponseBody.fromString(
+                '<html>TencentEdgeOne 567</html>',
+                567,
+                headers: {
+                  Headers.contentTypeHeader: ['text/html; charset=utf-8'],
+                },
+              );
+            }
+            return ResponseBody.fromString(
+              '<html><body>ok-from-edgeone</body></html>',
+              200,
+              headers: {
+                Headers.contentTypeHeader: ['text/html; charset=utf-8'],
+              },
+            );
+          }
+          return ResponseBody.fromString('unexpected', 500);
+        });
+
+      final resolver = DohResolver(
+        directDio: directDio,
+        dohDio: dohDio,
+        lookupHost: (_) async => [InternetAddress('198.18.0.12')],
+      );
+
+      final first = await resolver.getTextWithBypass('http://pan-demo.example.com/');
+      expect(first, contains('ok-from-edgeone'));
+      expect(dohCalls, 1);
+      expect(resolver.isHostBypassed('pan-demo.example.com'), isTrue);
+
+      // Second request hits cached working (IP, UA) profile directly without DoH or IP #1 probe.
+      final countBeforeSecond = requestedUrls.length;
+      final second = await resolver.getTextWithBypass('http://pan-demo.example.com/vodtype/1.html');
+      expect(second, contains('ok-from-edgeone'));
+      expect(dohCalls, 1);
+      expect(requestedUrls.length - countBeforeSecond, 1);
+      expect(requestedUrls.last, startsWith('http://43.174.241.53/vodtype/1.html'));
+    });
+
+    test('PanSiteEngine unwraps /db.php?url= posters, parses .module-search-item and clean synopsis', () {
+      const site = SiteConfig(
+        key: 'pan_demo',
+        name: '网盘示例',
+        type: SiteType.panHtml,
+        apiUrl: 'http://pan-demo.example.com',
+      );
+      final engine = PanSiteEngine();
+
+      const searchHtml = '''
+      <div class="module-search-item">
+        <div class="video-cover">
+          <div class="module-item-pic">
+            <img data-src="/db.php?url=https://img1.doubanio.com/view/photo/s_ratio_poster/public/p123.jpg" src="/loading.jpg" alt="庆余年 第一季" />
+          </div>
+        </div>
+        <div class="video-info">
+          <div class="video-info-header">
+            <a class="video-serial" href="/voddetail/76340.html">完结</a>
+            <h3><a href="/voddetail/76340.html">庆余年 第一季</a></h3>
+            <div class="video-info-aux">
+              <a href="/vodsearch/-------------2019.html">2019</a>
+            </div>
+          </div>
+        </div>
+      </div>
+      ''';
+
+      final searchItems = engine.parseSearchHtml(searchHtml, site);
+      expect(searchItems, hasLength(1));
+      expect(searchItems.first.id, '/voddetail/76340.html');
+      expect(searchItems.first.title, '庆余年 第一季');
+      expect(searchItems.first.remarks, '完结');
+      expect(searchItems.first.year, '2019');
+      expect(
+        searchItems.first.posterUrl,
+        'https://img1.doubanio.com/view/photo/s_ratio_poster/public/p123.jpg',
+      );
+
+      const detailHtml = '''
+      <div class="video-info-header"><h1 class="page-title">庆余年</h1></div>
+      <div class="video-info-main">
+        <div class="video-info-items"><span class="video-info-itemtitle">导演：</span><div class="video-info-item"><a>未知</a></div></div>
+        <div class="video-info-items"><span class="video-info-itemtitle">主演：</span><div class="video-info-item"><a>张若昀</a>/<a>李沁</a></div></div>
+        <div class="video-info-items"><span class="video-info-itemtitle">剧情：</span><div class="video-info-item video-info-content"><p class="zkjj_a">简短预览</p><p class="sqjj_a">完整高清剧情介绍。<span class="sq_jj">[收起部分]</span></p></div></div>
+      </div>
+      <div class="module-row-one">
+        <div class="module-row-info">
+          <a data-clipboard-text="https://pan.quark.cn/s/abc123def456"><div class="module-row-title"><h4>庆余年 - 4K</h4></div></a>
+        </div>
+      </div>
+      ''';
+
+      final detail = engine.parseDetailHtml(detailHtml, site, '/voddetail/76340.html');
+      expect(detail.title, '庆余年');
+      expect(detail.director, isEmpty);
+      expect(detail.actor, '张若昀 / 李沁');
+      expect(detail.content, '完整高清剧情介绍。');
+      expect(detail.playSources, hasLength(1));
+      expect(detail.playSources.first.episodes.first.url, 'https://pan.quark.cn/s/abc123def456');
+    });
+
+    test('LocalStreamProxy /img serves same-host poster bytes through DohResolver', () async {
+      final fakePng = Uint8List.fromList([0x89, 0x50, 0x4E, 0x47, 1, 2, 3, 4]);
+      final directDio = Dio()
+        ..httpClientAdapter = _MockDohAdapter((options) async {
+          expect(options.uri.toString(), startsWith('http://43.174.241.53/cover/1.png'));
+          expect(options.headers['Host'], 'img-bypass.example.com');
+          return ResponseBody.fromBytes(
+            fakePng,
+            200,
+            headers: {
+              Headers.contentTypeHeader: ['image/png'],
+            },
+          );
+        });
+      final dohDio = Dio()
+        ..httpClientAdapter = _MockDohAdapter((_) async {
+          return ResponseBody.fromString(
+            jsonEncode({
+              'Status': 0,
+              'Answer': [
+                {'type': 1, 'data': '43.174.241.53'},
+              ],
+            }),
+            200,
+          );
+        });
+
+      final resolver = DohResolver(
+        directDio: directDio,
+        dohDio: dohDio,
+        lookupHost: (_) async => [InternetAddress('198.18.0.15')],
+      );
+      final proxy = LocalStreamProxy(dohResolver: resolver);
+      addTearDown(proxy.dispose);
+
+      final imgUrl = await proxy.registerImageUrl(
+        'http://img-bypass.example.com/cover/1.png',
+        referer: 'http://img-bypass.example.com/',
+      );
+
+      final ioClient = HttpClient();
+      addTearDown(ioClient.close);
+      final req = await ioClient.getUrl(Uri.parse(imgUrl));
+      final res = await req.close();
+      final bytes = await res.fold<List<int>>([], (a, b) => a..addAll(b));
+      expect(res.statusCode, HttpStatus.ok);
+      expect(res.headers.contentType?.mimeType, 'image/png');
+      expect(bytes, fakePng);
+    });
+  });
 }
 
 class _FakeSuggestHttpClient extends cupo_http.HttpClient {
@@ -1692,3 +1927,21 @@ class _FakeSuggestHttpClient extends cupo_http.HttpClient {
     return null;
   }
 }
+
+class _MockDohAdapter implements HttpClientAdapter {
+  _MockDohAdapter(this.handler);
+
+  final Future<ResponseBody> Function(RequestOptions options) handler;
+
+  @override
+  Future<ResponseBody> fetch(
+    RequestOptions options,
+    Stream<Uint8List>? requestStream,
+    Future<void>? cancelFuture,
+  ) =>
+      handler(options);
+
+  @override
+  void close({bool force = false}) {}
+}
+

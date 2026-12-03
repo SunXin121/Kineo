@@ -2,14 +2,16 @@ import 'dart:convert';
 
 import 'package:dio/dio.dart';
 
+import 'doh_resolver.dart';
 import 'json_comment_stripper.dart';
 
 /// Unified cross-platform HTTP client built on [Dio] with generous timeouts,
 /// redirect support, standard mobile/desktop User-Agents, and lenient JSON
 /// decoding for servers that respond with `text/plain` or `text/html`.
 class HttpClient {
-  HttpClient({Dio? dio})
-      : _dio = dio ??
+  HttpClient({Dio? dio, DohResolver? dohResolver})
+      : dohResolver = dohResolver ?? DohResolver(),
+        _dio = dio ??
             Dio(
               BaseOptions(
                 connectTimeout: const Duration(seconds: 12),
@@ -38,6 +40,7 @@ class HttpClient {
       'Mobile/15E148 Safari/604.1';
 
   final Dio _dio;
+  final DohResolver dohResolver;
 
   Dio get dio => _dio;
 
@@ -82,6 +85,22 @@ class HttpClient {
       receiveTimeout: receiveTimeout,
     );
     return response.data ?? '';
+  }
+
+  /// Fetches text via [dohResolver], automatically bypassing Clash Fake-IP
+  /// (`198.18.0.0/15`), EdgeOne `567`, `404 MCP_VCLOUD_LIVE`, or timeouts.
+  Future<String> getTextWithDohBypass(
+    String url, {
+    Map<String, String>? headers,
+    Duration? receiveTimeout,
+    bool forceBypass = false,
+  }) {
+    return dohResolver.getTextWithBypass(
+      url,
+      headers: headers,
+      receiveTimeout: receiveTimeout,
+      forceBypass: forceBypass,
+    );
   }
 
   Future<dynamic> getJson(

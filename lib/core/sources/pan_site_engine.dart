@@ -1,6 +1,7 @@
 import 'package:html/dom.dart';
 import 'package:html/parser.dart' as html_parser;
 
+import '../cloud/local_stream_proxy.dart';
 import '../cloud/pan_resolver.dart';
 import '../models/site_config.dart';
 import '../models/vod_item.dart';
@@ -13,7 +14,12 @@ import '../utils/title_cleaner.dart';
 /// Extracts categories, paginated lists, search results, detail metadata,
 /// and all embedded Quark / UC cloud share links with passcodes.
 class PanSiteEngine {
-  PanSiteEngine({HttpClient? httpClient}) : _http = httpClient ?? HttpClient();
+  PanSiteEngine({
+    HttpClient? httpClient,
+    this.imageProxy,
+  }) : _http = httpClient ?? HttpClient();
+
+  final LocalStreamProxy? imageProxy;
 
   static final RegExp _typeIdRegex = RegExp(
     r'(?:/vodtype/|/type/|/vodshow/|/show/|/type/id/)(\d+)',
@@ -31,11 +37,13 @@ class PanSiteEngine {
   final HttpClient _http;
 
   Future<HomePageData> fetchHome(SiteConfig site) async {
-    final html = await _http.getText(
+    final html = await _http.getTextWithDohBypass(
       site.apiUrl,
       headers: {'Referer': site.apiUrl},
     );
-    return parseHomeHtml(html, site);
+    final data = parseHomeHtml(html, site);
+    final proxied = await _maybeProxyItems(data.items, site);
+    return HomePageData(categories: data.categories, items: proxied);
   }
 
   Future<List<VodItem>> fetchCategory(
@@ -53,12 +61,12 @@ class PanSiteEngine {
 
     for (final url in candidates) {
       try {
-        final html = await _http.getText(
+        final html = await _http.getTextWithDohBypass(
           url,
           headers: {'Referer': site.apiUrl},
         );
         final items = parseCardListHtml(html, site);
-        if (items.isNotEmpty) return items;
+        if (items.isNotEmpty) return await _maybeProxyItems(items, site);
       } catch (_) {
         // Try next MacCMS route pattern.
       }
@@ -85,12 +93,12 @@ class PanSiteEngine {
 
     for (final url in candidates) {
       try {
-        final html = await _http.getText(
+        final html = await _http.getTextWithDohBypass(
           url,
           headers: {'Referer': site.apiUrl},
         );
         final items = parseSearchHtml(html, site);
-        if (items.isNotEmpty) return items;
+        if (items.isNotEmpty) return await _maybeProxyItems(items, site);
       } catch (_) {
         // Try next MacCMS search route.
       }
@@ -100,11 +108,12 @@ class PanSiteEngine {
 
   Future<VodItem?> fetchDetail(SiteConfig site, String vodIdOrPath) async {
     final detailUrl = _buildDetailUrl(site.apiUrl, vodIdOrPath);
-    final html = await _http.getText(
+    final html = await _http.getTextWithDohBypass(
       detailUrl,
       headers: {'Referer': site.apiUrl},
     );
-    return parseDetailHtml(html, site, vodIdOrPath);
+    final item = parseDetailHtml(html, site, vodIdOrPath);
+    return _maybeProxySingleItem(item, site);
   }
 
   // ---------------------------------------------------------------------------
@@ -158,18 +167,25 @@ class PanSiteEngine {
     ]);
 
     final posterEl = doc.querySelector(
-      '.module-item-pic img, .module-info-poster img, '
-      '.stui-content__thumb img, .myui-content__thumb img, .lazyload',
+      '.video-cover .module-item-pic img, .module-item-pic img, '
+      '.module-info-poster img, .stui-content__thumb img, '
+      '.myui-content__thumb img, .lazyload',
     );
     final posterUrl = _resolveImageUrl(site.apiUrl, _extractImageSrc(posterEl));
 
-    final content = _firstNonEmpty([
+    final rawContent = _firstNonEmpty([
       doc.querySelector('.module-info-introduction-content')?.text,
+      doc.querySelector('.video-info-content p.sqjj_a')?.text,
       doc.querySelector('.video-info-content')?.text,
       doc.querySelector('.stui-content__desc')?.text,
       doc.querySelector('.detail-content')?.text,
       doc.querySelector('.vod_content')?.text,
     ]);
+    final content = rawContent
+        .replaceAll('[收起部分]', '')
+        .replaceAll('[展开全部]', '')
+        .replaceAll(RegExp(r'\s+'), ' ')
+        .trim();
 
     var year = '';
     var area = '';
@@ -220,6 +236,8 @@ class PanSiteEngine {
 
     final playSources = _extractPanPlaySources(doc, html);
 
+    final cleanDirector = TitleCleaner.cleanPeopleList(director);
+    final cleanActor = TitleCleaner.cleanPeopleList(actor);
     return VodItem(
       id: fallbackId,
       siteKey: site.key,
@@ -230,9 +248,9 @@ class PanSiteEngine {
       year: year,
       area: area,
       score: score,
-      actor: TitleCleaner.cleanPeopleList(actor),
-      director: TitleCleaner.cleanPeopleList(director),
-      content: content.replaceAll(RegExp(r'\s+'), ' ').trim(),
+      actor: cleanActor == '未知' ? '' : cleanActor,
+      director: cleanDirector == '未知' ? '' : cleanDirector,
+      content: content,
       playSources: playSources,
     );
   }
@@ -309,6 +327,8 @@ class PanSiteEngine {
       card.querySelector('.module-poster-item-title')?.text,
       card.querySelector('.module-item-title')?.text,
       card.querySelector('.module-card-item-title')?.text,
+      card.querySelector('.video-name a')?.text,
+      card.querySelector('.video-info-header h3 a')?.text,
       card.querySelector('.stui-vodlist__detail .title a')?.text,
       card.querySelector('.vodlist_tit a')?.text,
       card.querySelector('.myui-vodlist__detail .title a')?.text,
@@ -327,6 +347,7 @@ class PanSiteEngine {
     final rawRemarks = _firstNonEmpty([
       card.querySelector('.module-item-note')?.text,
       card.querySelector('.module-item-text')?.text,
+      card.querySelector('.video-serial')?.text,
       card.querySelector('.pic-text')?.text,
       card.querySelector('.pic_text')?.text,
       card.querySelector('.module-card-item-class')?.text,
@@ -335,6 +356,7 @@ class PanSiteEngine {
     final yearText = _firstNonEmpty([
       card.querySelector('.module-card-item-info')?.text,
       card.querySelector('.module-item-caption')?.text,
+      card.querySelector('.video-info-aux')?.text,
     ]);
     final year = TitleCleaner.extractYear(yearText);
 
@@ -501,9 +523,48 @@ class PanSiteEngine {
     return '';
   }
 
+  Future<List<VodItem>> _maybeProxyItems(
+    List<VodItem> items,
+    SiteConfig site,
+  ) async {
+    final proxy = imageProxy;
+    if (proxy == null || items.isEmpty) return items;
+    final out = <VodItem>[];
+    for (final item in items) {
+      out.add(await _maybeProxySingleItem(item, site));
+    }
+    return out;
+  }
+
+  Future<VodItem> _maybeProxySingleItem(VodItem item, SiteConfig site) async {
+    final proxy = imageProxy;
+    if (proxy == null || item.posterUrl.isEmpty) return item;
+    final imgUri = Uri.tryParse(item.posterUrl);
+    if (imgUri == null || imgUri.host.isEmpty) return item;
+    if (!_http.dohResolver.isHostBypassed(imgUri.host)) return item;
+    try {
+      final proxied = await proxy.registerImageUrl(
+        item.posterUrl,
+        referer: site.apiUrl,
+      );
+      return item.copyWith(posterUrl: proxied);
+    } catch (_) {
+      return item;
+    }
+  }
+
   static String _resolveImageUrl(String baseUrl, String src) {
-    final s = src.trim();
+    var s = src.trim();
     if (s.isEmpty) return '';
+    // Unwrap MacCMS `/db.php?url=https://img*.doubanio.com/...` image proxies
+    // so posters load directly without bouncing through a WAF-protected site.
+    final dbIdx = s.indexOf('/db.php?url=');
+    if (dbIdx >= 0) {
+      final inner = s.substring(dbIdx + '/db.php?url='.length).trim();
+      if (inner.startsWith('http://') || inner.startsWith('https://')) {
+        return inner;
+      }
+    }
     if (s.startsWith('http://') || s.startsWith('https://')) return s;
     if (s.startsWith('//')) return 'https:$s';
     try {

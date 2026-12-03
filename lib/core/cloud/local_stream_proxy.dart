@@ -3,6 +3,7 @@ import 'dart:io';
 import 'dart:math';
 import 'dart:typed_data';
 
+import '../utils/doh_resolver.dart';
 import '../utils/http_client.dart' as cupo_http;
 
 /// Live telemetry snapshot for a registered [LocalStreamProxy] stream.
@@ -74,7 +75,9 @@ class LocalStreamProxy {
     this.connectTimeout = const Duration(seconds: 12),
     this.chunkTimeout = const Duration(seconds: 25),
     this.probeReadBytes = defaultProbeReadBytes,
-  })  : assert(firstChunkSize > 0),
+    DohResolver? dohResolver,
+  })  : dohResolver = dohResolver ?? DohResolver(),
+        assert(firstChunkSize > 0),
         assert(chunkSize > 0),
         assert(maxConcurrency > 0),
         assert(maxBufferedChunks > 0),
@@ -133,6 +136,7 @@ class LocalStreamProxy {
   final Duration connectTimeout;
   final Duration chunkTimeout;
   final int probeReadBytes;
+  final DohResolver dohResolver;
 
   final Random _random = Random.secure();
   final Map<String, _RegisteredStream> _streams = {};
@@ -422,6 +426,26 @@ class LocalStreamProxy {
     );
   }
 
+  /// Ensures the loopback server is listening and wraps an upstream image URL
+  /// behind `/img` so `CachedNetworkImage` transparently benefits from
+  /// [dohResolver] Fake-IP/WAF bypass and custom Referer headers.
+  Future<String> registerImageUrl(
+    String upstreamUrl, {
+    String? referer,
+  }) async {
+    final server = await ensureStarted();
+    return Uri(
+      scheme: 'http',
+      host: '127.0.0.1',
+      port: server.port,
+      path: '/img',
+      queryParameters: {
+        'url': upstreamUrl,
+        if (referer != null && referer.trim().isNotEmpty) 'ref': referer.trim(),
+      },
+    ).toString();
+  }
+
   /// Returns live throughput and buffer stats for [token].
   ProxyStreamStats getStats(String? token) {
     if (token == null || token.isEmpty) return ProxyStreamStats.empty;
@@ -508,6 +532,10 @@ class LocalStreamProxy {
 
     try {
       final segments = request.uri.pathSegments;
+      if (segments.length == 1 && segments[0] == 'img') {
+        await _handleImagePassthrough(request);
+        return;
+      }
       if (segments.length < 2 || segments.length > 3 || segments[0] != 's') {
         response.statusCode = HttpStatus.notFound;
         await response.close();
@@ -1131,6 +1159,45 @@ class LocalStreamProxy {
       await sub.cancel();
     }
     return builder.takeBytes();
+  }
+
+  Future<void> _handleImagePassthrough(HttpRequest request) async {
+    final response = request.response;
+    final rawUrl = (request.uri.queryParameters['url'] ?? '').trim();
+    final ref = (request.uri.queryParameters['ref'] ?? '').trim();
+    final parsed = Uri.tryParse(rawUrl);
+    if (parsed == null ||
+        (parsed.scheme != 'http' && parsed.scheme != 'https') ||
+        parsed.host.isEmpty) {
+      response.statusCode = HttpStatus.badRequest;
+      await response.close();
+      return;
+    }
+    try {
+      final res = await dohResolver.getBytesWithBypass(
+        rawUrl,
+        headers: {
+          if (ref.isNotEmpty) 'Referer': ref,
+          'Accept': 'image/avif,image/webp,image/apng,image/*,*/*;q=0.8',
+        },
+        receiveTimeout: const Duration(seconds: 10),
+      );
+      response.statusCode = HttpStatus.ok;
+      final ct = res.contentType.trim().isNotEmpty
+          ? res.contentType
+          : 'image/jpeg';
+      response.headers.set(HttpHeaders.contentTypeHeader, ct);
+      response.headers.set(HttpHeaders.cacheControlHeader, 'max-age=86400');
+      response.headers.set(
+        HttpHeaders.contentLengthHeader,
+        res.bytes.length.toString(),
+      );
+      response.add(res.bytes);
+      await response.close();
+    } catch (_) {
+      response.statusCode = HttpStatus.badGateway;
+      await response.close();
+    }
   }
 
   static void _abortSilently(HttpClientRequest req, HttpClientResponse? res) {

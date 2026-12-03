@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter/foundation.dart';
 
+import '../cloud/local_stream_proxy.dart';
 import '../cloud/pan_resolver.dart';
 import '../metadata/media_meta_service.dart';
 import '../models/live_models.dart';
@@ -36,8 +37,16 @@ class SourceManager extends ChangeNotifier {
     PinyinSuggestService? pinyinSuggestService,
   }) : _http = httpClient ?? HttpClient() {
     _cmsEngine = cmsEngine ?? CmsSourceEngine(httpClient: _http);
-    _panSiteEngine = panSiteEngine ?? PanSiteEngine(httpClient: _http);
-    _panResolver = panResolver ?? PanResolver(storage: storage);
+    _panResolver = panResolver ??
+        PanResolver(
+          storage: storage,
+          streamProxy: LocalStreamProxy(dohResolver: _http.dohResolver),
+        );
+    _panSiteEngine = panSiteEngine ??
+        PanSiteEngine(
+          httpClient: _http,
+          imageProxy: _panResolver.streamProxy,
+        );
     _subscriptionLoader =
         subscriptionLoader ?? SubscriptionLoader(httpClient: _http);
     _liveEngine = liveEngine ?? LiveEngine(httpClient: _http);
