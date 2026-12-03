@@ -1018,67 +1018,70 @@ class _CupoShellState extends State<CupoShell> {
 
   Widget _buildMobileLayout(Widget content) {
     final activeSiteName = widget.sourceManager.activeSite?.name ?? '导入站源';
+    // Only Home (0) and Browse (1) keep the top cinema brand + site switcher bar;
+    // Search / Library / Live / Settings reclaim those ~56px for content.
+    final showMobileTopBar = _selectedIndex == 0 || _selectedIndex == 1;
 
     return Scaffold(
       backgroundColor: CupoColors.canvas,
       body: Column(
         children: [
-          // Slim top cinema bar
-          SafeArea(
-            bottom: false,
-            child: Padding(
-              padding: const EdgeInsets.fromLTRB(16, 8, 16, 6),
-              child: Row(
-                children: [
-                  const CupoBrandMark(logoSize: 28, fontSize: 17),
-                  const Spacer(),
-                  InkWell(
-                    onTap: _showSiteSwitcherDialog,
-                    borderRadius: BorderRadius.circular(20),
-                    child: Container(
-                      constraints: const BoxConstraints(maxWidth: 168),
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 12,
-                        vertical: 6,
-                      ),
-                      decoration: BoxDecoration(
-                        color: CupoColors.surface,
-                        borderRadius: BorderRadius.circular(20),
-                        border: Border.all(color: CupoColors.hairline),
-                      ),
-                      child: Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          const Icon(
-                            Icons.swap_horiz_rounded,
-                            size: 15,
-                            color: CupoColors.gold,
-                          ),
-                          const SizedBox(width: 5),
-                          Flexible(
-                            child: Text(
-                              activeSiteName,
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: const TextStyle(
-                                color: CupoColors.textPrimary,
-                                fontSize: 12,
-                                fontWeight: FontWeight.w600,
+          if (showMobileTopBar)
+            SafeArea(
+              bottom: false,
+              child: Padding(
+                padding: const EdgeInsets.fromLTRB(16, 8, 16, 6),
+                child: Row(
+                  children: [
+                    const CupoBrandMark(logoSize: 28, fontSize: 17),
+                    const Spacer(),
+                    InkWell(
+                      onTap: _showSiteSwitcherDialog,
+                      borderRadius: BorderRadius.circular(20),
+                      child: Container(
+                        constraints: const BoxConstraints(maxWidth: 168),
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 12,
+                          vertical: 6,
+                        ),
+                        decoration: BoxDecoration(
+                          color: CupoColors.surface,
+                          borderRadius: BorderRadius.circular(20),
+                          border: Border.all(color: CupoColors.hairline),
+                        ),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            const Icon(
+                              Icons.swap_horiz_rounded,
+                              size: 15,
+                              color: CupoColors.gold,
+                            ),
+                            const SizedBox(width: 5),
+                            Flexible(
+                              child: Text(
+                                activeSiteName,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(
+                                  color: CupoColors.textPrimary,
+                                  fontSize: 12,
+                                  fontWeight: FontWeight.w600,
+                                ),
                               ),
                             ),
-                          ),
-                        ],
+                          ],
+                        ),
                       ),
                     ),
-                  ),
-                ],
+                  ],
+                ),
               ),
             ),
-          ),
           Expanded(
             child: MediaQuery.removePadding(
               context: context,
-              removeTop: true,
+              removeTop: showMobileTopBar,
               removeBottom: true,
               child: content,
             ),

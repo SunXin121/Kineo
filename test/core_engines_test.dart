@@ -942,7 +942,7 @@ CCTV-1,https://live.example.net/c1_a.m3u8
         '塞巴斯蒂安·斯坦 / 雷娜特·赖因斯夫',
       );
 
-      // 4. Smart search chunk ordering: unbound -> CMS first; bound -> Pan first
+      // 4. Smart search chunk ordering: wogg/玩偶 always #1; otherwise unbound -> CMS first, bound -> Pan first
       const mixed = [
         SearchChunk(siteKey: 'pan1', siteName: '4K网盘', isPanSite: true),
         SearchChunk(siteKey: 'cms1', siteName: '免扫高清', isPanSite: false),
@@ -955,6 +955,90 @@ CCTV-1,https://live.example.net/c1_a.m3u8
         SourceManager.sortSearchChunks(mixed, panFirst: true).first.siteKey,
         'pan1',
       );
+
+      const withWogg = [
+        SearchChunk(siteKey: 'cms1', siteName: '免扫高清', isPanSite: false),
+        SearchChunk(siteKey: 'pan1', siteName: '4K网盘', isPanSite: true),
+        SearchChunk(siteKey: 'wogg_4k', siteName: '玩偶哥哥 4K', isPanSite: true),
+      ];
+      expect(
+        SourceManager.sortSearchChunks(withWogg, panFirst: false)
+            .map((e) => e.siteKey)
+            .toList(),
+        ['wogg_4k', 'cms1', 'pan1'],
+      );
+      expect(
+        SourceManager.sortSearchChunks(withWogg, panFirst: true)
+            .map((e) => e.siteKey)
+            .toList(),
+        ['wogg_4k', 'pan1', 'cms1'],
+      );
+    });
+
+    test('upgrade merge injects new built-in sites on existing DB while preserving custom sites and activeSiteKey', () async {
+      SharedPreferences.setMockInitialValues({});
+      final tempDir = Directory.systemTemp.createTempSync('cupox_boot_upgrade_');
+      addTearDown(() => tempDir.deleteSync(recursive: true));
+
+      final storage = StorageService(supportDirectory: tempDir);
+      await storage.init();
+      await storage.setSubscriptionUrl('https://sub.example.com/default.json');
+      await storage.setActiveSiteKey('cms_old');
+      await storage.saveSites(const [
+        SiteConfig(
+          key: 'cms_old',
+          name: '旧高清站',
+          type: SiteType.cmsJson,
+          apiUrl: 'https://old.example.com/api',
+          enabled: false,
+        ),
+        SiteConfig(
+          key: 'user_extra',
+          name: '用户手动站',
+          type: SiteType.cmsJson,
+          apiUrl: 'https://extra.example.com/api',
+        ),
+      ]);
+
+      final manager = SourceManager(storage: storage);
+      await manager.init();
+
+      final upgradedJson = jsonEncode({
+        'sites': [
+          {
+            'key': 'wogg_4k',
+            'name': '玩偶哥哥 4K',
+            'type': 'pan_html',
+            'api': 'http://pan-demo.example.com',
+          },
+          {
+            'key': 'cms_old',
+            'name': '旧高清站',
+            'type': 1,
+            'api': 'https://old.example.com/api',
+          },
+        ],
+      });
+      final bootstrap = DefaultSubscriptionBootstrap(
+        defaultSubUrl: 'https://sub.example.com/default.json',
+        defaultSubB64: base64Encode(utf8.encode(upgradedJson)),
+      );
+
+      final merged = await bootstrap.applyOfflineFallbackIfNeeded(manager);
+      expect(merged, isTrue);
+      expect(
+        manager.sites.map((s) => s.key).toList(),
+        containsAll(['wogg_4k', 'cms_old', 'user_extra']),
+      );
+      // Preserves disabled state on existing site and keeps activeSiteKey untouched.
+      expect(
+        manager.sites.firstWhere((s) => s.key == 'cms_old').enabled,
+        isFalse,
+      );
+      expect(manager.activeSiteKey, 'cms_old');
+
+      // Second boot with same built-in list is an idempotent no-op.
+      expect(await bootstrap.applyOfflineFallbackIfNeeded(manager), isFalse);
     });
   });
 

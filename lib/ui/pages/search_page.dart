@@ -11,9 +11,9 @@ import '../widgets/poster_card.dart';
 import '../widgets/tv_focusable.dart';
 
 /// Single-shell multi-source live aggregate search page.
-/// Streams results concurrently from `SourceManager.searchStream`, pins
-/// cloud-drive / pan sites first in the site filter strip and result grid,
-/// and preserves full search results when returning from `DetailPage`.
+/// Uses a `CustomScrollView` (Slivers) so search input, Pinyin suggestions,
+/// history, and status collapse cleanly on scroll while keeping the compact
+/// 44px site-filter strip pinned at the top for maximum poster viewport.
 class SearchPage extends StatefulWidget {
   const SearchPage({
     super.key,
@@ -243,330 +243,434 @@ class _SearchPageState extends State<SearchPage> {
         : 3;
 
     final viewPadding = MediaQuery.paddingOf(context);
+    final hPad = isWide ? 32.0 : 16.0;
+
     return Padding(
-      padding: EdgeInsets.fromLTRB(
-        isWide ? 32 : 16,
-        18 + viewPadding.top,
-        (isWide ? 32 : 16) + viewPadding.right,
-        viewPadding.bottom,
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          // Search Bar
-          Row(
-            children: [
-              Expanded(
-                child: CupoTvTextField(
-                  controller: _controller,
-                  textInputAction: TextInputAction.search,
-                  onSubmitted: _startSearch,
-                  style: const TextStyle(color: CupoColors.textPrimary),
-                  decoration: InputDecoration(
-                    hintText: widget.sourceManager.hasCloudDriveBound
-                        ? '搜索片名、剧集、演员（已绑网盘，4K 源优先置顶）'
-                        : '搜索片名、剧集、演员（免扫高清秒播源优先）',
-                    prefixIcon: const Icon(
-                      Icons.search_rounded,
-                      color: CupoColors.textSecondary,
-                    ),
-                    suffixIcon: _controller.text.isNotEmpty
-                        ? IconButton(
-                            onPressed: () {
-                              _suggestDebounce?.cancel();
-                              _suggestSeq++;
-                              _controller.clear();
-                              setState(() {
-                                _suggestions = const [];
-                                _isSuggesting = false;
-                                _lastSuggestQuery = '';
-                              });
-                            },
-                            icon: const Icon(
-                              Icons.close_rounded,
-                              size: 18,
+      padding: EdgeInsets.only(top: viewPadding.top),
+      child: CustomScrollView(
+        slivers: [
+          // Collapsible header: Search bar + Pinyin suggestions + History + Status
+          SliverPadding(
+            padding: EdgeInsets.fromLTRB(
+              hPad,
+              isWide ? 18 : 10,
+              hPad + viewPadding.right,
+              0,
+            ),
+            sliver: SliverToBoxAdapter(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    children: [
+                      Expanded(
+                        child: CupoTvTextField(
+                          controller: _controller,
+                          textInputAction: TextInputAction.search,
+                          onSubmitted: _startSearch,
+                          style: const TextStyle(color: CupoColors.textPrimary),
+                          decoration: InputDecoration(
+                            hintText: widget.sourceManager.hasCloudDriveBound
+                                ? '搜索片名、剧集、演员（已绑网盘，4K 源优先置顶）'
+                                : '搜索片名、剧集、演员（支持拼音首字母如 QYN）',
+                            prefixIcon: const Icon(
+                              Icons.search_rounded,
                               color: CupoColors.textSecondary,
                             ),
-                          )
-                        : null,
-                  ),
-                  onChanged: _onSearchTextChanged,
-                ),
-              ),
-              const SizedBox(width: 10),
-              FilledButton(
-                onPressed: () => _startSearch(_controller.text),
-                child: const Text('搜索'),
-              ),
-            ],
-          ),
-
-          // Pinyin-initial live suggestions
-          if (_isSuggesting || _suggestions.isNotEmpty) ...[
-            const SizedBox(height: 10),
-            Row(
-              children: [
-                const Icon(
-                  Icons.auto_awesome_rounded,
-                  size: 14,
-                  color: CupoColors.gold,
-                ),
-                const SizedBox(width: 6),
-                Text(
-                  _activeKeyword.isNotEmpty &&
-                          PinyinSuggestService.isPinyinInitialQuery(
-                            _activeKeyword,
-                          )
-                      ? '猜你想搜（点选中文片名直搜）'
-                      : '拼音首字母联想',
-                  style: const TextStyle(
-                    color: CupoColors.textSecondary,
-                    fontSize: 12,
-                    fontWeight: FontWeight.w600,
-                  ),
-                ),
-                if (_isSuggesting) ...[
-                  const SizedBox(width: 8),
-                  const SizedBox(
-                    width: 11,
-                    height: 11,
-                    child: CircularProgressIndicator(
-                      strokeWidth: 1.6,
-                      color: CupoColors.gold,
-                    ),
-                  ),
-                ],
-              ],
-            ),
-            if (_suggestions.isNotEmpty) ...[
-              const SizedBox(height: 8),
-              Wrap(
-                spacing: 8,
-                runSpacing: 8,
-                children: [
-                  for (final title in _suggestions)
-                    CupoFocusPill(
-                      key: ValueKey('search_suggest_$title'),
-                      label: title,
-                      selected: false,
-                      autoSelectOnFocus: false,
-                      fontSize: 12.5,
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 12,
-                        vertical: 7,
-                      ),
-                      borderRadius: 10,
-                      backgroundColor: CupoColors.surfaceElevated,
-                      leading: const Icon(
-                        Icons.movie_filter_rounded,
-                        size: 13,
-                        color: CupoColors.gold,
-                      ),
-                      onSelect: () => _selectSuggestion(title),
-                    ),
-                ],
-              ),
-            ],
-          ],
-
-          // Search history pills
-          if (history.isNotEmpty) ...[
-            const SizedBox(height: 12),
-            Row(
-              children: [
-                const Text(
-                  '历史搜索',
-                  style: TextStyle(
-                    color: CupoColors.textSecondary,
-                    fontSize: 12,
-                    fontWeight: FontWeight.w600,
-                  ),
-                ),
-                const Spacer(),
-                TextButton(
-                  onPressed: () async {
-                    await widget.sourceManager.storage.clearSearchHistory();
-                    if (mounted) setState(() {});
-                  },
-                  child: const Text(
-                    '清空',
-                    style: TextStyle(
-                      color: CupoColors.textMuted,
-                      fontSize: 12,
-                    ),
-                  ),
-                ),
-              ],
-            ),
-            Wrap(
-              spacing: 8,
-              runSpacing: 8,
-              children: [
-                for (final kw in history.take(16))
-                  CupoFocusPill(
-                    key: ValueKey('search_hist_$kw'),
-                    label: kw,
-                    selected: false,
-                    autoSelectOnFocus: false,
-                    fontSize: 12.5,
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 12,
-                      vertical: 7,
-                    ),
-                    borderRadius: 10,
-                    trailing: GestureDetector(
-                      behavior: HitTestBehavior.opaque,
-                      onTap: () async {
-                        await widget.sourceManager.storage
-                            .removeSearchHistory(kw);
-                        if (mounted) setState(() {});
-                      },
-                      child: const Padding(
-                        padding: EdgeInsets.all(2),
-                        child: Icon(
-                          Icons.close_rounded,
-                          size: 14,
-                          color: CupoColors.textMuted,
+                            suffixIcon: _controller.text.isNotEmpty
+                                ? IconButton(
+                                    onPressed: () {
+                                      _suggestDebounce?.cancel();
+                                      _suggestSeq++;
+                                      _controller.clear();
+                                      setState(() {
+                                        _suggestions = const [];
+                                        _isSuggesting = false;
+                                        _lastSuggestQuery = '';
+                                      });
+                                    },
+                                    icon: const Icon(
+                                      Icons.close_rounded,
+                                      size: 18,
+                                      color: CupoColors.textSecondary,
+                                    ),
+                                  )
+                                : null,
+                          ),
+                          onChanged: _onSearchTextChanged,
                         ),
                       ),
-                    ),
-                    onSelect: () {
-                      _controller.text = kw;
-                      _startSearch(kw);
-                    },
-                  ),
-              ],
-            ),
-          ],
-
-          // Status + Site filter chips (pan sites always pinned first)
-          if (_activeKeyword.isNotEmpty) ...[
-            const SizedBox(height: 14),
-            Row(
-              children: [
-                if (_isSearching) ...[
-                  const SizedBox(
-                    width: 14,
-                    height: 14,
-                    child: CircularProgressIndicator(
-                      strokeWidth: 2,
-                      color: CupoColors.red,
-                    ),
-                  ),
-                  const SizedBox(width: 8),
-                ],
-                Text(
-                  '已聚合 $_totalResultCount 条 · ${_chunks.length} 站',
-                  style: const TextStyle(
-                    color: CupoColors.textSecondary,
-                    fontSize: 13,
-                    fontWeight: FontWeight.w600,
-                  ),
-                ),
-              ],
-            ),
-            if (_chunks.isNotEmpty) ...[
-              const SizedBox(height: 10),
-              SingleChildScrollView(
-                scrollDirection: Axis.horizontal,
-                padding: const EdgeInsets.symmetric(vertical: 4),
-                child: Row(
-                  children: [
-                    CupoFocusPill(
-                      key: const ValueKey('search_site_all'),
-                      label: '全部 ($_totalResultCount)',
-                      selected: _selectedSiteFilter.isEmpty,
-                      autoSelectOnFocus: true,
-                      fontSize: 12.5,
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 14,
-                        vertical: 7,
-                      ),
-                      onSelect: () => setState(() => _selectedSiteFilter = ''),
-                    ),
-                    for (final chunk in _chunks) ...[
                       const SizedBox(width: 10),
-                      CupoFocusPill(
-                        key: ValueKey('search_site_${chunk.siteKey}'),
-                        leading: chunk.isPanSite
-                            ? const Icon(
-                                Icons.cloud_done_rounded,
-                                size: 15,
+                      FilledButton(
+                        onPressed: () => _startSearch(_controller.text),
+                        child: const Text('搜索'),
+                      ),
+                    ],
+                  ),
+
+                  // Pinyin-initial live suggestions
+                  if (_isSuggesting || _suggestions.isNotEmpty) ...[
+                    const SizedBox(height: 10),
+                    Row(
+                      children: [
+                        const Icon(
+                          Icons.auto_awesome_rounded,
+                          size: 14,
+                          color: CupoColors.gold,
+                        ),
+                        const SizedBox(width: 6),
+                        Text(
+                          _activeKeyword.isNotEmpty &&
+                                  PinyinSuggestService.isPinyinInitialQuery(
+                                    _activeKeyword,
+                                  )
+                              ? '猜你想搜（点选中文片名直搜）'
+                              : '拼音首字母联想',
+                          style: const TextStyle(
+                            color: CupoColors.textSecondary,
+                            fontSize: 12,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                        if (_isSuggesting) ...[
+                          const SizedBox(width: 8),
+                          const SizedBox(
+                            width: 11,
+                            height: 11,
+                            child: CircularProgressIndicator(
+                              strokeWidth: 1.6,
+                              color: CupoColors.gold,
+                            ),
+                          ),
+                        ],
+                      ],
+                    ),
+                    if (_suggestions.isNotEmpty) ...[
+                      const SizedBox(height: 8),
+                      Wrap(
+                        spacing: 8,
+                        runSpacing: 8,
+                        children: [
+                          for (final title in _suggestions)
+                            CupoFocusPill(
+                              key: ValueKey('search_suggest_$title'),
+                              label: title,
+                              selected: false,
+                              autoSelectOnFocus: false,
+                              fontSize: 12.5,
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 12,
+                                vertical: 7,
+                              ),
+                              borderRadius: 10,
+                              backgroundColor: CupoColors.surfaceElevated,
+                              leading: const Icon(
+                                Icons.movie_filter_rounded,
+                                size: 13,
                                 color: CupoColors.gold,
-                              )
-                            : null,
-                        label: '${chunk.siteName} (${chunk.items.length})',
-                        selected: _selectedSiteFilter == chunk.siteKey,
-                        autoSelectOnFocus: true,
-                        fontSize: 12.5,
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 14,
-                          vertical: 7,
-                        ),
-                        onSelect: () => setState(
-                          () => _selectedSiteFilter = chunk.siteKey,
-                        ),
+                              ),
+                              onSelect: () => _selectSuggestion(title),
+                            ),
+                        ],
                       ),
                     ],
                   ],
-                ),
-              ),
-            ],
-          ],
 
-          const SizedBox(height: 14),
-          // Results grid
-          Expanded(
-            child: _activeKeyword.isEmpty
-                ? const Center(
-                    child: Column(
-                      mainAxisSize: MainAxisSize.min,
+                  // Search history pills
+                  if (history.isNotEmpty) ...[
+                    const SizedBox(height: 10),
+                    Row(
                       children: [
-                        Icon(
-                          Icons.manage_search_rounded,
-                          size: 46,
-                          color: CupoColors.textMuted,
+                        const Text(
+                          '历史搜索',
+                          style: TextStyle(
+                            color: CupoColors.textSecondary,
+                            fontSize: 12,
+                            fontWeight: FontWeight.w600,
+                          ),
                         ),
-                        SizedBox(height: 10),
-                        Text(
-                          '输入关键词，全站实时并发搜索 4K 影片',
-                          style: TextStyle(color: CupoColors.textSecondary),
+                        const Spacer(),
+                        TextButton(
+                          onPressed: () async {
+                            await widget.sourceManager.storage
+                                .clearSearchHistory();
+                            if (mounted) setState(() {});
+                          },
+                          child: const Text(
+                            '清空',
+                            style: TextStyle(
+                              color: CupoColors.textMuted,
+                              fontSize: 12,
+                            ),
+                          ),
                         ),
                       ],
                     ),
-                  )
-                : results.isEmpty && !_isSearching
-                    ? const Center(
-                        child: Text(
-                          '未找到匹配影片，请尝试更简短的关键词或检查已启用的站源',
-                          style: TextStyle(color: CupoColors.textSecondary),
+                    Wrap(
+                      spacing: 8,
+                      runSpacing: 8,
+                      children: [
+                        for (final kw in history.take(16))
+                          CupoFocusPill(
+                            key: ValueKey('search_hist_$kw'),
+                            label: kw,
+                            selected: false,
+                            autoSelectOnFocus: false,
+                            fontSize: 12.5,
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 12,
+                              vertical: 7,
+                            ),
+                            borderRadius: 10,
+                            trailing: GestureDetector(
+                              behavior: HitTestBehavior.opaque,
+                              onTap: () async {
+                                await widget.sourceManager.storage
+                                    .removeSearchHistory(kw);
+                                if (mounted) setState(() {});
+                              },
+                              child: const Padding(
+                                padding: EdgeInsets.all(2),
+                                child: Icon(
+                                  Icons.close_rounded,
+                                  size: 14,
+                                  color: CupoColors.textMuted,
+                                ),
+                              ),
+                            ),
+                            onSelect: () {
+                              _controller.text = kw;
+                              _startSearch(kw);
+                            },
+                          ),
+                      ],
+                    ),
+                  ],
+
+                  // Search aggregation status line
+                  if (_activeKeyword.isNotEmpty) ...[
+                    const SizedBox(height: 12),
+                    Row(
+                      children: [
+                        if (_isSearching) ...[
+                          const SizedBox(
+                            width: 14,
+                            height: 14,
+                            child: CircularProgressIndicator(
+                              strokeWidth: 2,
+                              color: CupoColors.red,
+                            ),
+                          ),
+                          const SizedBox(width: 8),
+                        ],
+                        Text(
+                          '已聚合 $_totalResultCount 条 · ${_chunks.length} 站',
+                          style: const TextStyle(
+                            color: CupoColors.textSecondary,
+                            fontSize: 13,
+                            fontWeight: FontWeight.w600,
+                          ),
                         ),
-                      )
-                    : GridView.builder(
-                        padding: const EdgeInsets.only(bottom: 32),
-                        gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
-                          crossAxisCount: columns,
-                          mainAxisSpacing: 18,
-                          crossAxisSpacing: isWide ? 16 : 12,
-                          childAspectRatio: 0.56,
-                        ),
-                        itemCount: results.length,
-                        itemBuilder: (_, idx) {
-                          final item = results[idx];
-                          return PosterCard(
-                            focusNode: idx == 0 ? _firstResultFocusNode : null,
-                            title: item.title,
-                            posterUrl: item.posterUrl,
-                            remarks: item.remarks,
-                            score: item.score,
-                            siteBadge: item.siteName,
-                            onTap: () => widget.onOpenDetail(item),
-                          );
-                        },
-                      ),
+                      ],
+                    ),
+                  ],
+                  SizedBox(height: _chunks.isNotEmpty ? 6 : 12),
+                ],
+              ),
+            ),
           ),
+
+          // Pinned compact 44px site-filter bar (pan/wogg sites pinned right after 全部)
+          if (_activeKeyword.isNotEmpty && _chunks.isNotEmpty)
+            SliverPersistentHeader(
+              pinned: true,
+              delegate: _SiteFilterHeaderDelegate(
+                chunks: List<SearchChunk>.unmodifiable(_chunks),
+                selectedSiteFilter: _selectedSiteFilter,
+                totalResultCount: _totalResultCount,
+                horizontalPadding: hPad,
+                rightInset: viewPadding.right,
+                onSelectFilter: (siteKey) =>
+                    setState(() => _selectedSiteFilter = siteKey),
+              ),
+            ),
+
+          // Results grid or empty state
+          if (_activeKeyword.isEmpty)
+            SliverFillRemaining(
+              hasScrollBody: false,
+              child: Padding(
+                padding: EdgeInsets.fromLTRB(
+                  hPad,
+                  0,
+                  hPad + viewPadding.right,
+                  viewPadding.bottom,
+                ),
+                child: const Center(
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Icon(
+                        Icons.manage_search_rounded,
+                        size: 46,
+                        color: CupoColors.textMuted,
+                      ),
+                      SizedBox(height: 10),
+                      Text(
+                        '输入关键词，全站实时并发搜索 4K 影片',
+                        style: TextStyle(color: CupoColors.textSecondary),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            )
+          else if (results.isEmpty && !_isSearching)
+            SliverFillRemaining(
+              hasScrollBody: false,
+              child: Padding(
+                padding: EdgeInsets.fromLTRB(
+                  hPad,
+                  0,
+                  hPad + viewPadding.right,
+                  viewPadding.bottom,
+                ),
+                child: const Center(
+                  child: Text(
+                    '未找到匹配影片，请尝试更简短的关键词或检查已启用的站源',
+                    style: TextStyle(color: CupoColors.textSecondary),
+                  ),
+                ),
+              ),
+            )
+          else
+            SliverPadding(
+              padding: EdgeInsets.fromLTRB(
+                hPad,
+                12,
+                hPad + viewPadding.right,
+                32 + viewPadding.bottom,
+              ),
+              sliver: SliverGrid(
+                gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+                  crossAxisCount: columns,
+                  mainAxisSpacing: 18,
+                  crossAxisSpacing: isWide ? 16 : 12,
+                  childAspectRatio: 0.56,
+                ),
+                delegate: SliverChildBuilderDelegate(
+                  (_, idx) {
+                    final item = results[idx];
+                    return PosterCard(
+                      focusNode: idx == 0 ? _firstResultFocusNode : null,
+                      title: item.title,
+                      posterUrl: item.posterUrl,
+                      remarks: item.remarks,
+                      score: item.score,
+                      siteBadge: item.siteName,
+                      onTap: () => widget.onOpenDetail(item),
+                    );
+                  },
+                  childCount: results.length,
+                ),
+              ),
+            ),
         ],
       ),
     );
+  }
+}
+
+class _SiteFilterHeaderDelegate extends SliverPersistentHeaderDelegate {
+  _SiteFilterHeaderDelegate({
+    required this.chunks,
+    required this.selectedSiteFilter,
+    required this.totalResultCount,
+    required this.horizontalPadding,
+    required this.rightInset,
+    required this.onSelectFilter,
+  }) : _signature = chunks
+            .map((c) => '${c.siteKey}:${c.items.length}:${c.isPanSite}')
+            .join('|');
+
+  final List<SearchChunk> chunks;
+  final String selectedSiteFilter;
+  final int totalResultCount;
+  final double horizontalPadding;
+  final double rightInset;
+  final ValueChanged<String> onSelectFilter;
+  final String _signature;
+
+  static const double _barHeight = 44.0;
+
+  @override
+  double get minExtent => _barHeight;
+
+  @override
+  double get maxExtent => _barHeight;
+
+  @override
+  Widget build(
+    BuildContext context,
+    double shrinkOffset,
+    bool overlapsContent,
+  ) {
+    return Container(
+      height: _barHeight,
+      decoration: const BoxDecoration(
+        color: Color(0xF20A0B0E),
+        border: Border(
+          bottom: BorderSide(color: CupoColors.hairline, width: 0.6),
+        ),
+      ),
+      child: ListView(
+        scrollDirection: Axis.horizontal,
+        padding: EdgeInsets.fromLTRB(
+          horizontalPadding,
+          4,
+          horizontalPadding + rightInset,
+          4,
+        ),
+        children: [
+          CupoFocusPill(
+            key: const ValueKey('search_site_all'),
+            label: '全部 ($totalResultCount)',
+            selected: selectedSiteFilter.isEmpty,
+            autoSelectOnFocus: true,
+            fontSize: 12.5,
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 5),
+            onSelect: () => onSelectFilter(''),
+          ),
+          for (final chunk in chunks) ...[
+            const SizedBox(width: 8),
+            CupoFocusPill(
+              key: ValueKey('search_site_${chunk.siteKey}'),
+              leading: chunk.isPanSite
+                  ? const Icon(
+                      Icons.cloud_done_rounded,
+                      size: 14,
+                      color: CupoColors.gold,
+                    )
+                  : null,
+              label: '${chunk.siteName} (${chunk.items.length})',
+              selected: selectedSiteFilter == chunk.siteKey,
+              autoSelectOnFocus: true,
+              fontSize: 12.5,
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 5),
+              onSelect: () => onSelectFilter(chunk.siteKey),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+
+  @override
+  bool shouldRebuild(covariant _SiteFilterHeaderDelegate oldDelegate) {
+    return oldDelegate.selectedSiteFilter != selectedSiteFilter ||
+        oldDelegate.totalResultCount != totalResultCount ||
+        oldDelegate.horizontalPadding != horizontalPadding ||
+        oldDelegate.rightInset != rightInset ||
+        oldDelegate._signature != _signature;
   }
 }

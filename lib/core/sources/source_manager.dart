@@ -173,6 +173,31 @@ class SourceManager extends ChangeNotifier {
   }) =>
       _applyImportResult(result, subscriptionUrl: subscriptionUrl);
 
+  /// Merges updated built-in sites/lives during app upgrades while preserving
+  /// the user's current `activeSiteKey` and any custom sites/lives.
+  Future<void> applyMergedBuiltinSubscription({
+    required List<SiteConfig> sites,
+    List<LiveSourceConfig>? lives,
+    String? subscriptionUrl,
+  }) async {
+    if (subscriptionUrl != null && subscriptionUrl.trim().isNotEmpty) {
+      await storage.setSubscriptionUrl(subscriptionUrl.trim());
+    }
+    if (sites.isNotEmpty) {
+      _sites = _sortSitesByOrder(
+        sites
+            .where((s) => !DoubanDiscoveryEngine.isDoubanSiteKey(s.key))
+            .toList(),
+      );
+      await storage.saveSites(_sites);
+    }
+    if (lives != null && lives.isNotEmpty) {
+      _liveSources = lives;
+      await storage.saveLiveSources(_liveSources);
+    }
+    notifyListeners();
+  }
+
   /// Adds or replaces a single custom site manually.
   Future<void> addCustomSite(SiteConfig site) async {
     final updated = List<SiteConfig>.from(_sites)
@@ -433,9 +458,20 @@ class SourceManager extends ChangeNotifier {
 
     () async {
       // Smart search priority:
-      // - Bound Quark/UC -> 4K cloud-drive sites first
-      // - Unbound (out-of-box) -> instant-play CMS sites first
-      final panSites = candidates.where(isPanPrioritySite).toList();
+      // - Top-priority pan directory sites (e.g. wogg/玩偶) ALWAYS run at t=0
+      //   regardless of whether cloud-drive Cookie is bound.
+      // - Bound Quark/UC -> remaining 4K cloud-drive sites before CMS
+      // - Unbound -> instant-play CMS sites alongside wogg, then remaining pan
+      final woggSites = candidates
+          .where((s) => isWoggPrioritySite(siteName: s.name, siteKey: s.key))
+          .toList();
+      final otherPanSites = candidates
+          .where(
+            (s) =>
+                isPanPrioritySite(s) &&
+                !isWoggPrioritySite(siteName: s.name, siteKey: s.key),
+          )
+          .toList();
       final normalSites = candidates.where((s) => !isPanPrioritySite(s)).toList();
 
       Future<void> runBatch(List<SiteConfig> batch, bool isPan) async {
@@ -484,11 +520,14 @@ class SourceManager extends ChangeNotifier {
       }
 
       if (preferPanFirst) {
-        await runBatch(panSites, true);
+        await runBatch([...woggSites, ...otherPanSites], true);
         await runBatch(normalSites, false);
       } else {
-        await runBatch(normalSites, false);
-        await runBatch(panSites, true);
+        await Future.wait([
+          runBatch(woggSites, true),
+          runBatch(normalSites, false),
+        ]);
+        await runBatch(otherPanSites, true);
       }
 
       if (!cancelled && !controller.isClosed) {
@@ -509,14 +548,20 @@ class SourceManager extends ChangeNotifier {
   }
 
   /// Deterministically sorts accumulated search chunks:
-  /// - When [panFirst] is true (cloud drive bound): cloud-drive sites first.
-  /// - When [panFirst] is false (no cloud drive bound): instant-play CMS first.
+  /// - `wogg` / `玩偶` priority pan sites ALWAYS pin #1 regardless of Cookie.
+  /// - When [panFirst] is true (cloud drive bound): remaining pan sites next.
+  /// - When [panFirst] is false (no cloud drive bound): instant-play CMS next.
   static List<SearchChunk> sortSearchChunks(
     List<SearchChunk> chunks, {
     bool panFirst = true,
   }) {
     final copy = List<SearchChunk>.from(chunks);
     copy.sort((a, b) {
+      final woggA = isWoggPrioritySite(siteName: a.siteName, siteKey: a.siteKey);
+      final woggB = isWoggPrioritySite(siteName: b.siteName, siteKey: b.siteKey);
+      if (woggA != woggB) {
+        return woggA ? -1 : 1;
+      }
       if (a.isPanSite != b.isPanSite) {
         if (panFirst) {
           return a.isPanSite ? -1 : 1;
@@ -526,6 +571,17 @@ class SourceManager extends ChangeNotifier {
       return 0;
     });
     return copy;
+  }
+
+  static bool isWoggPrioritySite({
+    required String siteName,
+    required String siteKey,
+  }) {
+    final lowerName = siteName.toLowerCase();
+    final lowerKey = siteKey.toLowerCase();
+    return lowerName.contains('玩偶') ||
+        lowerKey.contains('wogg') ||
+        lowerKey.contains('wanou');
   }
 
   static bool isPanPrioritySite(SiteConfig site) {
@@ -582,6 +638,9 @@ class SourceManager extends ChangeNotifier {
   }) {
     final copy = List<SiteConfig>.from(list);
     copy.sort((a, b) {
+      final woggA = isWoggPrioritySite(siteName: a.name, siteKey: a.key);
+      final woggB = isWoggPrioritySite(siteName: b.name, siteKey: b.key);
+      if (woggA != woggB) return woggA ? -1 : 1;
       final panA = isPanPrioritySite(a);
       final panB = isPanPrioritySite(b);
       if (panA != panB) {

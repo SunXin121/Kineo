@@ -30,28 +30,95 @@ class DefaultSubscriptionBootstrap {
   bool get isEnabled =>
       defaultSubUrl.trim().isNotEmpty || defaultSubB64.trim().isNotEmpty;
 
-  /// Applies the compile-time Base64 offline fallback when local sites are empty.
-  /// Never overwrites existing sites once the user has imported or added any.
+  /// Applies the compile-time Base64 offline fallback on cold start, and on
+  /// app upgrades (when no third-party custom subscription URL is set) merges
+  /// any new or updated built-in sites/lives into local storage immediately
+  /// while preserving existing custom sites and `activeSiteKey`.
   Future<bool> applyOfflineFallbackIfNeeded(SourceManager manager) async {
     final b64 = defaultSubB64.trim();
     if (b64.isEmpty) return false;
-    if (manager.sites.isNotEmpty) return false;
 
     final url = defaultSubUrl.trim();
+    final currentSub = manager.storage.subscriptionUrl.trim();
+    if (currentSub.isNotEmpty && currentSub != url) {
+      // User explicitly switched to their own subscription URL; respect it.
+      return false;
+    }
+
     try {
       final result = manager.subscriptionLoader.parseSubscriptionText(
         b64,
         baseUrl: url.isNotEmpty ? url : null,
       );
       if (result.sites.isEmpty) return false;
-      await manager.applySubscriptionResult(
-        result,
+
+      if (manager.sites.isEmpty) {
+        await manager.applySubscriptionResult(
+          result,
+          subscriptionUrl: url.isNotEmpty ? url : null,
+        );
+        return true;
+      }
+
+      final existingByKey = <String, SiteConfig>{
+        for (final s in manager.sites) s.key: s,
+      };
+      var changed = false;
+      final mergedSites = <SiteConfig>[];
+      final builtinKeys = <String>{};
+
+      for (final builtin in result.sites) {
+        builtinKeys.add(builtin.key);
+        final prev = existingByKey[builtin.key];
+        if (prev == null) {
+          changed = true;
+          mergedSites.add(builtin);
+        } else {
+          final updated = builtin.copyWith(enabled: prev.enabled);
+          if (_siteDiffers(prev, updated)) {
+            changed = true;
+          }
+          mergedSites.add(updated);
+        }
+      }
+      for (final prev in manager.sites) {
+        if (!builtinKeys.contains(prev.key)) {
+          mergedSites.add(prev);
+        }
+      }
+
+      final existingLiveUrls = {for (final l in manager.liveSources) l.url};
+      final mergedLives = List<LiveSourceConfig>.from(manager.liveSources);
+      var livesChanged = false;
+      for (final live in result.lives) {
+        if (existingLiveUrls.add(live.url)) {
+          mergedLives.add(live);
+          livesChanged = true;
+        }
+      }
+
+      if (!changed && !livesChanged) return false;
+
+      await manager.applyMergedBuiltinSubscription(
+        sites: mergedSites,
+        lives: livesChanged ? mergedLives : null,
         subscriptionUrl: url.isNotEmpty ? url : null,
       );
       return true;
     } catch (_) {
       return false;
     }
+  }
+
+  static bool _siteDiffers(SiteConfig a, SiteConfig b) {
+    return a.name != b.name ||
+        a.type != b.type ||
+        a.apiUrl != b.apiUrl ||
+        a.searchable != b.searchable ||
+        a.quickSearch != b.quickSearch ||
+        a.ext != b.ext ||
+        a.order != b.order ||
+        a.enabled != b.enabled;
   }
 
   /// Silently refreshes sites & live sources from [defaultSubUrl] in the

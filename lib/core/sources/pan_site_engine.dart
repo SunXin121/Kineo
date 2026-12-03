@@ -85,10 +85,11 @@ class PanSiteEngine {
     final base = _normalizeOrigin(site.apiUrl);
 
     final candidates = <String>[
+      if (page <= 1) '$base/vodsearch/-------------.html?wd=$encoded',
       '$base/vodsearch/$encoded----------$page---.html',
       '$base/index.php/vod/search/page/$page/wd/$encoded.html',
       '$base/index.php/vod/search.html?wd=$encoded&page=$page',
-      '$base/vodsearch/-------------.html?wd=$encoded',
+      if (page > 1) '$base/vodsearch/-------------.html?wd=$encoded&page=$page',
     ];
 
     for (final url in candidates) {

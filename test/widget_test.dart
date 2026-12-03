@@ -5,6 +5,7 @@ import 'package:cupo_x/core/models/site_config.dart';
 import 'package:cupo_x/core/models/vod_item.dart';
 import 'package:cupo_x/core/sources/cms_source_engine.dart';
 import 'package:cupo_x/core/sources/douban_discovery_engine.dart';
+import 'package:cupo_x/core/sources/pan_site_engine.dart';
 import 'package:cupo_x/core/sources/pinyin_suggest_service.dart';
 import 'package:cupo_x/core/sources/source_manager.dart';
 import 'package:cupo_x/core/storage/storage_service.dart';
@@ -149,7 +150,7 @@ void main() {
     expect(find.text('TV / 快捷操作'), findsOneWidget);
     expect(find.text('站源与订阅'), findsOneWidget);
     expect(find.text('夸克 / UC 4K 原画绑定'), findsOneWidget);
-    expect(find.text('CupO-X v1.0.6 · 跨平台原生 4K 影院'), findsOneWidget);
+    expect(find.text('CupO-X v1.0.7 · 跨平台原生 4K 影院'), findsOneWidget);
   });
 
   testWidgets('CupoXApp renders mobile bottom bar on narrow screen',
@@ -696,6 +697,119 @@ void main() {
     expect(firstFocus.hasFocus, isTrue);
     expect(tester.takeException(), isNull);
   });
+
+  testWidgets(
+      'Mobile CupoShell hides top bar on Search tab and SearchPage pins site filter on CustomScrollView scroll',
+      (WidgetTester tester) async {
+    SharedPreferences.setMockInitialValues({});
+    final tempDir = Directory.systemTemp.createTempSync('cupox_mobile_sliver_');
+    addTearDown(() => tempDir.deleteSync(recursive: true));
+
+    final storage = StorageService(supportDirectory: tempDir);
+    await storage.init();
+    await storage.saveSites(const [
+      SiteConfig(
+        key: 'wogg_4k',
+        name: '玩偶哥哥 4K',
+        type: SiteType.panHtml,
+        apiUrl: 'https://pan-demo.example.com',
+      ),
+      SiteConfig(
+        key: 'cms_fast',
+        name: '极速高清',
+        type: SiteType.cmsJson,
+        apiUrl: 'https://cms-demo.example.com/api',
+      ),
+    ]);
+
+    final manager = SourceManager(
+      storage: storage,
+      cmsEngine: _MockManySearchCmsEngine(),
+      panSiteEngine: _MockManySearchPanEngine(),
+    );
+    await manager.init();
+
+    tester.view.physicalSize = const Size(390, 844);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    await tester.pumpWidget(CupoXApp(sourceManager: manager));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 200));
+
+    // On Home tab (index 0), mobile top bar with site switcher is shown.
+    expect(find.byIcon(Icons.swap_horiz_rounded), findsOneWidget);
+
+    // Switch to Search tab (index 2): mobile top bar hides to reclaim 56px.
+    await tester.tap(find.text('搜索').last);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 200));
+    expect(find.byIcon(Icons.swap_horiz_rounded), findsNothing);
+
+    // Trigger search and confirm SliverCustomScrollView + pinned site header + wogg #1.
+    await tester.tap(find.byType(CupoTvTextField));
+    await tester.pump();
+    await tester.enterText(find.byType(TextField), '庆余年');
+    await tester.tap(find.widgetWithText(FilledButton, '搜索'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 100));
+
+    expect(find.byType(CustomScrollView), findsOneWidget);
+    expect(find.byKey(const ValueKey('search_site_wogg_4k')), findsOneWidget);
+    expect(find.byKey(const ValueKey('search_site_cms_fast')), findsOneWidget);
+    final woggLeft =
+        tester.getTopLeft(find.byKey(const ValueKey('search_site_wogg_4k'))).dx;
+    final cmsLeft =
+        tester.getTopLeft(find.byKey(const ValueKey('search_site_cms_fast'))).dx;
+    expect(woggLeft, lessThan(cmsLeft));
+
+    // Scroll results grid down: search input scrolls away while pinned filter stays visible!
+    await tester.drag(find.byType(CustomScrollView), const Offset(0, -500));
+    await tester.pump();
+    expect(find.byKey(const ValueKey('search_site_all')), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+}
+
+class _MockManySearchCmsEngine extends CmsSourceEngine {
+  _MockManySearchCmsEngine() : super(httpClient: HttpClient());
+
+  @override
+  Future<List<VodItem>> search(
+    SiteConfig site,
+    String keyword, {
+    int page = 1,
+  }) async {
+    return List<VodItem>.generate(
+      12,
+      (i) => VodItem(
+        id: 'c_$i',
+        siteKey: site.key,
+        siteName: site.name,
+        title: '$keyword-CMS-$i',
+      ),
+    );
+  }
+}
+
+class _MockManySearchPanEngine extends PanSiteEngine {
+  @override
+  Future<List<VodItem>> search(
+    SiteConfig site,
+    String keyword, {
+    int page = 1,
+  }) async {
+    return List<VodItem>.generate(
+      6,
+      (i) => VodItem(
+        id: 'p_$i',
+        siteKey: site.key,
+        siteName: site.name,
+        title: '$keyword-玩偶-$i',
+      ),
+    );
+  }
 }
 
 class _MockSuggestSearchCmsEngine extends CmsSourceEngine {
