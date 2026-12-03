@@ -70,7 +70,7 @@ dev_dependencies:
 hooks:
   user_defines:
     cnativeapi:
-      skip_platforms: [android, ios]
+      skip_platforms: [android, ios, linux]
 
 # For information on the generic Dart part of this file, see the
 # following page: https://dart.dev/tools/pub/pubspec
