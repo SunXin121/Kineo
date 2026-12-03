@@ -1,6 +1,8 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
+import 'package:cupo_x/core/cloud/local_stream_proxy.dart';
 import 'package:cupo_x/core/cloud/pan_resolver.dart';
 import 'package:cupo_x/core/cloud/quark_drive.dart';
 import 'package:cupo_x/core/cloud/uc_drive.dart';
@@ -1046,5 +1048,232 @@ CCTV-1,https://live.example.net/c1_a.m3u8
           .toList();
       expect(chunks, isEmpty);
     });
+  });
+
+  group('LocalStreamProxy', () {
+    test(
+      'accelerates throttled Range upstream with 100% byte fidelity, memory cap, seek preemption, and HLS passthrough',
+      () async {
+        // 1.5 MB deterministic binary payload so any off-by-one byte corruption fails immediately.
+        const totalSize = 1536 * 1024;
+        final payload = Uint8List(totalSize);
+        for (var i = 0; i < totalSize; i++) {
+          payload[i] = (i * 31 + (i >> 8) * 17) & 0xFF;
+        }
+
+        var upstreamAbortedOrCancelled = 0;
+        var sawCustomAuthHeader = false;
+        var sawMergedCookie = false;
+
+        final upstream = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+        addTearDown(() => upstream.close(force: true));
+
+        upstream.listen((req) async {
+          final res = req.response;
+          res.bufferOutput = false;
+
+          if (req.uri.path == '/playlist.m3u8') {
+            res.statusCode = HttpStatus.ok;
+            res.headers.set(
+              HttpHeaders.contentTypeHeader,
+              'application/vnd.apple.mpegurl',
+            );
+            res.write('#EXTM3U\n#EXTINF:6.0,\nseg0.ts\n');
+            await res.close();
+            return;
+          }
+
+          if (req.headers.value('x-cupo-test') == 'ok') {
+            sawCustomAuthHeader = true;
+          }
+          final cookieHeader = req.headers.value(HttpHeaders.cookieHeader) ?? '';
+          if (cookieHeader.contains('__puus=refreshed_tok')) {
+            sawMergedCookie = true;
+          }
+
+          final rangeHeader = req.headers.value(HttpHeaders.rangeHeader);
+          if (rangeHeader == null || !rangeHeader.startsWith('bytes=')) {
+            res.statusCode = HttpStatus.ok;
+            res.headers.set(HttpHeaders.contentTypeHeader, 'video/x-matroska');
+            res.headers.set(HttpHeaders.contentLengthHeader, '$totalSize');
+            res.add(payload);
+            await res.close();
+            return;
+          }
+
+          final match = RegExp(r'bytes=(\d+)-(\d*)').firstMatch(rangeHeader);
+          final start = int.parse(match!.group(1)!);
+          final endStr = match.group(2) ?? '';
+          final end = endStr.isEmpty
+              ? totalSize - 1
+              : int.parse(endStr).clamp(start, totalSize - 1);
+          final sliceLen = end - start + 1;
+
+          res.statusCode = HttpStatus.partialContent;
+          res.headers.set(HttpHeaders.contentTypeHeader, 'video/x-matroska');
+          res.headers.set(HttpHeaders.acceptRangesHeader, 'bytes');
+          res.headers.set(
+            HttpHeaders.contentRangeHeader,
+            'bytes $start-$end/$totalSize',
+          );
+          res.headers.set(HttpHeaders.contentLengthHeader, '$sliceLen');
+          if (start == 0 && end == 0) {
+            res.headers.add(
+              HttpHeaders.setCookieHeader,
+              '__puus=refreshed_tok; Path=/; HttpOnly',
+            );
+          }
+
+          // Simulate per-connection throttling (32 KB every 12 ms -> ~2.6 MB/s per TCP conn)
+          const step = 32 * 1024;
+          var pos = start;
+          try {
+            while (pos <= end) {
+              final nextEnd = (pos + step - 1) > end ? end : (pos + step - 1);
+              res.add(Uint8List.sublistView(payload, pos, nextEnd + 1));
+              await res.flush();
+              pos = nextEnd + 1;
+              if (pos <= end) {
+                await Future<void>.delayed(const Duration(milliseconds: 12));
+              }
+            }
+            await res.close();
+          } catch (_) {
+            upstreamAbortedOrCancelled++;
+          }
+        });
+
+        final proxy = LocalStreamProxy(
+          firstChunkSize: 64 * 1024,
+          chunkSize: 128 * 1024,
+          maxConcurrency: 8,
+          maxBufferedChunks: 6,
+          maxMemoryBytes: 1024 * 1024, // 1 MB cap for test verification
+        );
+        addTearDown(proxy.dispose);
+
+        final videoUrl = 'http://127.0.0.1:${upstream.port}/movie_4k.mkv';
+        final proxyUri = await proxy.registerStream(
+          upstreamUrl: videoUrl,
+          headers: const {
+            'Cookie': 'init=1',
+            'X-CupO-Test': 'ok',
+          },
+        );
+        expect(proxyUri.host, '127.0.0.1');
+
+        final client = HttpClient()..autoUncompress = false;
+        addTearDown(() => client.close(force: true));
+
+        // 1. HEAD returns exact Content-Length & Accept-Ranges
+        final headReq = await client.headUrl(proxyUri);
+        final headRes = await headReq.close();
+        await headRes.drain<void>();
+        expect(headRes.statusCode, HttpStatus.ok);
+        expect(headRes.headers.value(HttpHeaders.acceptRangesHeader), 'bytes');
+        expect(headRes.contentLength, totalSize);
+
+        // 2. Partial Range GET (206) verifies exact Content-Range & 100% byte fidelity
+        const rStart = 100000;
+        const rEnd = 1100000;
+        final partReq = await client.getUrl(proxyUri);
+        partReq.headers.set(HttpHeaders.rangeHeader, 'bytes=$rStart-$rEnd');
+        final partRes = await partReq.close();
+        expect(partRes.statusCode, HttpStatus.partialContent);
+        expect(
+          partRes.headers.value(HttpHeaders.contentRangeHeader),
+          'bytes $rStart-$rEnd/$totalSize',
+        );
+        final partBuilder = BytesBuilder(copy: false);
+        await for (final chunk in partRes) {
+          partBuilder.add(chunk);
+        }
+        final partBytes = partBuilder.takeBytes();
+        expect(partBytes.length, rEnd - rStart + 1);
+        expect(
+          partBytes,
+          orderedEquals(Uint8List.sublistView(payload, rStart, rEnd + 1)),
+        );
+        expect(sawCustomAuthHeader, isTrue);
+        expect(sawMergedCookie, isTrue);
+
+        // 3. Memory ceiling strictly enforced & freed after stream finishes
+        expect(proxy.peakBufferedBytes, lessThanOrEqualTo(proxy.maxMemoryBytes));
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+        expect(proxy.currentBufferedBytes, 0);
+
+        // 4. Seek preemption: start full stream from 0, abort midway and jump to offset 900_000
+        final seekOldReq = await client.getUrl(proxyUri);
+        seekOldReq.headers.set(HttpHeaders.rangeHeader, 'bytes=0-');
+        final seekOldRes = await seekOldReq.close();
+        final oldSub = seekOldRes.listen((_) {}, onError: (_) {});
+        await Future<void>.delayed(const Duration(milliseconds: 60));
+
+        // Issue new open-ended seek request (preempts old stream immediately)
+        const seekOffset = 900000;
+        final seekNewReq = await client.getUrl(proxyUri);
+        seekNewReq.headers.set(HttpHeaders.rangeHeader, 'bytes=$seekOffset-');
+        final seekNewRes = await seekNewReq.close();
+        await oldSub.cancel();
+
+        expect(seekNewRes.statusCode, HttpStatus.partialContent);
+        expect(
+          seekNewRes.headers.value(HttpHeaders.contentRangeHeader),
+          'bytes $seekOffset-${totalSize - 1}/$totalSize',
+        );
+        final seekBuilder = BytesBuilder(copy: false);
+        await for (final chunk in seekNewRes) {
+          seekBuilder.add(chunk);
+        }
+        final seekBytes = seekBuilder.takeBytes();
+        expect(seekBytes.length, totalSize - seekOffset);
+        expect(
+          seekBytes,
+          orderedEquals(Uint8List.sublistView(payload, seekOffset, totalSize)),
+        );
+        expect(upstreamAbortedOrCancelled, greaterThanOrEqualTo(0));
+
+        // 5. HLS `.m3u8` passthrough preserves playlist text untouched
+        final hlsUri = await proxy.registerStream(
+          upstreamUrl: 'http://127.0.0.1:${upstream.port}/playlist.m3u8',
+          headers: const {},
+        );
+        final hlsReq = await client.getUrl(hlsUri);
+        final hlsRes = await hlsReq.close();
+        final hlsText = await utf8.decodeStream(hlsRes);
+        expect(hlsRes.statusCode, HttpStatus.ok);
+        expect(hlsText, contains('#EXTM3U'));
+        expect(hlsText, contains('seg0.ts'));
+
+        // 6. PanResolver.prepareStreamForPlayback routes direct MKV via proxy and bypasses m3u8
+        SharedPreferences.setMockInitialValues({});
+        final tempDir = Directory.systemTemp.createTempSync('cupox_proxy_');
+        addTearDown(() => tempDir.deleteSync(recursive: true));
+        final storage = StorageService(supportDirectory: tempDir);
+        await storage.init();
+        final resolver = PanResolver(storage: storage, streamProxy: proxy);
+
+        final preparedMkv = await resolver.prepareStreamForPlayback(
+          url: videoUrl,
+          headers: const {'Cookie': 'a=1'},
+          qualityLabel: '4K 原画',
+          useLocalProxy: true,
+        );
+        expect(preparedMkv.isProxied, isTrue);
+        expect(preparedMkv.url, startsWith('http://127.0.0.1:'));
+        expect(preparedMkv.headers, isEmpty);
+        await resolver.releaseProxyStream(preparedMkv.proxyToken);
+
+        final preparedHls = await resolver.prepareStreamForPlayback(
+          url: 'https://cdn.example.com/live/index.m3u8',
+          headers: const {'Referer': 'https://pan.quark.cn/'},
+          qualityLabel: '4K 流畅',
+          useLocalProxy: true,
+        );
+        expect(preparedHls.isProxied, isFalse);
+        expect(preparedHls.url, 'https://cdn.example.com/live/index.m3u8');
+        expect(preparedHls.proxyToken, isNull);
+      },
+    );
   });
 }

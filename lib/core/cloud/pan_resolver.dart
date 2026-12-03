@@ -5,6 +5,7 @@ import '../models/vod_item.dart';
 import '../storage/storage_service.dart';
 import '../utils/http_client.dart';
 import '../utils/title_cleaner.dart';
+import 'local_stream_proxy.dart';
 import 'quark_drive.dart';
 import 'uc_drive.dart';
 
@@ -47,6 +48,22 @@ class PanAuthRequiredException implements Exception {
   String toString() => message;
 }
 
+class PreparedPlaybackStream {
+  const PreparedPlaybackStream({
+    required this.url,
+    required this.headers,
+    required this.qualityLabel,
+    this.proxyToken,
+    this.isProxied = false,
+  });
+
+  final String url;
+  final Map<String, String> headers;
+  final String qualityLabel;
+  final String? proxyToken;
+  final bool isProxied;
+}
+
 /// Unified cloud-drive share link recognizer, episode expander, and direct
 /// stream resolver for Quark (`pan.quark.cn`) and UC (`drive.uc.cn`).
 class PanResolver {
@@ -54,12 +71,15 @@ class PanResolver {
     required this.storage,
     QuarkDriveEngine? quarkDrive,
     UcDriveEngine? ucDrive,
+    LocalStreamProxy? streamProxy,
   })  : quark = quarkDrive ?? QuarkDriveEngine(),
-        uc = ucDrive ?? UcDriveEngine();
+        uc = ucDrive ?? UcDriveEngine(),
+        streamProxy = streamProxy ?? LocalStreamProxy();
 
   final StorageService storage;
   final QuarkDriveEngine quark;
   final UcDriveEngine uc;
+  final LocalStreamProxy streamProxy;
 
   static final RegExp _anyPanUrlRegex = RegExp(
     r'https?://(?:pan\.quark\.cn|drive\.uc\.cn)/s/[A-Za-z0-9]+(?:\?[^\s"<>\u4e00-\u9fff]*)?',
@@ -262,6 +282,51 @@ class PanResolver {
       onCookieUpdated: (updated) => storage.setUcCookie(updated),
     );
   }
+
+  /// Prepares a resolved [PlayableStream] (or selected [StreamVariant]) for
+  /// `libmpv`: automatically routes non-playlist cloud original streams through
+  /// the 8-way concurrent [LocalStreamProxy] and returns a clean playback target
+  /// plus the proxy token to unregister on switch/exit.
+  Future<PreparedPlaybackStream> prepareStreamForPlayback({
+    required String url,
+    required Map<String, String> headers,
+    required String qualityLabel,
+    required bool useLocalProxy,
+  }) async {
+    if (!useLocalProxy || LocalStreamProxy.isPlaylistUrl(url)) {
+      return PreparedPlaybackStream(
+        url: url,
+        headers: headers,
+        qualityLabel: qualityLabel,
+      );
+    }
+
+    try {
+      final proxyUri = await streamProxy.registerStream(
+        upstreamUrl: url,
+        headers: headers,
+      );
+      final token = LocalStreamProxy.tokenFromUrl(proxyUri.toString());
+      return PreparedPlaybackStream(
+        url: proxyUri.toString(),
+        headers: const {},
+        qualityLabel: qualityLabel,
+        proxyToken: token,
+        isProxied: true,
+      );
+    } catch (_) {
+      // Fallback safely to direct URL if loopback binding fails in restricted tests.
+      return PreparedPlaybackStream(
+        url: url,
+        headers: headers,
+        qualityLabel: qualityLabel,
+      );
+    }
+  }
+
+  Future<void> releaseProxyStream(String? token) => streamProxy.unregister(token);
+
+  ProxyStreamStats getProxyStats(String? token) => streamProxy.getStats(token);
 
   /// Translates raw [DioException] or cloud exceptions into concise, readable
   /// Chinese messages so the player UI never dumps raw English HTTP traces.

@@ -79,14 +79,20 @@ class _PlayerPageState extends State<PlayerPage> {
   final FocusNode _keyboardFocusNode = FocusNode();
 
   final List<StreamSubscription<dynamic>> _subs = [];
+  Future<void>? _mpvTuningFuture;
   Timer? _osdTimer;
   Timer? _progressSaveTimer;
   Timer? _hudHintTimer;
+  Timer? _statsTimer;
 
   // VOD state
   late int _routeIndex;
   late int _episodeIndex;
   int _pendingSeekMs = 0;
+  List<StreamVariant> _variants = const [];
+  int _selectedVariantIndex = 0;
+  String? _activeProxyToken;
+  bool _isProxyAccelerated = false;
 
   // Live state
   late int _liveGroupIndex;
@@ -98,6 +104,9 @@ class _PlayerPageState extends State<PlayerPage> {
   bool _isBuffering = false;
   Duration _position = Duration.zero;
   Duration _duration = Duration.zero;
+  Duration _bufferedPosition = Duration.zero;
+  double _bufferingPercent = 0.0;
+  double _proxySpeedBps = 0.0;
   double _volume = 100.0;
   double _lastNonZeroVolume = 100.0;
   double _speed = 1.0;
@@ -145,10 +154,18 @@ class _PlayerPageState extends State<PlayerPage> {
         enableHardwareAcceleration: storage.hardwareDecode,
       ),
     );
+    _mpvTuningFuture = _configureNativeMpv(
+      hardwareDecode: storage.hardwareDecode,
+    );
 
     _bindPlayerStreams();
     _enterImmersiveIfMobile();
     _syncDesktopFullscreenState();
+
+    _statsTimer = Timer.periodic(
+      const Duration(milliseconds: 500),
+      (_) => _pollProxyTelemetry(),
+    );
 
     if (!widget.isLiveMode) {
       _progressSaveTimer = Timer.periodic(
@@ -159,6 +176,66 @@ class _PlayerPageState extends State<PlayerPage> {
 
     _loadCurrentMedia();
     _scheduleOsdAutoHide();
+  }
+
+  Future<void> _configureNativeMpv({required bool hardwareDecode}) async {
+    try {
+      final platform = _player.platform;
+      if (platform is! NativePlayer) return;
+
+      final hwdec = hardwareDecode ? 'auto-safe' : 'no';
+      final properties = <String, String>{
+        'cache': 'yes',
+        'cache-secs': '60',
+        'demuxer-max-bytes': '134217728',
+        'demuxer-max-back-bytes': '33554432',
+        'demuxer-readahead-secs': '60',
+        'network-timeout': '20',
+        'stream-lavf-o':
+            'reconnect=1,reconnect_streamed=1,reconnect_delay_max=5',
+        'hwdec': hwdec,
+        'hr-seek': 'no',
+      };
+
+      for (final entry in properties.entries) {
+        try {
+          await platform.setProperty(entry.key, entry.value);
+        } catch (_) {
+          // Ignore individual mpv properties unsupported on a given platform.
+        }
+      }
+    } catch (_) {
+      // Safe fallback if native player is unavailable (e.g. web/tests).
+    }
+  }
+
+  void _pollProxyTelemetry() {
+    if (!mounted) return;
+    final token = _activeProxyToken;
+    if (token == null || token.isEmpty) {
+      if (_proxySpeedBps != 0) {
+        setState(() => _proxySpeedBps = 0);
+      }
+      return;
+    }
+    final stats = widget.sourceManager.panResolver.getProxyStats(token);
+    final nextSpeed = stats.bytesPerSecond;
+    final shouldRefreshUi = _isBuffering || _showOsd;
+    if (shouldRefreshUi && (nextSpeed - _proxySpeedBps).abs() >= 1024) {
+      setState(() => _proxySpeedBps = nextSpeed);
+    } else if (nextSpeed == 0 && _proxySpeedBps != 0) {
+      setState(() => _proxySpeedBps = 0);
+    }
+  }
+
+  Future<void> _releaseActiveProxy() async {
+    final token = _activeProxyToken;
+    _activeProxyToken = null;
+    _isProxyAccelerated = false;
+    _proxySpeedBps = 0;
+    if (token != null && token.isNotEmpty) {
+      await widget.sourceManager.panResolver.releaseProxyStream(token);
+    }
   }
 
   void _bindPlayerStreams() {
@@ -172,6 +249,23 @@ class _PlayerPageState extends State<PlayerPage> {
       _player.stream.buffering.listen((buffering) {
         if (!mounted) return;
         setState(() => _isBuffering = buffering);
+      }),
+    );
+    _subs.add(
+      _player.stream.buffer.listen((buf) {
+        if (!mounted) return;
+        if ((buf.inSeconds - _bufferedPosition.inSeconds).abs() >= 1 ||
+            buf == Duration.zero) {
+          setState(() => _bufferedPosition = buf);
+        }
+      }),
+    );
+    _subs.add(
+      _player.stream.bufferingPercentage.listen((pct) {
+        if (!mounted) return;
+        if ((pct - _bufferingPercent).abs() >= 2 || pct >= 99) {
+          setState(() => _bufferingPercent = pct);
+        }
       }),
     );
     _subs.add(
@@ -268,7 +362,9 @@ class _PlayerPageState extends State<PlayerPage> {
     _osdTimer?.cancel();
     _progressSaveTimer?.cancel();
     _hudHintTimer?.cancel();
+    _statsTimer?.cancel();
     _persistWatchProgress();
+    unawaited(_releaseActiveProxy());
     for (final sub in _subs) {
       sub.cancel();
     }
@@ -352,31 +448,43 @@ class _PlayerPageState extends State<PlayerPage> {
       _isResolving = true;
       _errorMessage = '';
       _needsCloudAuth = false;
+      _variants = const [];
+      _selectedVariantIndex = 0;
+      _bufferedPosition = Duration.zero;
+      _bufferingPercent = 0;
       _resolvingHint = ep.isPanLink ? '正在解析 4K 原画直链...' : '正在加载视频流...';
       _qualityLabel = ep.isPanLink ? '4K 原画' : '直链';
     });
+
+    await _releaseActiveProxy();
 
     try {
       final stream = await widget.sourceManager.resolveEpisodeStream(ep);
       if (!mounted || seq != _loadSeq) return;
 
+      final variants = stream.variants.isNotEmpty
+          ? stream.variants
+          : [
+              StreamVariant(
+                label: stream.qualityLabel.isNotEmpty
+                    ? stream.qualityLabel
+                    : '直链',
+                url: stream.url,
+                headers: stream.headers,
+                useLocalProxy: stream.useLocalProxy,
+              ),
+            ];
+
       setState(() {
-        _isResolving = false;
-        _qualityLabel =
-            stream.qualityLabel.isNotEmpty ? stream.qualityLabel : '直链';
+        _variants = variants;
+        _selectedVariantIndex = 0;
       });
 
-      await _player.open(
-        Media(
-          stream.url,
-          httpHeaders: stream.headers.isNotEmpty ? stream.headers : null,
-        ),
+      await _openVariantAt(
+        0,
+        seq: seq,
+        preservePosition: false,
       );
-      if (!mounted || seq != _loadSeq) return;
-      await _player.setRate(_speed);
-      if (!mounted || seq != _loadSeq) return;
-      _persistWatchProgress();
-      _scheduleOsdAutoHide();
     } on PanAuthRequiredException catch (e) {
       if (!mounted || seq != _loadSeq) return;
       setState(() {
@@ -401,6 +509,100 @@ class _PlayerPageState extends State<PlayerPage> {
     }
   }
 
+  Future<void> _openVariantAt(
+    int index, {
+    int? seq,
+    bool preservePosition = true,
+  }) async {
+    if (index < 0 || index >= _variants.length) return;
+    final activeSeq = seq ?? ++_loadSeq;
+    final variant = _variants[index];
+
+    if (preservePosition && _position.inMilliseconds > 2000) {
+      _pendingSeekMs = _position.inMilliseconds;
+    }
+
+    setState(() {
+      _selectedVariantIndex = index;
+      _isResolving = true;
+      _errorMessage = '';
+      _bufferedPosition = Duration.zero;
+      _bufferingPercent = 0;
+      _resolvingHint = variant.useLocalProxy
+          ? '正在启动 8 路并发缓冲 (${variant.label})...'
+          : '正在切换至 ${variant.label}...';
+      _qualityLabel = variant.label;
+    });
+
+    await _releaseActiveProxy();
+
+    final prepared =
+        await widget.sourceManager.panResolver.prepareStreamForPlayback(
+      url: variant.url,
+      headers: variant.headers,
+      qualityLabel: variant.label,
+      useLocalProxy: variant.useLocalProxy,
+    );
+
+    if (!mounted || activeSeq != _loadSeq) {
+      await widget.sourceManager.panResolver
+          .releaseProxyStream(prepared.proxyToken);
+      return;
+    }
+
+    _activeProxyToken = prepared.proxyToken;
+    _isProxyAccelerated = prepared.isProxied;
+
+    setState(() {
+      _isResolving = false;
+      _qualityLabel =
+          prepared.qualityLabel.isNotEmpty ? prepared.qualityLabel : '直链';
+    });
+
+    await _mpvTuningFuture;
+    if (!mounted || activeSeq != _loadSeq) return;
+
+    await _player.open(
+      Media(
+        prepared.url,
+        httpHeaders: prepared.headers.isNotEmpty ? prepared.headers : null,
+      ),
+    );
+    if (!mounted || activeSeq != _loadSeq) return;
+    await _player.setRate(_speed);
+    if (!mounted || activeSeq != _loadSeq) return;
+    if (preservePosition) {
+      _showHudHint('已切换至 ${variant.label}');
+    }
+    _persistWatchProgress();
+    _scheduleOsdAutoHide();
+  }
+
+  void _switchVodRoute(int nextRouteIndex) {
+    final vod = widget.vod;
+    if (vod == null ||
+        nextRouteIndex < 0 ||
+        nextRouteIndex >= vod.playSources.length ||
+        nextRouteIndex == _routeIndex) {
+      return;
+    }
+    _persistWatchProgress();
+    final nextSource = vod.playSources[nextRouteIndex];
+    final nextEpIdx = nextSource.episodes.isEmpty
+        ? 0
+        : _episodeIndex.clamp(0, nextSource.episodes.length - 1);
+    final keepPos = _position.inMilliseconds > 2000 ? _position.inMilliseconds : 0;
+    setState(() {
+      _routeIndex = nextRouteIndex;
+      _episodeIndex = nextEpIdx;
+      _pendingSeekMs = keepPos;
+      _position = Duration.zero;
+      _duration = Duration.zero;
+    });
+    _showHudHint('切换线路：${nextSource.name}');
+    _loadCurrentMedia();
+  }
+
   Future<void> _loadCurrentLiveChannel() async {
     final seq = ++_loadSeq;
     final ch = _currentLiveChannel;
@@ -421,7 +623,10 @@ class _PlayerPageState extends State<PlayerPage> {
       _qualityLabel = '直播 · 线路${lineIdx + 1}';
     });
 
+    await _releaseActiveProxy();
     try {
+      await _mpvTuningFuture;
+      if (!mounted || seq != _loadSeq) return;
       await _player.open(
         Media(
           url,
@@ -800,6 +1005,168 @@ class _PlayerPageState extends State<PlayerPage> {
     );
   }
 
+  bool get _canSwitchQualityOrRoute {
+    if (widget.isLiveMode) return false;
+    final routeCount = widget.vod?.playSources.length ?? 0;
+    return _variants.length > 1 || routeCount > 1;
+  }
+
+  void _showQualityAndRouteSheet() {
+    if (!_canSwitchQualityOrRoute) return;
+    final routes = widget.vod?.playSources ?? const <PlaySource>[];
+
+    showModalBottomSheet<void>(
+      context: context,
+      backgroundColor: CupoColors.surface,
+      builder: (ctx) => SafeArea(
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(20, 16, 20, 20),
+          child: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Text(
+                  '清晰度与线路切换',
+                  style: TextStyle(
+                    color: CupoColors.textPrimary,
+                    fontSize: 17,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+                if (_variants.length > 1) ...[
+                  const SizedBox(height: 14),
+                  const Text(
+                    '清晰度（支持 8 路原画 / CDN 流畅秒切）',
+                    style: TextStyle(
+                      color: CupoColors.textSecondary,
+                      fontSize: 12.5,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                  const SizedBox(height: 10),
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 8,
+                    children: [
+                      for (var i = 0; i < _variants.length; i++)
+                        ChoiceChip(
+                          label: Text(
+                            _variants[i].useLocalProxy
+                                ? '${_variants[i].label} · 8路加速'
+                                : _variants[i].label,
+                          ),
+                          selected: i == _selectedVariantIndex,
+                          selectedColor: CupoColors.red,
+                          backgroundColor: CupoColors.surfaceElevated,
+                          labelStyle: TextStyle(
+                            color: i == _selectedVariantIndex
+                                ? Colors.white
+                                : CupoColors.textPrimary,
+                            fontSize: 12.5,
+                            fontWeight: i == _selectedVariantIndex
+                                ? FontWeight.w700
+                                : FontWeight.w500,
+                          ),
+                          onSelected: (_) {
+                            Navigator.of(ctx).pop();
+                            if (!mounted || i == _selectedVariantIndex) return;
+                            unawaited(_openVariantAt(i, preservePosition: true));
+                          },
+                        ),
+                    ],
+                  ),
+                ],
+                if (routes.length > 1) ...[
+                  const SizedBox(height: 18),
+                  const Text(
+                    '播放线路',
+                    style: TextStyle(
+                      color: CupoColors.textSecondary,
+                      fontSize: 12.5,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                  const SizedBox(height: 10),
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 8,
+                    children: [
+                      for (var i = 0; i < routes.length; i++)
+                        ChoiceChip(
+                          label: Text(routes[i].name),
+                          selected: i == _routeIndex,
+                          selectedColor: CupoColors.red,
+                          backgroundColor: CupoColors.surfaceElevated,
+                          labelStyle: TextStyle(
+                            color: i == _routeIndex
+                                ? Colors.white
+                                : CupoColors.textPrimary,
+                            fontSize: 12.5,
+                          ),
+                          onSelected: (_) {
+                            Navigator.of(ctx).pop();
+                            if (!mounted) return;
+                            _switchVodRoute(i);
+                          },
+                        ),
+                    ],
+                  ),
+                ],
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  static String _formatSpeed(double bytesPerSecond) {
+    if (bytesPerSecond >= 1024 * 1024) {
+      return '${(bytesPerSecond / (1024 * 1024)).toStringAsFixed(1)} MB/s';
+    }
+    if (bytesPerSecond >= 1024) {
+      return '${(bytesPerSecond / 1024).toStringAsFixed(0)} KB/s';
+    }
+    return '';
+  }
+
+  String get _bufferingStatusLabel {
+    final parts = <String>[];
+    if (_bufferingPercent > 0 && _bufferingPercent < 99.5) {
+      parts.add('正在缓冲 ${_bufferingPercent.round()}%');
+    } else {
+      parts.add('正在缓冲...');
+    }
+    final speed = _formatSpeed(_proxySpeedBps);
+    if (speed.isNotEmpty) {
+      parts.add(speed);
+    }
+    return parts.join(' · ');
+  }
+
+  String get _topTelemetryLabel {
+    final speed = _formatSpeed(_proxySpeedBps);
+    if (_isResolving) return '解析中';
+    if (_isBuffering) {
+      if (speed.isNotEmpty) return '缓冲中 · $speed';
+      if (_bufferingPercent > 0 && _bufferingPercent < 99.5) {
+        return '缓冲中 ${_bufferingPercent.round()}%';
+      }
+      return '缓冲中...';
+    }
+    if (_isProxyAccelerated && speed.isNotEmpty) {
+      return '8路加速 · $speed';
+    }
+    if (!widget.isLiveMode && _duration.inMilliseconds > 0) {
+      final aheadSec = (_bufferedPosition - _position).inSeconds;
+      if (aheadSec >= 3) {
+        return '已缓冲 +${aheadSec}s';
+      }
+    }
+    return '';
+  }
+
   void _cycleAspectRatio() {
     final idx = _aspectOptions.indexWhere((e) => e.id == _aspectMode);
     final next = _aspectOptions[(idx + 1) % _aspectOptions.length];
@@ -1108,7 +1475,9 @@ class _PlayerPageState extends State<PlayerPage> {
                           ),
                           const SizedBox(width: 12),
                           Text(
-                            _isResolving ? _resolvingHint : '正在缓冲...',
+                            _isResolving
+                                ? _resolvingHint
+                                : _bufferingStatusLabel,
                             style: const TextStyle(
                               color: CupoColors.textPrimary,
                               fontSize: 13.5,
@@ -1269,24 +1638,74 @@ class _PlayerPageState extends State<PlayerPage> {
                   ),
                 ),
               ),
-              if (_qualityLabel.isNotEmpty)
+              if (_topTelemetryLabel.isNotEmpty) ...[
                 Container(
                   padding: const EdgeInsets.symmetric(
-                    horizontal: 10,
+                    horizontal: 9,
                     vertical: 4,
                   ),
                   decoration: BoxDecoration(
-                    color: _qualityLabel.contains('4K')
-                        ? CupoColors.red.withValues(alpha: 0.9)
-                        : Colors.white.withValues(alpha: 0.14),
+                    color: _isBuffering
+                        ? CupoColors.gold.withValues(alpha: 0.22)
+                        : Colors.white.withValues(alpha: 0.12),
                     borderRadius: BorderRadius.circular(8),
+                    border: Border.all(
+                      color: _isBuffering
+                          ? CupoColors.gold.withValues(alpha: 0.5)
+                          : CupoColors.hairline,
+                    ),
                   ),
                   child: Text(
-                    _qualityLabel,
-                    style: const TextStyle(
-                      color: Colors.white,
-                      fontSize: 11.5,
-                      fontWeight: FontWeight.w700,
+                    _topTelemetryLabel,
+                    style: TextStyle(
+                      color: _isBuffering
+                          ? CupoColors.gold
+                          : CupoColors.textPrimary,
+                      fontSize: 11,
+                      fontWeight: FontWeight.w600,
+                      fontFeatures: const [FontFeature.tabularFigures()],
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 8),
+              ],
+              if (_qualityLabel.isNotEmpty)
+                InkWell(
+                  onTap: _canSwitchQualityOrRoute
+                      ? _showQualityAndRouteSheet
+                      : null,
+                  borderRadius: BorderRadius.circular(8),
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 10,
+                      vertical: 4,
+                    ),
+                    decoration: BoxDecoration(
+                      color: _qualityLabel.contains('4K')
+                          ? CupoColors.red.withValues(alpha: 0.9)
+                          : Colors.white.withValues(alpha: 0.14),
+                      borderRadius: BorderRadius.circular(8),
+                    ),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Text(
+                          _qualityLabel,
+                          style: const TextStyle(
+                            color: Colors.white,
+                            fontSize: 11.5,
+                            fontWeight: FontWeight.w700,
+                          ),
+                        ),
+                        if (_canSwitchQualityOrRoute) ...[
+                          const SizedBox(width: 3),
+                          const Icon(
+                            Icons.keyboard_arrow_down_rounded,
+                            size: 14,
+                            color: Colors.white,
+                          ),
+                        ],
+                      ],
                     ),
                   ),
                 ),
@@ -1421,6 +1840,15 @@ class _PlayerPageState extends State<PlayerPage> {
                           mainAxisSize: MainAxisSize.min,
                           children: [
                             if (!widget.isLiveMode) ...[
+                              if (_canSwitchQualityOrRoute) ...[
+                                _OsdPillButton(
+                                  label: _variants.length > 1
+                                      ? '清晰度'
+                                      : '线路',
+                                  onTap: _showQualityAndRouteSheet,
+                                ),
+                                const SizedBox(width: 8),
+                              ],
                               _OsdPillButton(
                                 label: '${_speed}x',
                                 onTap: _showSpeedSheet,

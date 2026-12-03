@@ -147,6 +147,13 @@ class CinemaBackdrop extends StatelessWidget {
               duration: const Duration(milliseconds: 300),
               switchInCurve: Curves.easeOut,
               switchOutCurve: Curves.easeIn,
+              layoutBuilder: (currentChild, previousChildren) => Stack(
+                fit: StackFit.expand,
+                children: [
+                  ...previousChildren,
+                  ?currentChild,
+                ],
+              ),
               child: hasLandscapeStill
                   ? _ModeALandscapeStill(
                       key: stageKey,
@@ -217,6 +224,13 @@ class CinemaBackdrop extends StatelessWidget {
           duration: const Duration(milliseconds: 300),
           switchInCurve: Curves.easeOut,
           switchOutCurve: Curves.easeIn,
+          layoutBuilder: (currentChild, previousChildren) => Stack(
+            fit: StackFit.expand,
+            children: [
+              ...previousChildren,
+              ?currentChild,
+            ],
+          ),
           child: hasLandscapeStill
               ? _ModeALandscapeStill(
                   key: stageKey,
@@ -261,14 +275,18 @@ class _ModeALandscapeStill extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return CachedNetworkImage(
-      imageUrl: url,
-      httpHeaders: MediaMetaService.imageHeadersFor(url),
-      fit: BoxFit.cover,
-      alignment: const Alignment(0, -0.15),
-      fadeInDuration: const Duration(milliseconds: 220),
-      placeholder: (_, _) => const _AmbientFallbackGradient(),
-      errorWidget: (_, _, _) => const _AmbientFallbackGradient(),
+    return SizedBox.expand(
+      child: CachedNetworkImage(
+        imageUrl: url,
+        httpHeaders: MediaMetaService.imageHeadersFor(url),
+        width: double.infinity,
+        height: double.infinity,
+        fit: BoxFit.cover,
+        alignment: const Alignment(0, -0.15),
+        fadeInDuration: const Duration(milliseconds: 220),
+        placeholder: (_, _) => const _AmbientFallbackGradient(),
+        errorWidget: (_, _, _) => const _AmbientFallbackGradient(),
+      ),
     );
   }
 }

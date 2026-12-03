@@ -26,6 +26,57 @@ class SubtitleTrack {
   }
 }
 
+class StreamVariant {
+  const StreamVariant({
+    required this.label,
+    required this.url,
+    this.headers = const {},
+    this.useLocalProxy = false,
+  });
+
+  final String label;
+  final String url;
+  final Map<String, String> headers;
+  final bool useLocalProxy;
+
+  StreamVariant copyWith({
+    String? label,
+    String? url,
+    Map<String, String>? headers,
+    bool? useLocalProxy,
+  }) {
+    return StreamVariant(
+      label: label ?? this.label,
+      url: url ?? this.url,
+      headers: headers ?? this.headers,
+      useLocalProxy: useLocalProxy ?? this.useLocalProxy,
+    );
+  }
+
+  Map<String, dynamic> toJson() => {
+        'label': label,
+        'url': url,
+        'headers': headers,
+        'useLocalProxy': useLocalProxy,
+      };
+
+  factory StreamVariant.fromJson(Map<String, dynamic> json) {
+    final headers = <String, String>{};
+    if (json['headers'] is Map) {
+      (json['headers'] as Map).forEach((k, v) {
+        headers[k.toString()] = (v ?? '').toString();
+      });
+    }
+    return StreamVariant(
+      label: (json['label'] ?? '').toString(),
+      url: (json['url'] ?? '').toString(),
+      headers: headers,
+      useLocalProxy:
+          json['useLocalProxy'] is bool ? json['useLocalProxy'] as bool : false,
+    );
+  }
+}
+
 class PlayableStream {
   const PlayableStream({
     required this.url,
@@ -33,6 +84,8 @@ class PlayableStream {
     this.title = '',
     this.qualityLabel = '',
     this.subtitles = const [],
+    this.variants = const [],
+    this.useLocalProxy = false,
   });
 
   final String url;
@@ -40,6 +93,8 @@ class PlayableStream {
   final String title;
   final String qualityLabel;
   final List<SubtitleTrack> subtitles;
+  final List<StreamVariant> variants;
+  final bool useLocalProxy;
 
   PlayableStream copyWith({
     String? url,
@@ -47,6 +102,8 @@ class PlayableStream {
     String? title,
     String? qualityLabel,
     List<SubtitleTrack>? subtitles,
+    List<StreamVariant>? variants,
+    bool? useLocalProxy,
   }) {
     return PlayableStream(
       url: url ?? this.url,
@@ -54,6 +111,8 @@ class PlayableStream {
       title: title ?? this.title,
       qualityLabel: qualityLabel ?? this.qualityLabel,
       subtitles: subtitles ?? this.subtitles,
+      variants: variants ?? this.variants,
+      useLocalProxy: useLocalProxy ?? this.useLocalProxy,
     );
   }
 
@@ -63,6 +122,8 @@ class PlayableStream {
         'title': title,
         'qualityLabel': qualityLabel,
         'subtitles': subtitles.map((s) => s.toJson()).toList(),
+        'variants': variants.map((v) => v.toJson()).toList(),
+        'useLocalProxy': useLocalProxy,
       };
 
   factory PlayableStream.fromJson(Map<String, dynamic> json) {
@@ -80,12 +141,23 @@ class PlayableStream {
         }
       }
     }
+    final variants = <StreamVariant>[];
+    if (json['variants'] is List) {
+      for (final item in json['variants'] as List) {
+        if (item is Map) {
+          variants.add(StreamVariant.fromJson(Map<String, dynamic>.from(item)));
+        }
+      }
+    }
     return PlayableStream(
       url: (json['url'] ?? '').toString(),
       headers: headers,
       title: (json['title'] ?? '').toString(),
       qualityLabel: (json['qualityLabel'] ?? '').toString(),
       subtitles: subtitles,
+      variants: variants,
+      useLocalProxy:
+          json['useLocalProxy'] is bool ? json['useLocalProxy'] as bool : false,
     );
   }
 }

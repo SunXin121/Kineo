@@ -5,6 +5,7 @@ import 'package:dio/dio.dart';
 import '../models/playback_models.dart';
 import '../utils/http_client.dart';
 import '../utils/title_cleaner.dart';
+import 'local_stream_proxy.dart';
 
 class CloudShareFile {
   const CloudShareFile({
@@ -568,23 +569,53 @@ class QuarkDriveEngine {
       }
     }
 
-    // Primary: lossless 4K original download URL (`/1/clouddrive/file/download`).
-    final direct = await _fetchDownloadUrl(
-      savedFid: savedFid,
-      title: fileName,
-      cookie: activeCookie,
-      onSetCookies: absorbSetCookies,
-    );
-    if (direct != null) return direct;
+    // Fetch lossless 4K original URL and CDN transcoded qualities concurrently
+    // so users get accelerated 4K original playback plus instant quality switching.
+    final results = await Future.wait<Object?>([
+      _fetchDownloadUrl(
+        savedFid: savedFid,
+        title: fileName,
+        cookie: activeCookie,
+        onSetCookies: absorbSetCookies,
+      ),
+      _fetchPlayVariants(
+        savedFid: savedFid,
+        cookie: activeCookie,
+        onSetCookies: absorbSetCookies,
+      ),
+    ]);
+    final direct = results[0] as PlayableStream?;
+    final transcodedVariants =
+        (results[1] as List<StreamVariant>?) ?? const <StreamVariant>[];
 
-    // Fallback: transcoded play URL (4k -> 2k -> super -> high).
-    final fallback = await _fetchPlayFallbackUrl(
-      savedFid: savedFid,
-      title: fileName,
-      cookie: activeCookie,
-      onSetCookies: absorbSetCookies,
-    );
-    if (fallback != null) return fallback;
+    if (direct != null) {
+      final useProxy = !LocalStreamProxy.isPlaylistUrl(direct.url);
+      final variants = <StreamVariant>[
+        StreamVariant(
+          label: direct.qualityLabel.isNotEmpty ? direct.qualityLabel : '4K 原画',
+          url: direct.url,
+          headers: direct.headers,
+          useLocalProxy: useProxy,
+        ),
+        ...transcodedVariants,
+      ];
+      return direct.copyWith(
+        useLocalProxy: useProxy,
+        variants: variants,
+      );
+    }
+
+    if (transcodedVariants.isNotEmpty) {
+      final primary = transcodedVariants.first;
+      return PlayableStream(
+        url: primary.url,
+        headers: primary.headers,
+        title: fileName,
+        qualityLabel: primary.label,
+        variants: transcodedVariants,
+        useLocalProxy: primary.useLocalProxy,
+      );
+    }
 
     throw const QuarkDriveException('夸克网盘未能获取有效直链，请检查登录状态或文件权限');
   }
@@ -915,9 +946,8 @@ class QuarkDriveEngine {
     return null;
   }
 
-  Future<PlayableStream?> _fetchPlayFallbackUrl({
+  Future<List<StreamVariant>> _fetchPlayVariants({
     required String savedFid,
-    required String title,
     required String cookie,
     Future<void> Function(List<String>? setCookies)? onSetCookies,
   }) async {
@@ -939,19 +969,23 @@ class QuarkDriveEngine {
         existingCookie: cookie,
       );
       final json = HttpClient.decodeLenientJson(res.data ?? '');
-      if (json is! Map || json['data'] is! Map) return null;
+      if (json is! Map || json['data'] is! Map) return const [];
       final videoList = (json['data'] as Map)['video_list'];
-      if (videoList is! List || videoList.isEmpty) return null;
+      if (videoList is! List || videoList.isEmpty) return const [];
 
       const order = ['4k', '2k', 'super', 'high', 'normal', 'low'];
       const labels = {
-        '4k': '4K',
+        '4k': '4K 流畅',
         '2k': '2K',
         'super': '超清',
         'high': '高清',
         'normal': '标清',
         'low': '流畅',
       };
+
+      final variants = <StreamVariant>[];
+      final seenUrls = <String>{};
+      final headers = playbackHeadersFor(mergedCookie);
 
       for (final target in order) {
         for (final entry in videoList) {
@@ -961,20 +995,23 @@ class QuarkDriveEngine {
           final url = videoInfo is Map
               ? (videoInfo['url'] ?? '').toString().trim()
               : '';
-          if (resTag == target && url.isNotEmpty) {
-            return PlayableStream(
-              url: url,
-              headers: playbackHeadersFor(mergedCookie),
-              title: title,
-              qualityLabel: labels[target] ?? target.toUpperCase(),
+          if (resTag == target && url.isNotEmpty && seenUrls.add(url)) {
+            variants.add(
+              StreamVariant(
+                label: labels[target] ?? target.toUpperCase(),
+                url: url,
+                headers: headers,
+                useLocalProxy: false,
+              ),
             );
+            break;
           }
         }
       }
+      return variants;
     } catch (_) {
-      // No fallback available.
+      return const [];
     }
-    return null;
   }
 
   String _genRequestId() {
