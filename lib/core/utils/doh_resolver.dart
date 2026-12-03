@@ -5,11 +5,31 @@ import 'dart:math';
 import 'dart:typed_data';
 
 import 'package:dio/dio.dart';
+import 'package:dio/io.dart';
 
+import 'darwin_bound_http.dart';
 import 'json_comment_stripper.dart';
 
 /// Host lookup callback signature (injectable for deterministic unit tests).
 typedef HostLookupFn = Future<List<InternetAddress>> Function(String host);
+
+/// Physical IPv4 interface descriptor.
+typedef PhysicalInterfaceInfo = ({String name, InternetAddress address});
+
+/// Physical interface discovery callback (injectable for unit tests).
+typedef PhysicalInterfacesFn = Future<List<PhysicalInterfaceInfo>> Function();
+
+/// Darwin `IP_BOUND_IF` HTTP fetch callback (injectable for unit tests).
+typedef DarwinBoundFetchFn = Future<DarwinRawHttpResponse> Function({
+  required String ip,
+  required int port,
+  required String hostHeader,
+  required String pathAndQuery,
+  required String interfaceName,
+  required Map<String, String> headers,
+  Duration connectTimeout,
+  Duration receiveTimeout,
+});
 
 class _DohCacheEntry {
   _DohCacheEntry({
@@ -27,53 +47,59 @@ class _WorkingBypassProfile {
     required this.ip,
     required this.userAgent,
     required this.expiresAt,
+    this.sourceAddress,
+    this.useDarwinBoundIf = false,
+    this.boundInterfaceName,
   });
 
   final String ip;
   final String userAgent;
   final DateTime expiresAt;
+  final InternetAddress? sourceAddress;
+  final bool useDarwinBoundIf;
+  final String? boundInterfaceName;
 }
 
-/// Generic DNS-over-HTTPS (`dns.alidns.com` + `doh.pub`) & Clash Fake-IP /
-/// EdgeOne WAF (`567` / `MCP_VCLOUD_LIVE`) bypass resolver for HTML pan sites
-/// and same-host poster assets.
-///
-/// Zero hardcoded domains: operates strictly on host/IP inspection and standard
-/// HTTP response signals (`198.18.0.0/15`, `567`, `404 MCP_VCLOUD_LIVE`, timeouts).
+/// 3-layer zero-config DNS-over-HTTPS & physical NIC bypass resolver:
+/// 1. **Layer 1 (`findProxy = DIRECT`)**: All DoH & bypass `Dio` clients ignore
+///    OS HTTP proxy ports (immune to Shadowrocket/Surge/Clash HTTP sniffing),
+///    resolving via `dns.alidns.com` (with `edns_client_subnet` + `doh.pub` +
+///    `223.5.5.5` fallback).
+/// 2. **Layer 2 (`sourceAddress` binding)**: On all platforms, binds
+///    `HttpClient.connectionFactory` (`Socket.startConnect`) to an active
+///    physical LAN/cellular IPv4 interface (`en0`/`pdp_ip0`/`wlan0`/`eth*`)
+///    to bypass TUN routing hijacks without FFI.
+/// 3. **Layer 3 (Darwin `IP_BOUND_IF = 25`)**: On iOS / macOS, if Layer 2 still
+///    hits `utun` (`567`/timeout), falls back to non-blocking POSIX socket in
+///    `Isolate.run` bound to `en0`/`pdp_ip0` at the XNU kernel layer and caches
+///    the working profile for 10 minutes.
 class DohResolver {
   DohResolver({
     Dio? directDio,
     Dio? dohDio,
     HostLookupFn? lookupHost,
+    PhysicalInterfacesFn? discoverInterfaces,
+    DarwinBoundFetchFn? darwinBoundFetch,
+    bool? enableDarwinBoundIf,
     DateTime Function()? clock,
-  })  : _directDio = directDio ??
-            Dio(
-              BaseOptions(
-                connectTimeout: const Duration(seconds: 10),
-                receiveTimeout: const Duration(seconds: 16),
-                sendTimeout: const Duration(seconds: 10),
-                followRedirects: false,
-                validateStatus: (_) => true,
-              ),
-            ),
-        _dohDio = dohDio ??
-            Dio(
-              BaseOptions(
-                connectTimeout: const Duration(seconds: 4),
-                receiveTimeout: const Duration(seconds: 4),
-                sendTimeout: const Duration(seconds: 4),
-                responseType: ResponseType.plain,
-                validateStatus: (status) =>
-                    status != null && status >= 200 && status < 400,
-              ),
-            ),
+  })  : _hasCustomDirectDio = directDio != null,
+        _directDio = directDio ?? _createDirectDio(),
+        _dohDio = dohDio ?? _createDohDio(),
         _lookupHost = lookupHost ??
-            ((host) =>
-                InternetAddress.lookup(host).timeout(const Duration(milliseconds: 1200))),
+            ((host) => InternetAddress.lookup(host)
+                .timeout(const Duration(milliseconds: 1200))),
+        _discoverInterfaces =
+            discoverInterfaces ?? discoverPhysicalIpv4Interfaces,
+        _darwinBoundFetch = darwinBoundFetch ??
+            ((enableDarwinBoundIf ?? (Platform.isIOS || Platform.isMacOS))
+                ? DarwinBoundHttp.fetch
+                : null),
         _clock = clock ?? DateTime.now;
 
   static const String alidnsResolveUrl = 'https://dns.alidns.com/resolve';
+  static const String alidnsDirectIpUrl = 'https://223.5.5.5/resolve';
   static const String dohPubResolveUrl = 'https://doh.pub/resolve';
+  static const String defaultChinaEcs = '223.5.5.0/24';
 
   static const String defaultUserAgent =
       'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 '
@@ -86,13 +112,140 @@ class DohResolver {
   static const Duration cacheTtl = Duration(minutes: 10);
   static const int maxIpsToTry = 4;
 
+  static const List<String> _virtualIfacePrefixes = [
+    'utun',
+    'tun',
+    'tap',
+    'ppp',
+    'wg',
+    'ipsec',
+    'lo',
+    'awdl',
+    'llw',
+    'bridge',
+    'anpi',
+    'ap',
+    'veth',
+    'docker',
+    'vmnet',
+    'vbox',
+    'zt',
+    'tailscale',
+    'gif',
+    'stf',
+  ];
+
+  final bool _hasCustomDirectDio;
   final Dio _directDio;
   final Dio _dohDio;
   final HostLookupFn _lookupHost;
+  final PhysicalInterfacesFn _discoverInterfaces;
+  final DarwinBoundFetchFn? _darwinBoundFetch;
   final DateTime Function() _clock;
 
   final Map<String, _DohCacheEntry> _ipCache = {};
   final Map<String, _WorkingBypassProfile> _workingProfiles = {};
+  final Map<String, Dio> _boundDios = {};
+
+  static Dio _createDirectDio({InternetAddress? sourceAddress}) {
+    final dio = Dio(
+      BaseOptions(
+        connectTimeout: const Duration(seconds: 8),
+        receiveTimeout: const Duration(seconds: 15),
+        sendTimeout: const Duration(seconds: 8),
+        followRedirects: false,
+        validateStatus: (_) => true,
+      ),
+    );
+    dio.httpClientAdapter = IOHttpClientAdapter(
+      createHttpClient: () {
+        final client = HttpClient();
+        client.findProxy = (_) => 'DIRECT';
+        if (sourceAddress != null) {
+          client.connectionFactory = (uri, proxyHost, proxyPort) {
+            final port =
+                uri.port > 0 ? uri.port : (uri.scheme == 'https' ? 443 : 80);
+            return Socket.startConnect(
+              uri.host,
+              port,
+              sourceAddress: sourceAddress,
+            );
+          };
+        }
+        return client;
+      },
+    );
+    return dio;
+  }
+
+  static Dio _createDohDio() {
+    final dio = Dio(
+      BaseOptions(
+        connectTimeout: const Duration(seconds: 4),
+        receiveTimeout: const Duration(seconds: 4),
+        sendTimeout: const Duration(seconds: 4),
+        responseType: ResponseType.plain,
+        validateStatus: (status) =>
+            status != null && status >= 200 && status < 400,
+      ),
+    );
+    dio.httpClientAdapter = IOHttpClientAdapter(
+      createHttpClient: () => HttpClient()..findProxy = (_) => 'DIRECT',
+    );
+    return dio;
+  }
+
+  Dio _getBoundDio(InternetAddress sourceAddress) {
+    return _boundDios.putIfAbsent(
+      sourceAddress.address,
+      () => _createDirectDio(sourceAddress: sourceAddress),
+    );
+  }
+
+  /// Discovers active physical IPv4 interfaces (excluding VPN `utun`/`tun`/`wg`,
+  /// loopback, link-local, CGNAT, and Fake-IP ranges), ordered by priority
+  /// (`en0` -> `pdp_ip0` -> `wlan0` -> `eth*` -> others).
+  static Future<List<PhysicalInterfaceInfo>> discoverPhysicalIpv4Interfaces() async {
+    try {
+      final interfaces = await NetworkInterface.list(
+        type: InternetAddressType.IPv4,
+        includeLoopback: false,
+      );
+      final candidates = <PhysicalInterfaceInfo>[];
+      for (final iface in interfaces) {
+        final nameLower = iface.name.trim().toLowerCase();
+        if (nameLower.isEmpty) continue;
+        if (_virtualIfacePrefixes.any(nameLower.startsWith)) continue;
+        for (final addr in iface.addresses) {
+          if (addr.type != InternetAddressType.IPv4) continue;
+          final ip = addr.address.trim();
+          if (ip.isEmpty || isFakeIp(ip)) continue;
+          if (ip.startsWith('127.') || ip.startsWith('169.254.')) continue;
+          candidates.add((name: iface.name, address: addr));
+        }
+      }
+      candidates.sort(
+        (a, b) => _ifaceRank(a.name).compareTo(_ifaceRank(b.name)),
+      );
+      return candidates;
+    } catch (_) {
+      return const [];
+    }
+  }
+
+  static int _ifaceRank(String name) {
+    final lower = name.trim().toLowerCase();
+    if (lower == 'en0') return 0;
+    if (lower == 'pdp_ip0') return 1;
+    if (lower == 'wlan0') return 2;
+    if (lower.startsWith('eth')) return 3;
+    if (lower == 'en1') return 4;
+    if (lower.contains('wi-fi') || lower.contains('wifi')) return 5;
+    if (lower.contains('ethernet')) return 6;
+    if (lower.startsWith('en')) return 7;
+    if (lower.startsWith('pdp_ip')) return 8;
+    return 20;
+  }
 
   /// Returns true when [ip] falls inside common VPN/TUN Fake-IP CIDRs:
   /// - `198.18.0.0/15` (Clash / Mihomo)
@@ -106,7 +259,14 @@ class DohResolver {
     final b2 = int.tryParse(parts[2]);
     final b3 = int.tryParse(parts[3]);
     if (b0 == null || b1 == null || b2 == null || b3 == null) return false;
-    if (b0 < 0 || b0 > 255 || b1 < 0 || b1 > 255 || b2 < 0 || b2 > 255 || b3 < 0 || b3 > 255) {
+    if (b0 < 0 ||
+        b0 > 255 ||
+        b1 < 0 ||
+        b1 > 255 ||
+        b2 < 0 ||
+        b2 > 255 ||
+        b3 < 0 ||
+        b3 > 255) {
       return false;
     }
     if (b0 == 198 && (b1 == 18 || b1 == 19)) return true;
@@ -185,7 +345,7 @@ class DohResolver {
     return true;
   }
 
-  /// Checks via system DNS whether [host] currently resolves into `198.18.0.0/15`.
+  /// Checks via system DNS whether [host] currently resolves into a Fake-IP range.
   Future<bool> isHostHijackedToFakeIp(String host) async {
     final clean = host.trim();
     if (clean.isEmpty || isPublicIpv4(clean)) return false;
@@ -203,8 +363,8 @@ class DohResolver {
     return false;
   }
 
-  /// Resolves [host] A records via AliDoH (`dns.alidns.com`) with `doh.pub`
-  /// fallback, caching results for 10 minutes and rotating cursor on retry.
+  /// Resolves [host] A records via AliDoH (`dns.alidns.com`, plus domestic ECS
+  /// & `223.5.5.5` direct IP fallback) and `doh.pub`, caching for 10 minutes.
   Future<List<String>> resolveA(
     String host, {
     bool forceRefresh = false,
@@ -221,8 +381,19 @@ class DohResolver {
 
     var ips = await _queryDohEndpoint(alidnsResolveUrl, key);
     if (ips.isEmpty) {
+      ips = await _queryDohEndpoint(
+        alidnsResolveUrl,
+        key,
+        extraParams: const {'edns_client_subnet': defaultChinaEcs},
+      );
+    }
+    if (ips.isEmpty) {
       ips = await _queryDohEndpoint(dohPubResolveUrl, key);
     }
+    if (ips.isEmpty) {
+      ips = await _queryDohEndpoint(alidnsDirectIpUrl, key);
+    }
+
     if (ips.isNotEmpty) {
       _ipCache[key] = _DohCacheEntry(
         ips: ips,
@@ -232,11 +403,19 @@ class DohResolver {
     return ips;
   }
 
-  Future<List<String>> _queryDohEndpoint(String endpoint, String host) async {
+  Future<List<String>> _queryDohEndpoint(
+    String endpoint,
+    String host, {
+    Map<String, String>? extraParams,
+  }) async {
     try {
       final resp = await _dohDio.get<String>(
         endpoint,
-        queryParameters: {'name': host, 'type': 'A'},
+        queryParameters: {
+          'name': host,
+          'type': 'A',
+          ...?extraParams,
+        },
         options: Options(responseType: ResponseType.plain),
       );
       final raw = resp.data ?? '';
@@ -272,8 +451,8 @@ class DohResolver {
     }
   }
 
-  /// Fetches UTF-8 text from [url], automatically bypassing Clash Fake-IP
-  /// (`198.18.0.0/15`), `567`, `404 MCP_VCLOUD_LIVE`, or timeouts via AliDoH.
+  /// Fetches UTF-8 text from [url] using 3-layer bypass (`findProxy = DIRECT`,
+  /// physical `sourceAddress` binding, and Darwin `IP_BOUND_IF` fallback).
   Future<String> getTextWithBypass(
     String url, {
     Map<String, String>? headers,
@@ -290,7 +469,7 @@ class DohResolver {
     return result.data;
   }
 
-  /// Fetches raw bytes (e.g. poster images) from [url] with DoH bypass support.
+  /// Fetches raw bytes (e.g. poster images) from [url] with 3-layer bypass.
   Future<({Uint8List bytes, String contentType, int statusCode})>
       getBytesWithBypass(
     String url, {
@@ -333,19 +512,33 @@ class DohResolver {
     final now = _clock();
     final callerHeaders = Map<String, String>.from(headers ?? const {});
 
-    // 1. Fast path: reuse verified working (IP, User-Agent) profile for 10 min.
+    // 1. Fast path: reuse verified working profile (IP + UA + interface/sourceAddress).
     final cachedProfile = _workingProfiles[hostKey];
     if (cachedProfile != null && now.isBefore(cachedProfile.expiresAt)) {
       try {
-        final res = await _executeIpRequest<T>(
+        final ua = callerHeaders['User-Agent'] ?? cachedProfile.userAgent;
+        if (cachedProfile.useDarwinBoundIf &&
+            cachedProfile.boundInterfaceName != null &&
+            _darwinBoundFetch != null) {
+          return await _executeDarwinBoundRequest<T>(
+            originalUri: uri,
+            ip: cachedProfile.ip,
+            interfaceName: cachedProfile.boundInterfaceName!,
+            userAgent: ua,
+            callerHeaders: callerHeaders,
+            responseType: responseType,
+            receiveTimeout: receiveTimeout,
+          );
+        }
+        return await _executeIpRequest<T>(
           originalUri: uri,
           ip: cachedProfile.ip,
-          userAgent: callerHeaders['User-Agent'] ?? cachedProfile.userAgent,
+          userAgent: ua,
           callerHeaders: callerHeaders,
           responseType: responseType,
+          sourceAddress: cachedProfile.sourceAddress,
           receiveTimeout: receiveTimeout,
         );
-        return res;
       } catch (_) {
         _workingProfiles.remove(hostKey);
         _advanceCursor(hostKey);
@@ -365,8 +558,6 @@ class DohResolver {
         );
       } on _DohBlockedException catch (e) {
         directError = e;
-        // Immediately retry direct domain once with compatUserAgent before
-        // rotating DoH IPs (handles direct CN connections hitting WAF UA block).
         final callerUa = (callerHeaders['User-Agent'] ?? '').trim();
         if (callerUa != compatUserAgent) {
           try {
@@ -388,7 +579,7 @@ class DohResolver {
       }
     }
 
-    // 3. DoH IP resolution + rotation (up to 3 IPs), prioritizing compatUserAgent.
+    // 3. DoH IP resolution + Layer 2 (sourceAddress) + Layer 3 (Darwin IP_BOUND_IF).
     var ips = await resolveA(uri.host);
     if (ips.isEmpty) {
       ips = await resolveA(uri.host, forceRefresh: true);
@@ -401,20 +592,51 @@ class DohResolver {
       );
     }
 
+    final physicalIfaces = _hasCustomDirectDio
+        ? const <PhysicalInterfaceInfo>[]
+        : await _discoverInterfaces();
+    final primarySourceAddr =
+        physicalIfaces.isNotEmpty ? physicalIfaces.first.address : null;
+
     Object? lastError = directError;
     final limit = min(ips.length, maxIpsToTry);
     final callerUa = (callerHeaders['User-Agent'] ?? '').trim();
+    final uaCandidates = <String>[
+      compatUserAgent,
+      if (callerUa.isNotEmpty && callerUa != compatUserAgent)
+        callerUa
+      else if (callerUa.isEmpty)
+        defaultUserAgent,
+    ];
+
+    // Layer 2 pass: DoH IP + physical sourceAddress (with fallback to unbound directDio).
     for (var i = 0; i < limit; i++) {
       final ip = ips[i];
-      final uaCandidates = <String>[
-        compatUserAgent,
-        if (callerUa.isNotEmpty && callerUa != compatUserAgent)
-          callerUa
-        else if (callerUa.isEmpty)
-          defaultUserAgent,
-      ];
-
       for (final ua in uaCandidates) {
+        if (primarySourceAddr != null) {
+          try {
+            final res = await _executeIpRequest<T>(
+              originalUri: uri,
+              ip: ip,
+              userAgent: ua,
+              callerHeaders: callerHeaders,
+              responseType: responseType,
+              sourceAddress: primarySourceAddr,
+              receiveTimeout: receiveTimeout,
+            );
+            _workingProfiles[hostKey] = _WorkingBypassProfile(
+              ip: ip,
+              userAgent: ua,
+              sourceAddress: primarySourceAddr,
+              expiresAt: _clock().add(cacheTtl),
+            );
+            return res;
+          } catch (e) {
+            lastError = e;
+            // If sourceAddress socket bind itself failed, fall through to unbound try.
+          }
+        }
+
         try {
           final res = await _executeIpRequest<T>(
             originalUri: uri,
@@ -432,18 +654,56 @@ class DohResolver {
           return res;
         } catch (e) {
           lastError = e;
-          // Only retry compatUserAgent on the same IP if blocked by WAF/HTTP status.
-          final isBlock = e is _DohBlockedException;
-          if (!isBlock) break;
+          if (e is! _DohBlockedException) break;
         }
       }
       _advanceCursor(hostKey);
     }
 
+    // Layer 3 pass (Darwin iOS/macOS only): kernel-level IP_BOUND_IF = 25.
+    if (_darwinBoundFetch != null) {
+      final ifaceNames = <String>{
+        for (final p in physicalIfaces) p.name,
+        'en0',
+        'pdp_ip0',
+        'en1',
+      }.toList();
+
+      for (final ifaceName in ifaceNames) {
+        for (var i = 0; i < limit; i++) {
+          final ip = ips[i];
+          for (final ua in uaCandidates) {
+            try {
+              final res = await _executeDarwinBoundRequest<T>(
+                originalUri: uri,
+                ip: ip,
+                interfaceName: ifaceName,
+                userAgent: ua,
+                callerHeaders: callerHeaders,
+                responseType: responseType,
+                receiveTimeout: receiveTimeout,
+              );
+              _workingProfiles[hostKey] = _WorkingBypassProfile(
+                ip: ip,
+                userAgent: ua,
+                useDarwinBoundIf: true,
+                boundInterfaceName: ifaceName,
+                expiresAt: _clock().add(cacheTtl),
+              );
+              return res;
+            } catch (e) {
+              lastError = e;
+              if (e is! _DohBlockedException) break;
+            }
+          }
+        }
+      }
+    }
+
     if (lastError != null) throw lastError;
     throw DioException(
       requestOptions: RequestOptions(path: url),
-      message: 'All DoH candidate IPs failed for ${uri.host}',
+      message: 'All DoH & physical NIC bypass attempts failed for ${uri.host}',
     );
   }
 
@@ -493,8 +753,10 @@ class DohResolver {
     required String userAgent,
     required Map<String, String> callerHeaders,
     required ResponseType responseType,
+    InternetAddress? sourceAddress,
     Duration? receiveTimeout,
   }) async {
+    final dio = sourceAddress != null ? _getBoundDio(sourceAddress) : _directDio;
     var targetUri = originalUri;
     for (var hop = 0; hop < 4; hop++) {
       final path = targetUri.path.isEmpty ? '/' : targetUri.path;
@@ -514,7 +776,7 @@ class DohResolver {
         'User-Agent': userAgent,
       };
 
-      final resp = await _directDio.get<T>(
+      final resp = await dio.get<T>(
         directIpUrl,
         options: Options(
           headers: mergedHeaders,
@@ -542,6 +804,88 @@ class DohResolver {
     throw DioException(
       requestOptions: RequestOptions(path: originalUri.toString()),
       message: 'Too many redirects via DoH IP $ip',
+    );
+  }
+
+  Future<({T data, String contentType, int statusCode})>
+      _executeDarwinBoundRequest<T>({
+    required Uri originalUri,
+    required String ip,
+    required String interfaceName,
+    required String userAgent,
+    required Map<String, String> callerHeaders,
+    required ResponseType responseType,
+    Duration? receiveTimeout,
+  }) async {
+    final fetchFn = _darwinBoundFetch!;
+    var targetUri = originalUri;
+    for (var hop = 0; hop < 4; hop++) {
+      final path = targetUri.path.isEmpty ? '/' : targetUri.path;
+      final pathAndQuery =
+          targetUri.hasQuery ? '$path?${targetUri.query}' : path;
+      final port =
+          (targetUri.hasPort && targetUri.port > 0) ? targetUri.port : 80;
+
+      final mergedHeaders = <String, String>{
+        'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+        'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
+        ...callerHeaders,
+        'Host': targetUri.authority,
+        'User-Agent': userAgent,
+      };
+
+      final resp = await fetchFn(
+        ip: ip,
+        port: port,
+        hostHeader: targetUri.authority,
+        pathAndQuery: pathAndQuery,
+        interfaceName: interfaceName,
+        headers: mergedHeaders,
+        connectTimeout: const Duration(seconds: 6),
+        receiveTimeout: receiveTimeout ?? const Duration(seconds: 12),
+      );
+
+      final code = resp.statusCode;
+      if (code >= 300 && code < 400 && resp.location.isNotEmpty) {
+        final next = targetUri.resolve(resp.location);
+        if (next.host.toLowerCase() == originalUri.host.toLowerCase() ||
+            next.host.isEmpty) {
+          targetUri = next;
+          continue;
+        }
+      }
+
+      if (responseType == ResponseType.plain) {
+        final text = utf8.decode(resp.bodyBytes, allowMalformed: true);
+        final preview = text.length > 4096 ? text.substring(0, 4096) : text;
+        if (isBlockedResponse(statusCode: code, body: preview)) {
+          throw _DohBlockedException(
+            statusCode: code,
+            url: 'http://$ip$pathAndQuery',
+          );
+        }
+        return (
+          data: text as T,
+          contentType: resp.contentType,
+          statusCode: code,
+        );
+      } else {
+        if (isBlockedResponse(statusCode: code)) {
+          throw _DohBlockedException(
+            statusCode: code,
+            url: 'http://$ip$pathAndQuery',
+          );
+        }
+        return (
+          data: resp.bodyBytes.toList() as T,
+          contentType: resp.contentType,
+          statusCode: code,
+        );
+      }
+    }
+    throw DioException(
+      requestOptions: RequestOptions(path: originalUri.toString()),
+      message: 'Too many redirects via Darwin IP_BOUND_IF($interfaceName) $ip',
     );
   }
 

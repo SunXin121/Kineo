@@ -21,6 +21,7 @@ import 'package:cupo_x/core/sources/pinyin_suggest_service.dart';
 import 'package:cupo_x/core/sources/source_manager.dart';
 import 'package:cupo_x/core/sources/subscription_loader.dart';
 import 'package:cupo_x/core/storage/storage_service.dart';
+import 'package:cupo_x/core/utils/darwin_bound_http.dart';
 import 'package:cupo_x/core/utils/doh_resolver.dart';
 import 'package:cupo_x/core/utils/http_client.dart' as cupo_http;
 import 'package:cupo_x/core/utils/json_comment_stripper.dart';
@@ -2057,6 +2058,99 @@ CCTV-1,https://live.example.net/c1_a.m3u8
         expect(hits.first.id, '/voddetail/136777.html');
         expect(resolver.isHostBypassed('pan-demo.example.com'), isTrue);
       }
+    });
+
+    test('DarwinBoundHttp parses plain, chunked, and gzip raw HTTP socket responses', () {
+      const plainRaw = 'HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<html>hello</html>';
+      final plain = DarwinBoundHttp.parseRawHttpResponse(
+        Uint8List.fromList(utf8.encode(plainRaw)),
+      );
+      expect(plain.statusCode, 200);
+      expect(plain.contentType, 'text/html; charset=utf-8');
+      expect(utf8.decode(plain.bodyBytes), '<html>hello</html>');
+
+      const chunkedRaw = 'HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n';
+      final chunked = DarwinBoundHttp.parseRawHttpResponse(
+        Uint8List.fromList(utf8.encode(chunkedRaw)),
+      );
+      expect(utf8.decode(chunked.bodyBytes), 'hello world');
+
+      final gzBody = gzip.encode(utf8.encode('compressed-ok'));
+      final gzRaw = BytesBuilder()
+        ..add(utf8.encode('HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\n\r\n'))
+        ..add(gzBody);
+      final gz = DarwinBoundHttp.parseRawHttpResponse(gzRaw.takeBytes());
+      expect(utf8.decode(gz.bodyBytes), 'compressed-ok');
+
+      expect(
+        () => DarwinBoundHttp.parseRawHttpResponse(Uint8List(0)),
+        throwsFormatException,
+      );
+    });
+
+    test('DohResolver falls back to Darwin IP_BOUND_IF when Layer 2 returns 567 and caches bound profile for 10 min', () async {
+      var dioCalls = 0;
+      var boundCalls = 0;
+
+      final dohDio = Dio()
+        ..httpClientAdapter = _MockDohAdapter((_) async {
+          return ResponseBody.fromString(
+            jsonEncode({
+              'Status': 0,
+              'Answer': [
+                {'type': 1, 'data': '43.174.241.53'},
+              ],
+            }),
+            200,
+          );
+        });
+
+      final directDio = Dio()
+        ..httpClientAdapter = _MockDohAdapter((_) async {
+          dioCalls++;
+          // Simulate utun/WAF returning 567 on standard Dio path.
+          return ResponseBody.fromString('<html>567</html>', 567);
+        });
+
+      final resolver = DohResolver(
+        directDio: directDio,
+        dohDio: dohDio,
+        lookupHost: (_) async => [InternetAddress('198.18.0.22')],
+        enableDarwinBoundIf: true,
+        darwinBoundFetch: ({
+          required String ip,
+          required int port,
+          required String hostHeader,
+          required String pathAndQuery,
+          required String interfaceName,
+          required Map<String, String> headers,
+          Duration connectTimeout = const Duration(seconds: 6),
+          Duration receiveTimeout = const Duration(seconds: 12),
+        }) async {
+          boundCalls++;
+          expect(ip, '43.174.241.53');
+          expect(hostHeader, 'pan-demo.example.com');
+          if (interfaceName == 'en0') {
+            return DarwinRawHttpResponse(
+              statusCode: 200,
+              headers: const {'content-type': 'text/html; charset=utf-8'},
+              bodyBytes: Uint8List.fromList(utf8.encode('<html>bound-en0-ok</html>')),
+            );
+          }
+          throw const SocketException('unreachable');
+        },
+      );
+
+      final first = await resolver.getTextWithBypass('http://pan-demo.example.com/');
+      expect(first, '<html>bound-en0-ok</html>');
+      expect(boundCalls, 1);
+      final dioCountAfterFirst = dioCalls;
+
+      // Second call uses cached useDarwinBoundIf profile directly (0 Dio calls!).
+      final second = await resolver.getTextWithBypass('http://pan-demo.example.com/vodtype/1.html');
+      expect(second, '<html>bound-en0-ok</html>');
+      expect(dioCalls, dioCountAfterFirst);
+      expect(boundCalls, 2);
     });
 
     test('PanSiteEngine unwraps /db.php?url= posters, parses .module-search-item and clean synopsis', () {

@@ -150,7 +150,7 @@ void main() {
     expect(find.text('TV / 快捷操作'), findsOneWidget);
     expect(find.text('站源与订阅'), findsOneWidget);
     expect(find.text('夸克 / UC 4K 原画绑定'), findsOneWidget);
-    expect(find.text('CupO-X v1.0.8 · 跨平台原生 4K 影院'), findsOneWidget);
+    expect(find.text('CupO-X v1.0.9 · 跨平台原生 4K 影院'), findsOneWidget);
   });
 
   testWidgets('CupoXApp renders mobile bottom bar on narrow screen',
