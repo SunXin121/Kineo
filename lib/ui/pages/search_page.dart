@@ -97,7 +97,10 @@ class _SearchPageState extends State<SearchPage> {
         if (chunk.items.isNotEmpty) {
           setState(() {
             _chunks.add(chunk);
-            final sorted = SourceManager.sortSearchChunks(_chunks);
+            final sorted = SourceManager.sortSearchChunks(
+              _chunks,
+              panFirst: widget.sourceManager.hasCloudDriveBound,
+            );
             _chunks
               ..clear()
               ..addAll(sorted);
@@ -155,7 +158,9 @@ class _SearchPageState extends State<SearchPage> {
                   onSubmitted: _startSearch,
                   style: const TextStyle(color: CupoColors.textPrimary),
                   decoration: InputDecoration(
-                    hintText: '搜索片名、剧集、演员（自动并发聚搜，网盘源优先置顶）',
+                    hintText: widget.sourceManager.hasCloudDriveBound
+                        ? '搜索片名、剧集、演员（已绑网盘，4K 源优先置顶）'
+                        : '搜索片名、剧集、演员（免扫高清秒播源优先）',
                     prefixIcon: const Icon(
                       Icons.search_rounded,
                       color: CupoColors.textSecondary,

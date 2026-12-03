@@ -1,3 +1,5 @@
+import 'package:dio/dio.dart';
+
 import '../models/playback_models.dart';
 import '../utils/http_client.dart';
 import '../utils/title_cleaner.dart';
@@ -22,6 +24,7 @@ class UcDriveEngine {
   static const int _maxDirDepth = 6;
   static const int _maxVisitedDirs = 40;
   static const String _referer = 'https://drive.uc.cn/';
+  static const String _origin = 'https://drive.uc.cn';
   static const String _pcUserAgent =
       'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
       '(KHTML, like Gecko) uc-cloud-drive/2.5.20 Chrome/100.0.4896.160 '
@@ -51,6 +54,7 @@ class UcDriveEngine {
   static Map<String, String> playbackHeadersFor(String cookie) => {
         'Cookie': cookie,
         'Referer': _referer,
+        'Origin': _origin,
         'User-Agent': _pcUserAgent,
       };
 
@@ -279,46 +283,133 @@ class UcDriveEngine {
     required String shareFidToken,
     required String fileName,
     required String cookie,
+    String stoken = '',
+    Future<void> Function(String updatedCookie)? onCookieUpdated,
   }) async {
-    final trimmedCookie = cookie.trim();
-    if (trimmedCookie.isEmpty) {
+    var activeCookie = cookie.trim();
+    if (activeCookie.isEmpty) {
       throw const UcDriveException('未绑定 UC 网盘 Cookie');
     }
 
-    final stoken = await getShareStoken(
-      pwdId,
-      passcode: passcode,
-      cookie: trimmedCookie,
-    );
-    final tempDirFid = await _ensureTempDirAndCleanup(trimmedCookie);
-
-    var savedFid = await _findFileInDir(tempDirFid, fileName, trimmedCookie);
-    if (savedFid.isEmpty) {
-      savedFid = await _saveShareFileToTemp(
-        pwdId: pwdId,
-        stoken: stoken,
-        fid: fid,
-        shareFidToken: shareFidToken,
-        toPdirFid: tempDirFid,
-        cookie: trimmedCookie,
+    Future<void> absorbSetCookies(List<String>? setCookies) async {
+      if (setCookies == null || setCookies.isEmpty) return;
+      final merged = HttpClient.mergeSetCookieHeaders(
+        setCookies,
+        existingCookie: activeCookie,
       );
+      if (merged.isNotEmpty && merged != activeCookie) {
+        activeCookie = merged;
+        if (onCookieUpdated != null) {
+          await onCookieUpdated(activeCookie);
+        }
+      }
+    }
+
+    var effectiveStoken = stoken.trim();
+    var effectiveFid = fid.trim();
+    var effectiveFidToken = shareFidToken.trim();
+
+    if (effectiveStoken.isEmpty || effectiveFidToken.isEmpty) {
+      effectiveStoken = await getShareStoken(
+        pwdId,
+        passcode: passcode,
+        cookie: activeCookie,
+      );
+      final refreshedFiles = await listShareVideos(
+        pwdId,
+        effectiveStoken,
+        cookie: activeCookie,
+      );
+      final matched = _matchShareFile(refreshedFiles, effectiveFid, fileName);
+      if (matched != null) {
+        effectiveFid = matched.fid;
+        effectiveFidToken = matched.shareFidToken;
+      }
+    }
+
+    final tempDirFid = await _ensureTempDirAndCleanup(activeCookie);
+
+    var savedFid = await _findFileInDir(tempDirFid, fileName, activeCookie);
+    if (savedFid.isEmpty) {
+      try {
+        savedFid = await _saveShareFileToTemp(
+          pwdId: pwdId,
+          stoken: effectiveStoken,
+          fid: effectiveFid,
+          shareFidToken: effectiveFidToken,
+          toPdirFid: tempDirFid,
+          cookie: activeCookie,
+          onSetCookies: absorbSetCookies,
+        );
+      } on DioException catch (e) {
+        final status = e.response?.statusCode ?? 0;
+        final raw = (e.response?.data ?? '').toString();
+        if (status == 403 || raw.contains('41020') || raw.contains('token')) {
+          effectiveStoken = await getShareStoken(
+            pwdId,
+            passcode: passcode,
+            cookie: activeCookie,
+          );
+          final refreshedFiles = await listShareVideos(
+            pwdId,
+            effectiveStoken,
+            cookie: activeCookie,
+          );
+          final matched =
+              _matchShareFile(refreshedFiles, effectiveFid, fileName);
+          if (matched != null) {
+            effectiveFid = matched.fid;
+            effectiveFidToken = matched.shareFidToken;
+          }
+          savedFid = await _saveShareFileToTemp(
+            pwdId: pwdId,
+            stoken: effectiveStoken,
+            fid: effectiveFid,
+            shareFidToken: effectiveFidToken,
+            toPdirFid: tempDirFid,
+            cookie: activeCookie,
+            onSetCookies: absorbSetCookies,
+          );
+        } else {
+          rethrow;
+        }
+      }
     }
 
     final direct = await _fetchDownloadUrl(
       savedFid: savedFid,
       title: fileName,
-      cookie: trimmedCookie,
+      cookie: activeCookie,
+      onSetCookies: absorbSetCookies,
     );
     if (direct != null) return direct;
 
     final fallback = await _fetchPlayFallbackUrl(
       savedFid: savedFid,
       title: fileName,
-      cookie: trimmedCookie,
+      cookie: activeCookie,
+      onSetCookies: absorbSetCookies,
     );
     if (fallback != null) return fallback;
 
     throw const UcDriveException('UC 网盘未能获取有效直链，请检查 Cookie 是否过期');
+  }
+
+  static CloudShareFile? _matchShareFile(
+    List<CloudShareFile> files,
+    String targetFid,
+    String targetFileName,
+  ) {
+    if (files.isEmpty) return null;
+    for (final f in files) {
+      if (targetFid.isNotEmpty && f.fid == targetFid) return f;
+    }
+    for (final f in files) {
+      if (QuarkDriveEngine.matchesFileName(f.fileName, targetFileName)) {
+        return f;
+      }
+    }
+    return files.first;
   }
 
   /// Deletes all files inside `/CupO-X_Temp` and returns the deleted count.
@@ -520,10 +611,11 @@ class UcDriveEngine {
     required String shareFidToken,
     required String toPdirFid,
     required String cookie,
+    Future<void> Function(List<String>? setCookies)? onSetCookies,
   }) async {
     final headers = playbackHeadersFor(cookie);
-    final saveJson = await _http.postJson(
-      'https://pc-api.uc.cn/1/clouddrive/share/sharepage/save?pr=UCBrowser&fr=pc',
+    final saveRes = await _http.postResponse(
+      'https://pc-api.uc.cn/1/clouddrive/share/sharepage/save?pr=UCBrowser&fr=pc&uc_param_str=',
       headers: headers,
       data: {
         'fid_list': [fid],
@@ -535,6 +627,10 @@ class UcDriveEngine {
         'scene': 'link',
       },
     );
+    if (onSetCookies != null) {
+      await onSetCookies(saveRes.headers['set-cookie']);
+    }
+    final saveJson = HttpClient.decodeLenientJson(saveRes.data ?? '');
     if (saveJson is! Map) {
       throw const UcDriveException('UC 网盘转存响应格式异常');
     }
@@ -580,36 +676,46 @@ class UcDriveEngine {
     required String savedFid,
     required String title,
     required String cookie,
+    Future<void> Function(List<String>? setCookies)? onSetCookies,
   }) async {
-    try {
-      final res = await _http.postResponse(
-        'https://pc-api.uc.cn/1/clouddrive/file/v2/download?pr=UCBrowser&fr=pc',
-        headers: playbackHeadersFor(cookie),
-        data: {
-          'fids': [savedFid],
-        },
-      );
-      final mergedCookie = HttpClient.mergeSetCookieHeaders(
-        res.headers['set-cookie'],
-        existingCookie: cookie,
-      );
-      final json = HttpClient.decodeLenientJson(res.data ?? '');
-      if (json is! Map) return null;
-      final data = json['data'];
-      if (data is List && data.isNotEmpty && data.first is Map) {
-        final item = data.first as Map;
-        final downloadUrl = (item['download_url'] ?? '').toString().trim();
-        if (downloadUrl.isNotEmpty) {
-          return PlayableStream(
-            url: downloadUrl,
-            headers: playbackHeadersFor(mergedCookie),
-            title: title,
-            qualityLabel: '4K 原画',
-          );
+    const endpoints = [
+      'https://pc-api.uc.cn/1/clouddrive/file/download?pr=UCBrowser&fr=pc&uc_param_str=',
+      'https://pc-api.uc.cn/1/clouddrive/file/v2/download?pr=UCBrowser&fr=pc&uc_param_str=',
+    ];
+    for (final endpoint in endpoints) {
+      try {
+        final res = await _http.postResponse(
+          endpoint,
+          headers: playbackHeadersFor(cookie),
+          data: {
+            'fids': [savedFid],
+          },
+        );
+        if (onSetCookies != null) {
+          await onSetCookies(res.headers['set-cookie']);
         }
+        final mergedCookie = HttpClient.mergeSetCookieHeaders(
+          res.headers['set-cookie'],
+          existingCookie: cookie,
+        );
+        final json = HttpClient.decodeLenientJson(res.data ?? '');
+        if (json is! Map) continue;
+        final data = json['data'];
+        if (data is List && data.isNotEmpty && data.first is Map) {
+          final item = data.first as Map;
+          final downloadUrl = (item['download_url'] ?? '').toString().trim();
+          if (downloadUrl.isNotEmpty) {
+            return PlayableStream(
+              url: downloadUrl,
+              headers: playbackHeadersFor(mergedCookie),
+              title: title,
+              qualityLabel: '4K 原画',
+            );
+          }
+        }
+      } catch (_) {
+        // Try next download endpoint or fallback to transcoded stream.
       }
-    } catch (_) {
-      // Fallback to transcoded stream.
     }
     return null;
   }
@@ -618,10 +724,11 @@ class UcDriveEngine {
     required String savedFid,
     required String title,
     required String cookie,
+    Future<void> Function(List<String>? setCookies)? onSetCookies,
   }) async {
     try {
       final res = await _http.postResponse(
-        'https://pc-api.uc.cn/1/clouddrive/file/v2/play?pr=UCBrowser&fr=pc',
+        'https://pc-api.uc.cn/1/clouddrive/file/v2/play?pr=UCBrowser&fr=pc&uc_param_str=',
         headers: playbackHeadersFor(cookie),
         data: {
           'fid': savedFid,
@@ -629,6 +736,9 @@ class UcDriveEngine {
           'supports': 'fmp4,m3u8',
         },
       );
+      if (onSetCookies != null) {
+        await onSetCookies(res.headers['set-cookie']);
+      }
       final mergedCookie = HttpClient.mergeSetCookieHeaders(
         res.headers['set-cookie'],
         existingCookie: cookie,

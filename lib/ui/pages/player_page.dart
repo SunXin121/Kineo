@@ -387,9 +387,15 @@ class _PlayerPageState extends State<PlayerPage> {
       });
     } catch (e) {
       if (!mounted || seq != _loadSeq) return;
+      final providerLabel = ep.panProvider == 'quark'
+          ? '夸克网盘'
+          : (ep.panProvider == 'uc' ? 'UC 网盘' : '视频源');
       setState(() {
         _isResolving = false;
-        _errorMessage = '直链解析失败：$e';
+        _errorMessage = PanResolver.formatErrorMessage(
+          e,
+          providerName: providerLabel,
+        );
         _showOsd = true;
       });
     }

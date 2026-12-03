@@ -1,5 +1,7 @@
 import 'dart:math';
 
+import 'package:dio/dio.dart';
+
 import '../models/playback_models.dart';
 import '../utils/http_client.dart';
 import '../utils/title_cleaner.dart';
@@ -84,6 +86,7 @@ class QuarkDriveEngine {
   static const int _maxDirDepth = 6;
   static const int _maxVisitedDirs = 40;
   static const String _referer = 'https://pan.quark.cn/';
+  static const String _origin = 'https://pan.quark.cn';
   static const String _pcUserAgent =
       'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
       '(KHTML, like Gecko) quark-cloud-drive/2.5.20 Chrome/100.0.4896.160 '
@@ -138,6 +141,7 @@ class QuarkDriveEngine {
   static Map<String, String> playbackHeadersFor(String cookie) => {
         'Cookie': cookie,
         'Referer': _referer,
+        'Origin': _origin,
         'User-Agent': _pcUserAgent,
       };
 
@@ -469,37 +473,107 @@ class QuarkDriveEngine {
     required String shareFidToken,
     required String fileName,
     required String cookie,
+    String stoken = '',
+    Future<void> Function(String updatedCookie)? onCookieUpdated,
   }) async {
-    final trimmedCookie = cookie.trim();
-    if (trimmedCookie.isEmpty) {
+    var activeCookie = cookie.trim();
+    if (activeCookie.isEmpty) {
       throw const QuarkDriveException('未绑定夸克网盘 Cookie');
     }
 
-    final stoken = await getShareStoken(
-      pwdId,
-      passcode: passcode,
-      cookie: trimmedCookie,
-    );
-    final tempDirFid = await _ensureTempDirAndCleanup(trimmedCookie);
-
-    // Reuse an already saved copy in `/CupO-X_Temp` when present.
-    var savedFid = await _findFileInDir(tempDirFid, fileName, trimmedCookie);
-    if (savedFid.isEmpty) {
-      savedFid = await _saveShareFileToTemp(
-        pwdId: pwdId,
-        stoken: stoken,
-        fid: fid,
-        shareFidToken: shareFidToken,
-        toPdirFid: tempDirFid,
-        cookie: trimmedCookie,
+    Future<void> absorbSetCookies(List<String>? setCookies) async {
+      if (setCookies == null || setCookies.isEmpty) return;
+      final merged = HttpClient.mergeSetCookieHeaders(
+        setCookies,
+        existingCookie: activeCookie,
       );
+      if (merged.isNotEmpty && merged != activeCookie) {
+        activeCookie = merged;
+        if (onCookieUpdated != null) {
+          await onCookieUpdated(activeCookie);
+        }
+      }
     }
 
-    // Primary: lossless 4K original download URL.
+    var effectiveStoken = stoken.trim();
+    var effectiveFid = fid.trim();
+    var effectiveFidToken = shareFidToken.trim();
+
+    if (effectiveStoken.isEmpty || effectiveFidToken.isEmpty) {
+      effectiveStoken = await getShareStoken(
+        pwdId,
+        passcode: passcode,
+        cookie: activeCookie,
+      );
+      final refreshedFiles = await listShareVideos(
+        pwdId,
+        effectiveStoken,
+        cookie: activeCookie,
+      );
+      final matched = _matchShareFile(refreshedFiles, effectiveFid, fileName);
+      if (matched != null) {
+        effectiveFid = matched.fid;
+        effectiveFidToken = matched.shareFidToken;
+      }
+    }
+
+    final tempDirFid = await _ensureTempDirAndCleanup(activeCookie);
+
+    // Reuse an already saved copy in `/CupO-X_Temp` when present.
+    var savedFid = await _findFileInDir(tempDirFid, fileName, activeCookie);
+    if (savedFid.isEmpty) {
+      try {
+        savedFid = await _saveShareFileToTemp(
+          pwdId: pwdId,
+          stoken: effectiveStoken,
+          fid: effectiveFid,
+          shareFidToken: effectiveFidToken,
+          toPdirFid: tempDirFid,
+          cookie: activeCookie,
+          onSetCookies: absorbSetCookies,
+        );
+      } on DioException catch (e) {
+        // HTTP 403 / code 41020 occurs when `share_fid_token` does not match
+        // `stoken` (e.g. stale DetailPage token). Refresh stoken + share_fid_token
+        // together and retry save once transparently.
+        if (_isTokenMismatchError(e)) {
+          effectiveStoken = await getShareStoken(
+            pwdId,
+            passcode: passcode,
+            cookie: activeCookie,
+          );
+          final refreshedFiles = await listShareVideos(
+            pwdId,
+            effectiveStoken,
+            cookie: activeCookie,
+          );
+          final matched =
+              _matchShareFile(refreshedFiles, effectiveFid, fileName);
+          if (matched != null) {
+            effectiveFid = matched.fid;
+            effectiveFidToken = matched.shareFidToken;
+          }
+          savedFid = await _saveShareFileToTemp(
+            pwdId: pwdId,
+            stoken: effectiveStoken,
+            fid: effectiveFid,
+            shareFidToken: effectiveFidToken,
+            toPdirFid: tempDirFid,
+            cookie: activeCookie,
+            onSetCookies: absorbSetCookies,
+          );
+        } else {
+          rethrow;
+        }
+      }
+    }
+
+    // Primary: lossless 4K original download URL (`/1/clouddrive/file/download`).
     final direct = await _fetchDownloadUrl(
       savedFid: savedFid,
       title: fileName,
-      cookie: trimmedCookie,
+      cookie: activeCookie,
+      onSetCookies: absorbSetCookies,
     );
     if (direct != null) return direct;
 
@@ -507,11 +581,34 @@ class QuarkDriveEngine {
     final fallback = await _fetchPlayFallbackUrl(
       savedFid: savedFid,
       title: fileName,
-      cookie: trimmedCookie,
+      cookie: activeCookie,
+      onSetCookies: absorbSetCookies,
     );
     if (fallback != null) return fallback;
 
     throw const QuarkDriveException('夸克网盘未能获取有效直链，请检查登录状态或文件权限');
+  }
+
+  static CloudShareFile? _matchShareFile(
+    List<CloudShareFile> files,
+    String targetFid,
+    String targetFileName,
+  ) {
+    if (files.isEmpty) return null;
+    for (final f in files) {
+      if (targetFid.isNotEmpty && f.fid == targetFid) return f;
+    }
+    for (final f in files) {
+      if (matchesFileName(f.fileName, targetFileName)) return f;
+    }
+    return files.first;
+  }
+
+  static bool _isTokenMismatchError(DioException e) {
+    final status = e.response?.statusCode ?? 0;
+    if (status == 403) return true;
+    final raw = (e.response?.data ?? '').toString();
+    return raw.contains('41020') || raw.contains('token');
   }
 
   /// Deletes all files currently stored inside `/CupO-X_Temp` and returns how
@@ -715,10 +812,11 @@ class QuarkDriveEngine {
     required String shareFidToken,
     required String toPdirFid,
     required String cookie,
+    Future<void> Function(List<String>? setCookies)? onSetCookies,
   }) async {
     final headers = playbackHeadersFor(cookie);
-    final saveJson = await _http.postJson(
-      'https://drive-pc.quark.cn/1/clouddrive/share/sharepage/save?pr=ucpro&fr=pc',
+    final saveRes = await _http.postResponse(
+      'https://drive-pc.quark.cn/1/clouddrive/share/sharepage/save?pr=ucpro&fr=pc&uc_param_str=',
       headers: headers,
       data: {
         'fid_list': [fid],
@@ -730,6 +828,10 @@ class QuarkDriveEngine {
         'scene': 'link',
       },
     );
+    if (onSetCookies != null) {
+      await onSetCookies(saveRes.headers['set-cookie']);
+    }
+    final saveJson = HttpClient.decodeLenientJson(saveRes.data ?? '');
     if (saveJson is! Map) {
       throw const QuarkDriveException('夸克转存响应格式异常');
     }
@@ -775,15 +877,19 @@ class QuarkDriveEngine {
     required String savedFid,
     required String title,
     required String cookie,
+    Future<void> Function(List<String>? setCookies)? onSetCookies,
   }) async {
     try {
       final res = await _http.postResponse(
-        'https://drive-pc.quark.cn/1/clouddrive/file/v2/download?pr=ucpro&fr=pc',
+        'https://drive-pc.quark.cn/1/clouddrive/file/download?pr=ucpro&fr=pc&uc_param_str=',
         headers: playbackHeadersFor(cookie),
         data: {
           'fids': [savedFid],
         },
       );
+      if (onSetCookies != null) {
+        await onSetCookies(res.headers['set-cookie']);
+      }
       final mergedCookie = HttpClient.mergeSetCookieHeaders(
         res.headers['set-cookie'],
         existingCookie: cookie,
@@ -813,10 +919,11 @@ class QuarkDriveEngine {
     required String savedFid,
     required String title,
     required String cookie,
+    Future<void> Function(List<String>? setCookies)? onSetCookies,
   }) async {
     try {
       final res = await _http.postResponse(
-        'https://drive-pc.quark.cn/1/clouddrive/file/v2/play?pr=ucpro&fr=pc',
+        'https://drive-pc.quark.cn/1/clouddrive/file/v2/play?pr=ucpro&fr=pc&uc_param_str=',
         headers: playbackHeadersFor(cookie),
         data: {
           'fid': savedFid,
@@ -824,6 +931,9 @@ class QuarkDriveEngine {
           'supports': 'fmp4,m3u8',
         },
       );
+      if (onSetCookies != null) {
+        await onSetCookies(res.headers['set-cookie']);
+      }
       final mergedCookie = HttpClient.mergeSetCookieHeaders(
         res.headers['set-cookie'],
         existingCookie: cookie,

@@ -11,6 +11,7 @@ import 'package:cupo_x/core/models/site_config.dart';
 import 'package:cupo_x/core/models/vod_item.dart';
 import 'package:cupo_x/core/sources/cms_source_engine.dart';
 import 'package:cupo_x/core/sources/default_subscription_bootstrap.dart';
+import 'package:cupo_x/core/sources/douban_discovery_engine.dart';
 import 'package:cupo_x/core/sources/live_engine.dart';
 import 'package:cupo_x/core/sources/pan_site_engine.dart';
 import 'package:cupo_x/core/sources/source_manager.dart';
@@ -18,6 +19,7 @@ import 'package:cupo_x/core/sources/subscription_loader.dart';
 import 'package:cupo_x/core/storage/storage_service.dart';
 import 'package:cupo_x/core/utils/json_comment_stripper.dart';
 import 'package:cupo_x/core/utils/title_cleaner.dart';
+import 'package:dio/dio.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -888,6 +890,161 @@ CCTV-1,https://live.example.net/c1_a.m3u8
       );
       expect(emptyRemote, isFalse);
       expect(manager.sites.map((s) => s.key).toList(), ['local_keep']);
+    });
+
+    test('Regression: 403/41020 Chinese error mapping, cast cleanup, and smart search sort', () {
+      // 1. PlayEpisode panStoken serialization
+      const ep = PlayEpisode(
+        name: 'Fjord.2026.2160p',
+        url: 'https://pan.quark.cn/s/abc123',
+        panProvider: 'quark',
+        panFid: 'f1',
+        panFileToken: 'tok1',
+        panFileName: 'Fjord.2026.2160p.mkv',
+        panStoken: 'stoken_xyz',
+      );
+      expect(PlayEpisode.fromJson(ep.toJson()).panStoken, 'stoken_xyz');
+
+      // 2. DioException 403 / 41020 mapped to clean Chinese without raw Dio boilerplate
+      final reqOpts = RequestOptions(path: '/1/clouddrive/share/sharepage/save');
+      final err41020 = DioException(
+        requestOptions: reqOpts,
+        type: DioExceptionType.badResponse,
+        response: Response(
+          requestOptions: reqOpts,
+          statusCode: 403,
+          data: '{"status":403,"code":41020,"message":"转存文件token校验异常"}',
+        ),
+      );
+      final msg41020 = PanResolver.formatErrorMessage(err41020, providerName: '夸克网盘');
+      expect(msg41020, contains('分享校验令牌'));
+      expect(msg41020, isNot(contains('DioException')));
+
+      final err401 = DioException(
+        requestOptions: reqOpts,
+        type: DioExceptionType.badResponse,
+        response: Response(requestOptions: reqOpts, statusCode: 401, data: '{}'),
+      );
+      expect(
+        PanResolver.formatErrorMessage(err401, providerName: '夸克网盘'),
+        contains('重新扫码登录'),
+      );
+
+      // 3. Cast/Director `///` cleanup
+      expect(
+        TitleCleaner.cleanPeopleList('///塞巴斯蒂安·斯坦///雷娜特·赖因斯夫///'),
+        '塞巴斯蒂安·斯坦 / 雷娜特·赖因斯夫',
+      );
+
+      // 4. Smart search chunk ordering: unbound -> CMS first; bound -> Pan first
+      const mixed = [
+        SearchChunk(siteKey: 'pan1', siteName: '4K网盘', isPanSite: true),
+        SearchChunk(siteKey: 'cms1', siteName: '免扫高清', isPanSite: false),
+      ];
+      expect(
+        SourceManager.sortSearchChunks(mixed, panFirst: false).first.siteKey,
+        'cms1',
+      );
+      expect(
+        SourceManager.sortSearchChunks(mixed, panFirst: true).first.siteKey,
+        'pan1',
+      );
+    });
+  });
+
+  group('DoubanDiscoveryEngine', () {
+    test('parses Rexxar collection JSON with ratings, posters, metadata, and malformed tolerance', () {
+      final sample = {
+        'total': 250,
+        'subject_collection_items': [
+          {
+            'id': '1292052',
+            'title': '肖申克的救赎',
+            'rating': {'value': 9.7, 'count': 3000000},
+            'pic': {
+              'large': 'https://img9.doubanio.com/view/photo/l/public/p480747492.jpg',
+              'normal': 'https://img9.doubanio.com/view/photo/m/public/p480747492.jpg',
+            },
+            'card_subtitle': '1994 / 美国 / 剧情 犯罪 / 弗兰克·德拉邦特 / 蒂姆·罗宾斯 摩根·弗里曼',
+            'description': '希望让人自由。',
+            'honor_infos': [
+              {'title': '豆瓣电影Top250 No.1'},
+            ],
+          },
+          {
+            'id': '36000001',
+            'title': '未开分新剧',
+            'rating': {'value': 0},
+            'cover': {
+              'url': 'https://img1.doubanio.com/view/photo/m/public/p999.jpg',
+            },
+            'episodes_info': '更新至12集',
+            'card_subtitle': '2026 / 中国大陆 / 剧情 古装 / 导演甲 / 演员乙',
+          },
+          // Duplicate id should be skipped
+          {
+            'id': '1292052',
+            'title': '重复条目',
+          },
+          // Invalid item missing title should be skipped cleanly
+          {'id': '999', 'title': ''},
+        ],
+      };
+
+      final items = DoubanDiscoveryEngine.parseCollectionItems(
+        sample,
+        categoryName: '豆瓣高分',
+      );
+      expect(items, hasLength(2));
+
+      final top1 = items.first;
+      expect(top1.siteKey, DoubanDiscoveryEngine.siteKey);
+      expect(top1.siteName, '豆瓣热播');
+      expect(top1.id, '1292052');
+      expect(top1.score, '9.7');
+      expect(top1.year, '1994');
+      expect(top1.area, '美国');
+      expect(top1.director, '弗兰克·德拉邦特');
+      expect(top1.remarks, '豆瓣电影Top250 No.1');
+      expect(top1.content, '希望让人自由。');
+      expect(top1.posterUrl, contains('doubanio.com'));
+
+      final second = items[1];
+      expect(second.score, isEmpty);
+      expect(second.remarks, '更新至12集');
+      expect(second.posterUrl, contains('doubanio.com'));
+
+      // Malformed / non-map inputs must return empty safely without throwing.
+      expect(DoubanDiscoveryEngine.parseCollectionItems(null), isEmpty);
+      expect(DoubanDiscoveryEngine.parseCollectionItems('bad'), isEmpty);
+      expect(DoubanDiscoveryEngine.parseCollectionItems({'total': 0}), isEmpty);
+    });
+
+    test('SourceManager defaults to douban_discovery and excludes it from aggregate search', () async {
+      SharedPreferences.setMockInitialValues({});
+      final tempDir = Directory.systemTemp.createTempSync('cupox_douban_mgr_');
+      addTearDown(() => tempDir.deleteSync(recursive: true));
+
+      final storage = StorageService(supportDirectory: tempDir);
+      await storage.init();
+      final manager = SourceManager(storage: storage);
+      await manager.init();
+
+      // Default active site on clean install is built-in Douban Discovery
+      expect(manager.activeSite?.key, DoubanDiscoveryEngine.siteKey);
+      expect(manager.allBrowsableSites.first.key, DoubanDiscoveryEngine.siteKey);
+      expect(manager.sites, isEmpty);
+
+      // Even if passed explicitly in sitesOverride, douban_discovery must NEVER be searched
+      final chunks = await manager
+          .aggregateSearch(
+            '肖申克的救赎',
+            sitesOverride: [
+              DoubanDiscoveryEngine.virtualSite.copyWith(searchable: true),
+            ],
+          )
+          .toList();
+      expect(chunks, isEmpty);
     });
   });
 }

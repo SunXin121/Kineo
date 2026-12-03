@@ -221,6 +221,18 @@ abstract final class TitleCleaner {
     return false;
   }
 
+  /// Normalizes messy cast/director strings containing `///`, `//`, commas, or
+  /// leading/trailing slashes into clean `A / B / C` format.
+  static String cleanPeopleList(String raw) {
+    if (raw.trim().isEmpty) return '';
+    final parts = raw
+        .split(RegExp(r'[/／,，、|｜]+'))
+        .map((e) => e.trim())
+        .where((e) => e.isNotEmpty)
+        .toList();
+    return parts.join(' / ');
+  }
+
   /// Natural episode order comparator (`第2集` < `第10集`, `E02` < `E10`, `S01E02` < `S01E10`).
   static int naturalEpisodeCompare(String a, String b) {
     final tokensA = _naturalToken.allMatches(a).map((m) => m.group(0)!).toList();

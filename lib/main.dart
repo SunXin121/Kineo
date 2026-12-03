@@ -54,9 +54,7 @@ Future<void> main() async {
     await bootstrap.applyOfflineFallbackIfNeeded(sourceManager);
   }
 
-  if (sourceManager.sites.isNotEmpty) {
-    unawaited(sourceManager.loadHome());
-  }
+  unawaited(sourceManager.loadHome());
 
   if (bootstrap.isEnabled) {
     unawaited(

@@ -1,6 +1,9 @@
+import 'package:dio/dio.dart';
+
 import '../models/playback_models.dart';
 import '../models/vod_item.dart';
 import '../storage/storage_service.dart';
+import '../utils/http_client.dart';
 import '../utils/title_cleaner.dart';
 import 'quark_drive.dart';
 import 'uc_drive.dart';
@@ -158,9 +161,10 @@ class PanResolver {
     if (parsed == null) return [shareEpisode];
 
     final List<CloudShareFile> files;
+    final String stoken;
     if (parsed.provider == PanProvider.quark) {
       final cookie = storage.quarkCookie;
-      final stoken = await quark.getShareStoken(
+      stoken = await quark.getShareStoken(
         parsed.pwdId,
         passcode: parsed.passcode,
         cookie: cookie,
@@ -172,7 +176,7 @@ class PanResolver {
       );
     } else {
       final cookie = storage.ucCookie;
-      final stoken = await uc.getShareStoken(
+      stoken = await uc.getShareStoken(
         parsed.pwdId,
         passcode: parsed.passcode,
         cookie: cookie,
@@ -196,6 +200,7 @@ class PanResolver {
             panFid: f.fid,
             panFileToken: f.shareFidToken,
             panFileName: f.fileName,
+            panStoken: stoken,
           ),
         )
         .toList();
@@ -241,6 +246,8 @@ class PanResolver {
         shareFidToken: targetEpisode.panFileToken,
         fileName: targetFileName,
         cookie: cookie,
+        stoken: targetEpisode.panStoken,
+        onCookieUpdated: (updated) => storage.setQuarkCookie(updated),
       );
     }
 
@@ -251,7 +258,84 @@ class PanResolver {
       shareFidToken: targetEpisode.panFileToken,
       fileName: targetFileName,
       cookie: cookie,
+      stoken: targetEpisode.panStoken,
+      onCookieUpdated: (updated) => storage.setUcCookie(updated),
     );
+  }
+
+  /// Translates raw [DioException] or cloud exceptions into concise, readable
+  /// Chinese messages so the player UI never dumps raw English HTTP traces.
+  static String formatErrorMessage(
+    Object error, {
+    String providerName = '网盘',
+  }) {
+    if (error is PanAuthRequiredException) return error.message;
+    if (error is QuarkDriveException) return error.message;
+    if (error is UcDriveException) return error.message;
+
+    if (error is DioException) {
+      if (error.type == DioExceptionType.connectionTimeout ||
+          error.type == DioExceptionType.receiveTimeout ||
+          error.type == DioExceptionType.sendTimeout) {
+        return '连接$providerName超时，请检查网络或代理后重试';
+      }
+      if (error.type == DioExceptionType.connectionError) {
+        return '网络连接失败，无法访问$providerName服务器';
+      }
+
+      final status = error.response?.statusCode ?? 0;
+      var serverCode = 0;
+      var serverMsg = '';
+      final rawData = error.response?.data;
+      if (rawData != null) {
+        try {
+          final parsed = rawData is Map
+              ? rawData
+              : HttpClient.decodeLenientJson(rawData.toString());
+          if (parsed is Map) {
+            final c = parsed['code'];
+            serverCode = c is num ? c.toInt() : int.tryParse('$c') ?? 0;
+            serverMsg = (parsed['message'] ?? parsed['msg'] ?? '')
+                .toString()
+                .trim();
+          }
+        } catch (_) {
+          // Ignore non-JSON error payloads.
+        }
+      }
+
+      if (status == 401 || serverCode == 41001 || serverCode == 31001) {
+        return '$providerName登录已失效，请前往「设置 → 网盘绑定」重新扫码登录';
+      }
+      if (serverCode == 41020) {
+        return '$providerName分享校验令牌已刷新，请点击重试或返回详情页重新进入';
+      }
+      if (status == 404 ||
+          serverCode == 41004 ||
+          serverCode == 41008 ||
+          serverCode == 41010 ||
+          serverCode == 41011) {
+        return '该分享链接已失效、被取消或提取码错误';
+      }
+      if (status == 403) {
+        if (serverMsg.isNotEmpty) {
+          return '$providerName拒绝访问 (403)：$serverMsg';
+        }
+        return '$providerName触发风控或权限限制 (403)，请确认登录状态或切换其他片源';
+      }
+      if (status == 429) {
+        return '请求过于频繁 (429)，请稍等几秒后点击重试';
+      }
+      if (serverMsg.isNotEmpty) {
+        return '$providerName解析失败：$serverMsg';
+      }
+      if (status > 0) {
+        return '$providerName服务返回异常 (HTTP $status)，请稍后重试或切换线路';
+      }
+      return '$providerName网络请求异常，请检查网络后重试';
+    }
+
+    return error.toString();
   }
 
   String _requireCookie(PanProvider provider) {

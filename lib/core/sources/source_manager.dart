@@ -12,6 +12,7 @@ import '../storage/storage_service.dart';
 import '../utils/http_client.dart';
 import '../utils/title_cleaner.dart';
 import 'cms_source_engine.dart';
+import 'douban_discovery_engine.dart';
 import 'live_engine.dart';
 import 'pan_site_engine.dart';
 import 'subscription_loader.dart';
@@ -30,6 +31,7 @@ class SourceManager extends ChangeNotifier {
     SubscriptionLoader? subscriptionLoader,
     LiveEngine? liveEngine,
     MediaMetaService? mediaMetaService,
+    DoubanDiscoveryEngine? doubanDiscoveryEngine,
   }) : _http = httpClient ?? HttpClient() {
     _cmsEngine = cmsEngine ?? CmsSourceEngine(httpClient: _http);
     _panSiteEngine = panSiteEngine ?? PanSiteEngine(httpClient: _http);
@@ -39,6 +41,8 @@ class SourceManager extends ChangeNotifier {
     _liveEngine = liveEngine ?? LiveEngine(httpClient: _http);
     _mediaMetaService = mediaMetaService ??
         MediaMetaService(storage: storage, httpClient: _http);
+    _doubanDiscovery =
+        doubanDiscoveryEngine ?? DoubanDiscoveryEngine(httpClient: _http);
   }
 
   final StorageService storage;
@@ -49,6 +53,7 @@ class SourceManager extends ChangeNotifier {
   late final SubscriptionLoader _subscriptionLoader;
   late final LiveEngine _liveEngine;
   late final MediaMetaService _mediaMetaService;
+  late final DoubanDiscoveryEngine _doubanDiscovery;
 
   List<SiteConfig> _sites = const [];
   List<LiveSourceConfig> _liveSources = const [];
@@ -64,6 +69,13 @@ class SourceManager extends ChangeNotifier {
   SubscriptionLoader get subscriptionLoader => _subscriptionLoader;
 
   List<SiteConfig> get sites => List<SiteConfig>.unmodifiable(_sites);
+
+  /// Built-in Douban Discovery virtual site pinned #1 followed by all playable sites.
+  List<SiteConfig> get allBrowsableSites => List<SiteConfig>.unmodifiable([
+        DoubanDiscoveryEngine.virtualSite,
+        ..._sites,
+      ]);
+
   List<LiveSourceConfig> get liveSources =>
       List<LiveSourceConfig>.unmodifiable(_liveSources);
   String get activeSiteKey => _activeSiteKey;
@@ -72,15 +84,21 @@ class SourceManager extends ChangeNotifier {
   String get homeError => _homeError;
   bool get isInitialized => _initialized;
 
+  /// Returns true once the user has bound either Quark or UC cloud drive Cookie.
+  bool get hasCloudDriveBound =>
+      storage.isInitialized &&
+      (storage.quarkCookie.trim().isNotEmpty ||
+          storage.ucCookie.trim().isNotEmpty);
+
   SiteConfig? get activeSite {
-    if (_sites.isEmpty) return null;
+    if (_activeSiteKey.isEmpty ||
+        DoubanDiscoveryEngine.isDoubanSiteKey(_activeSiteKey)) {
+      return DoubanDiscoveryEngine.virtualSite;
+    }
     for (final s in _sites) {
       if (s.key == _activeSiteKey && s.enabled) return s;
     }
-    for (final s in _sites) {
-      if (s.enabled) return s;
-    }
-    return _sites.first;
+    return DoubanDiscoveryEngine.virtualSite;
   }
 
   /// Initializes storage, restores persisted sites, and synchronously loads
@@ -89,11 +107,16 @@ class SourceManager extends ChangeNotifier {
     if (!storage.isInitialized) {
       await storage.init();
     }
-    _sites = _sortSitesPanFirst(storage.getSites());
+    _sites = _sortSitesByOrder(
+      storage
+          .getSites()
+          .where((s) => !DoubanDiscoveryEngine.isDoubanSiteKey(s.key))
+          .toList(),
+    );
     _liveSources = storage.getLiveSources();
     _activeSiteKey = storage.activeSiteKey;
-    if (_activeSiteKey.isEmpty && _sites.isNotEmpty) {
-      _activeSiteKey = _sites.first.key;
+    if (_activeSiteKey.isEmpty) {
+      _activeSiteKey = DoubanDiscoveryEngine.siteKey;
     }
 
     final current = activeSite;
@@ -140,7 +163,7 @@ class SourceManager extends ChangeNotifier {
     final updated = List<SiteConfig>.from(_sites)
       ..removeWhere((s) => s.key == site.key);
     updated.insert(0, site);
-    _sites = _sortSitesPanFirst(updated);
+    _sites = updated;
     await storage.saveSites(_sites);
     if (_activeSiteKey.isEmpty) {
       _activeSiteKey = site.key;
@@ -233,9 +256,14 @@ class SourceManager extends ChangeNotifier {
     notifyListeners();
 
     try {
-      final fresh = site.type == SiteType.panHtml
-          ? await _panSiteEngine.fetchHome(site)
-          : await _cmsEngine.fetchHome(site);
+      final HomePageData fresh;
+      if (DoubanDiscoveryEngine.isDoubanSiteKey(site.key)) {
+        fresh = await _doubanDiscovery.fetchHome();
+      } else if (site.type == SiteType.panHtml) {
+        fresh = await _panSiteEngine.fetchHome(site);
+      } else {
+        fresh = await _cmsEngine.fetchHome(site);
+      }
       if (!fresh.isEmpty) {
         _homeData = fresh;
         await storage.writeHomeSnapshot(site.key, fresh);
@@ -257,6 +285,9 @@ class SourceManager extends ChangeNotifier {
   }) async {
     final site = siteOverride ?? activeSite;
     if (site == null) return const [];
+    if (DoubanDiscoveryEngine.isDoubanSiteKey(site.key)) {
+      return _doubanDiscovery.fetchCategory(typeId, page: page);
+    }
     if (site.type == SiteType.panHtml) {
       return _panSiteEngine.fetchCategory(site, typeId, page: page);
     }
@@ -332,10 +363,17 @@ class SourceManager extends ChangeNotifier {
       return const Stream<SearchChunk>.empty();
     }
 
-    final candidates = _sortSitesPanFirst(
+    final preferPanFirst = hasCloudDriveBound;
+    final candidates = _sortSitesForSearch(
       (sitesOverride ?? _sites)
-          .where((s) => s.enabled && s.searchable)
+          .where(
+            (s) =>
+                s.enabled &&
+                s.searchable &&
+                !DoubanDiscoveryEngine.isDoubanSiteKey(s.key),
+          )
           .toList(),
+      panFirst: preferPanFirst,
     );
 
     if (candidates.isEmpty) {
@@ -349,8 +387,9 @@ class SourceManager extends ChangeNotifier {
     };
 
     () async {
-      // Phase 1: Pan / Wogg sites first so high-bitrate 4K cloud results ALWAYS
-      // arrive at the top before general CMS sites.
+      // Smart search priority:
+      // - Bound Quark/UC -> 4K cloud-drive sites first
+      // - Unbound (out-of-box) -> instant-play CMS sites first
       final panSites = candidates.where(isPanPrioritySite).toList();
       final normalSites = candidates.where((s) => !isPanPrioritySite(s)).toList();
 
@@ -399,8 +438,13 @@ class SourceManager extends ChangeNotifier {
         await Future.wait(List.generate(workerCount, (_) => worker()));
       }
 
-      await runBatch(panSites, true);
-      await runBatch(normalSites, false);
+      if (preferPanFirst) {
+        await runBatch(panSites, true);
+        await runBatch(normalSites, false);
+      } else {
+        await runBatch(normalSites, false);
+        await runBatch(panSites, true);
+      }
 
       if (!cancelled && !controller.isClosed) {
         controller.add(
@@ -419,13 +463,20 @@ class SourceManager extends ChangeNotifier {
     return controller.stream;
   }
 
-  /// Deterministically sorts accumulated search chunks so cloud-drive / pan
-  /// sites are ALWAYS placed before regular CMS sites.
-  static List<SearchChunk> sortSearchChunks(List<SearchChunk> chunks) {
+  /// Deterministically sorts accumulated search chunks:
+  /// - When [panFirst] is true (cloud drive bound): cloud-drive sites first.
+  /// - When [panFirst] is false (no cloud drive bound): instant-play CMS first.
+  static List<SearchChunk> sortSearchChunks(
+    List<SearchChunk> chunks, {
+    bool panFirst = true,
+  }) {
     final copy = List<SearchChunk>.from(chunks);
     copy.sort((a, b) {
       if (a.isPanSite != b.isPanSite) {
-        return a.isPanSite ? -1 : 1;
+        if (panFirst) {
+          return a.isPanSite ? -1 : 1;
+        }
+        return a.isPanSite ? 1 : -1;
       }
       return 0;
     });
@@ -445,10 +496,18 @@ class SourceManager extends ChangeNotifier {
       await storage.setSubscriptionUrl(subscriptionUrl.trim());
     }
     if (result.sites.isNotEmpty) {
-      _sites = _sortSitesPanFirst(result.sites);
+      _sites = _sortSitesByOrder(
+        result.sites
+            .where((s) => !DoubanDiscoveryEngine.isDoubanSiteKey(s.key))
+            .toList(),
+      );
       await storage.saveSites(_sites);
-      if (!_sites.any((s) => s.key == _activeSiteKey)) {
-        _activeSiteKey = _sites.first.key;
+      if (_activeSiteKey.isEmpty) {
+        _activeSiteKey = DoubanDiscoveryEngine.siteKey;
+        await storage.setActiveSiteKey(_activeSiteKey);
+      } else if (!DoubanDiscoveryEngine.isDoubanSiteKey(_activeSiteKey) &&
+          !_sites.any((s) => s.key == _activeSiteKey)) {
+        _activeSiteKey = DoubanDiscoveryEngine.siteKey;
         await storage.setActiveSiteKey(_activeSiteKey);
       }
     }
@@ -466,12 +525,24 @@ class SourceManager extends ChangeNotifier {
     return null;
   }
 
-  static List<SiteConfig> _sortSitesPanFirst(List<SiteConfig> list) {
+  static List<SiteConfig> _sortSitesByOrder(List<SiteConfig> list) {
+    final copy = List<SiteConfig>.from(list);
+    copy.sort((a, b) => a.order.compareTo(b.order));
+    return copy;
+  }
+
+  static List<SiteConfig> _sortSitesForSearch(
+    List<SiteConfig> list, {
+    required bool panFirst,
+  }) {
     final copy = List<SiteConfig>.from(list);
     copy.sort((a, b) {
       final panA = isPanPrioritySite(a);
       final panB = isPanPrioritySite(b);
-      if (panA != panB) return panA ? -1 : 1;
+      if (panA != panB) {
+        if (panFirst) return panA ? -1 : 1;
+        return panA ? 1 : -1;
+      }
       return a.order.compareTo(b.order);
     });
     return copy;

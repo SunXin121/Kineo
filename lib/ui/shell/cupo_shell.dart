@@ -5,7 +5,9 @@ import 'package:material_ui/material_ui.dart';
 
 import '../../core/models/playback_models.dart';
 import '../../core/models/vod_item.dart';
+import '../../core/sources/douban_discovery_engine.dart';
 import '../../core/sources/source_manager.dart';
+import '../../core/utils/title_cleaner.dart';
 import '../pages/browse_page.dart';
 import '../pages/detail_page.dart';
 import '../pages/home_page.dart';
@@ -118,7 +120,44 @@ class _CupoShellState extends State<CupoShell> {
     });
   }
 
+  Future<void> _handleDoubanDiscoveryTap(VodItem item) async {
+    if (widget.sourceManager.sites.isEmpty) {
+      await showDialog<void>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: const Text('尚未导入播放站源'),
+          content: Text(
+            '「${TitleCleaner.cleanTitle(item.title)}」来自豆瓣热播发现榜单。'
+            '请先前往设置导入订阅或添加任意播放站源，之后点击海报即可自动全站聚搜秒播。',
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(ctx).pop(),
+              child: const Text('稍后再说'),
+            ),
+            FilledButton.icon(
+              onPressed: () {
+                Navigator.of(ctx).pop();
+                _selectTab(5);
+              },
+              icon: const Icon(Icons.settings_rounded, size: 17),
+              label: const Text('前往设置导入站源'),
+            ),
+          ],
+        ),
+      );
+      return;
+    }
+
+    final cleanTitle = TitleCleaner.cleanTitle(item.title);
+    _searchTitle(cleanTitle.isNotEmpty ? cleanTitle : item.title);
+  }
+
   Future<void> _openDetail(VodItem item) async {
+    if (DoubanDiscoveryEngine.isDoubanSiteKey(item.siteKey)) {
+      await _handleDoubanDiscoveryTap(item);
+      return;
+    }
     await Navigator.of(context).push(
       MaterialPageRoute<void>(
         builder: (_) => DetailPage(
@@ -133,6 +172,10 @@ class _CupoShellState extends State<CupoShell> {
   }
 
   Future<void> _playItemDirect(VodItem item) async {
+    if (DoubanDiscoveryEngine.isDoubanSiteKey(item.siteKey)) {
+      await _handleDoubanDiscoveryTap(item);
+      return;
+    }
     if (_isOpeningPlayer) return;
     _isOpeningPlayer = true;
     try {
@@ -185,12 +228,8 @@ class _CupoShellState extends State<CupoShell> {
   }
 
   Future<void> _showSiteSwitcherDialog() async {
-    final sites = widget.sourceManager.sites;
+    final sites = widget.sourceManager.allBrowsableSites;
     final activeKey = widget.sourceManager.activeSite?.key ?? '';
-    if (sites.isEmpty) {
-      _selectTab(5);
-      return;
-    }
 
     await showDialog<void>(
       context: context,
@@ -198,13 +237,14 @@ class _CupoShellState extends State<CupoShell> {
         title: const Text('切换当前片源'),
         content: SizedBox(
           width: 380,
-          height: (sites.length * 56.0).clamp(120.0, 380.0),
+          height: (sites.length * 58.0).clamp(120.0, 420.0),
           child: ListView.separated(
             itemCount: sites.length,
             separatorBuilder: (_, _) => const SizedBox(height: 6),
             itemBuilder: (_, idx) {
               final s = sites[idx];
               final isCurrent = s.key == activeKey;
+              final isDouban = DoubanDiscoveryEngine.isDoubanSiteKey(s.key);
               return ListTile(
                 dense: true,
                 shape: RoundedRectangleBorder(
@@ -217,9 +257,16 @@ class _CupoShellState extends State<CupoShell> {
                     ? CupoColors.red.withValues(alpha: 0.16)
                     : CupoColors.surfaceElevated,
                 leading: Icon(
-                  s.isPanSite ? Icons.cloud_done_rounded : Icons.dns_outlined,
-                  color:
-                      s.isPanSite ? CupoColors.gold : CupoColors.textSecondary,
+                  isDouban
+                      ? Icons.local_fire_department_rounded
+                      : (s.isPanSite
+                          ? Icons.cloud_done_rounded
+                          : Icons.dns_outlined),
+                  color: isDouban
+                      ? CupoColors.red
+                      : (s.isPanSite
+                          ? CupoColors.gold
+                          : CupoColors.textSecondary),
                   size: 19,
                 ),
                 title: Text(
@@ -230,7 +277,7 @@ class _CupoShellState extends State<CupoShell> {
                   ),
                 ),
                 subtitle: Text(
-                  s.type.name,
+                  isDouban ? '内置影院发现 · 点击聚搜播放' : s.type.name,
                   style: const TextStyle(
                     color: CupoColors.textMuted,
                     fontSize: 11,

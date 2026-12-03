@@ -7,6 +7,7 @@ class PlayEpisode {
     this.panFid = '',
     this.panFileToken = '',
     this.panFileName = '',
+    this.panStoken = '',
   });
 
   final String name;
@@ -25,6 +26,9 @@ class PlayEpisode {
   /// Original cloud drive file name including extension (for temp-dir reuse matching).
   final String panFileName;
 
+  /// Share page `stoken` bound to [panFileToken] during share expansion.
+  final String panStoken;
+
   bool get isPanLink => panProvider.isNotEmpty;
 
   /// Whether this episode points to an already-expanded individual cloud file
@@ -39,6 +43,7 @@ class PlayEpisode {
     String? panFid,
     String? panFileToken,
     String? panFileName,
+    String? panStoken,
   }) {
     return PlayEpisode(
       name: name ?? this.name,
@@ -48,6 +53,7 @@ class PlayEpisode {
       panFid: panFid ?? this.panFid,
       panFileToken: panFileToken ?? this.panFileToken,
       panFileName: panFileName ?? this.panFileName,
+      panStoken: panStoken ?? this.panStoken,
     );
   }
 
@@ -59,6 +65,7 @@ class PlayEpisode {
         'panFid': panFid,
         'panFileToken': panFileToken,
         'panFileName': panFileName,
+        'panStoken': panStoken,
       };
 
   factory PlayEpisode.fromJson(Map<String, dynamic> json) {
@@ -70,6 +77,7 @@ class PlayEpisode {
       panFid: (json['panFid'] ?? '').toString(),
       panFileToken: (json['panFileToken'] ?? '').toString(),
       panFileName: (json['panFileName'] ?? '').toString(),
+      panStoken: (json['panStoken'] ?? '').toString(),
     );
   }
 }

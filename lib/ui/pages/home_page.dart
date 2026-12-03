@@ -98,7 +98,7 @@ class _HomePageState extends State<HomePage> {
         : const <WatchHistoryItem>[];
     final isWide = CupoBreakpoints.isWide(context);
 
-    if (sites.isEmpty) {
+    if (sites.isEmpty && items.isEmpty && !manager.isLoadingHome) {
       return _buildOnboarding(isWide);
     }
 
@@ -120,6 +120,56 @@ class _HomePageState extends State<HomePage> {
                 height: 300,
                 child: Center(
                   child: CircularProgressIndicator(color: CupoColors.red),
+                ),
+              ),
+            ),
+
+          if (sites.isEmpty && items.isNotEmpty)
+            SliverToBoxAdapter(
+              child: Padding(
+                padding: EdgeInsets.fromLTRB(
+                  isWide ? 32 : 16,
+                  10,
+                  isWide ? 32 : 16,
+                  4,
+                ),
+                child: Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 16,
+                    vertical: 12,
+                  ),
+                  decoration: BoxDecoration(
+                    color: CupoColors.surface,
+                    borderRadius: BorderRadius.circular(14),
+                    border: Border.all(color: CupoColors.hairline),
+                  ),
+                  child: Wrap(
+                    spacing: 12,
+                    runSpacing: 8,
+                    crossAxisAlignment: WrapCrossAlignment.center,
+                    children: [
+                      const Text(
+                        '欢迎来到 CupO-X 私人影院 · 当前正在浏览豆瓣热播榜单，导入订阅后点片即搜即播',
+                        style: TextStyle(
+                          color: CupoColors.textSecondary,
+                          fontSize: 13,
+                        ),
+                      ),
+                      FilledButton.icon(
+                        onPressed: widget.onGoSettings,
+                        icon: const Icon(Icons.link_rounded, size: 16),
+                        label: const Text('导入订阅'),
+                      ),
+                      OutlinedButton.icon(
+                        onPressed: widget.onGoSettings,
+                        icon: const Icon(
+                          Icons.qr_code_scanner_rounded,
+                          size: 16,
+                        ),
+                        label: const Text('绑定夸克 4K'),
+                      ),
+                    ],
+                  ),
                 ),
               ),
             ),

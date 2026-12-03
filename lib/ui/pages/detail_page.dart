@@ -1,3 +1,6 @@
+import 'dart:ui';
+
+import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../core/models/media_meta.dart';
@@ -172,199 +175,244 @@ class _DetailPageState extends State<DetailPage> {
     final overview =
         _vod.content.isNotEmpty ? _vod.content : (_meta?.overview ?? '');
 
+    final cleanDirector = TitleCleaner.cleanPeopleList(_vod.director);
+    final cleanActor = TitleCleaner.cleanPeopleList(_vod.actor);
+
     final activeSource = _vod.playSources.isNotEmpty
         ? _vod.playSources[_selectedRouteIndex.clamp(0, _vod.playSources.length - 1)]
         : null;
 
-    return Scaffold(
-      backgroundColor: CupoColors.canvas,
-      body: CustomScrollView(
-        slivers: [
-          SliverToBoxAdapter(
-            child: CinemaBackdrop(
-              title: cleanTitle,
-              posterUrl: _vod.posterUrl,
-              meta: _meta,
-              height: isWide ? 420 : 350,
-              overlay: SafeArea(
-                bottom: false,
-                child: Padding(
-                  padding: EdgeInsets.symmetric(
-                    horizontal: isWide ? 36 : 18,
-                    vertical: 16,
-                  ),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      // Back button
-                      InkWell(
-                        onTap: () => Navigator.of(context).maybePop(),
-                        borderRadius: BorderRadius.circular(24),
-                        child: Container(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 12,
-                            vertical: 8,
+    return CallbackShortcuts(
+      bindings: <ShortcutActivator, VoidCallback>{
+        const SingleActivator(LogicalKeyboardKey.escape): () {
+          Navigator.of(context).maybePop();
+        },
+      },
+      child: Focus(
+        autofocus: true,
+        child: Scaffold(
+          backgroundColor: CupoColors.canvas,
+          body: Stack(
+            children: [
+              CustomScrollView(
+                slivers: [
+                  SliverToBoxAdapter(
+                    child: CinemaBackdrop(
+                      title: cleanTitle,
+                      posterUrl: _vod.posterUrl,
+                      meta: _meta,
+                      height: isWide ? 420 : 350,
+                      overlay: SafeArea(
+                        bottom: false,
+                        child: Padding(
+                          padding: EdgeInsets.fromLTRB(
+                            isWide ? 36 : 18,
+                            68,
+                            isWide ? 36 : 18,
+                            16,
                           ),
-                          decoration: BoxDecoration(
-                            color: const Color(0x9914171F),
-                            borderRadius: BorderRadius.circular(24),
-                            border: Border.all(color: CupoColors.hairlineStrong),
-                          ),
-                          child: const Row(
-                            mainAxisSize: MainAxisSize.min,
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
                             children: [
-                              Icon(
-                                Icons.arrow_back_ios_new_rounded,
-                                size: 15,
-                                color: Colors.white,
-                              ),
-                              SizedBox(width: 6),
-                              Text(
-                                '返回',
-                                style: TextStyle(
-                                  color: Colors.white,
-                                  fontSize: 13,
-                                  fontWeight: FontWeight.w600,
+                              const Spacer(),
+                              // Title + Metadata Badges
+                              ConstrainedBox(
+                                constraints: BoxConstraints(
+                                  maxWidth: isWide ? 620 : double.infinity,
+                                ),
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    Text(
+                                      cleanTitle,
+                                      maxLines: 2,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: TextStyle(
+                                        color: CupoColors.textPrimary,
+                                        fontSize: isWide ? 34 : 24,
+                                        fontWeight: FontWeight.w800,
+                                        height: 1.15,
+                                      ),
+                                    ),
+                                    const SizedBox(height: 12),
+                                    Wrap(
+                                      spacing: 8,
+                                      runSpacing: 8,
+                                      children: [
+                                        if (parsedScore != null)
+                                          _MetaPill(
+                                            text:
+                                                '★ ${parsedScore.toStringAsFixed(1)}',
+                                            color: CupoColors.gold,
+                                            background: CupoColors.gold
+                                                .withValues(alpha: 0.16),
+                                          ),
+                                        if (effectiveYear.isNotEmpty)
+                                          _MetaPill(text: effectiveYear),
+                                        if (_vod.area.isNotEmpty)
+                                          _MetaPill(text: _vod.area),
+                                        if (_vod.typeName.isNotEmpty)
+                                          _MetaPill(text: _vod.typeName),
+                                        if (_vod.siteName.isNotEmpty)
+                                          _MetaPill(text: _vod.siteName),
+                                        if (TitleCleaner.cleanRemarks(
+                                          _vod.remarks,
+                                        ).isNotEmpty)
+                                          _MetaPill(
+                                            text: TitleCleaner.cleanRemarks(
+                                              _vod.remarks,
+                                            ),
+                                          ),
+                                      ],
+                                    ),
+                                  ],
                                 ),
                               ),
                             ],
                           ),
                         ),
                       ),
-                      const Spacer(),
-                      // Title + Metadata Badges
-                      ConstrainedBox(
-                        constraints: BoxConstraints(
-                          maxWidth: isWide ? 620 : double.infinity,
-                        ),
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            Text(
-                              cleanTitle,
-                              maxLines: 2,
-                              overflow: TextOverflow.ellipsis,
-                              style: TextStyle(
-                                color: CupoColors.textPrimary,
-                                fontSize: isWide ? 34 : 24,
-                                fontWeight: FontWeight.w800,
-                                height: 1.15,
-                              ),
-                            ),
-                            const SizedBox(height: 12),
-                            Wrap(
-                              spacing: 8,
-                              runSpacing: 8,
-                              children: [
-                                if (parsedScore != null)
-                                  _MetaPill(
-                                    text: '★ ${parsedScore.toStringAsFixed(1)}',
-                                    color: CupoColors.gold,
-                                    background:
-                                        CupoColors.gold.withValues(alpha: 0.16),
-                                  ),
-                                if (effectiveYear.isNotEmpty)
-                                  _MetaPill(text: effectiveYear),
-                                if (_vod.area.isNotEmpty)
-                                  _MetaPill(text: _vod.area),
-                                if (_vod.typeName.isNotEmpty)
-                                  _MetaPill(text: _vod.typeName),
-                                if (_vod.siteName.isNotEmpty)
-                                  _MetaPill(text: _vod.siteName),
-                                if (TitleCleaner.cleanRemarks(_vod.remarks)
-                                    .isNotEmpty)
-                                  _MetaPill(
-                                    text: TitleCleaner.cleanRemarks(
-                                      _vod.remarks,
-                                    ),
-                                  ),
-                              ],
-                            ),
-                          ],
-                        ),
-                      ),
-                    ],
+                    ),
                   ),
-                ),
-              ),
-            ),
-          ),
 
-          // Actions, Cast & Synopsis
-          SliverToBoxAdapter(
-            child: Padding(
-              padding: EdgeInsets.symmetric(horizontal: isWide ? 36 : 18),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  const SizedBox(height: 8),
-                  _buildActionBar(),
-                  if (_vod.director.isNotEmpty || _vod.actor.isNotEmpty) ...[
-                    const SizedBox(height: 18),
-                    if (_vod.director.isNotEmpty)
-                      Text(
-                        '导演：${_vod.director}',
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(
-                          color: CupoColors.textSecondary,
-                          fontSize: 13,
-                        ),
-                      ),
-                    if (_vod.actor.isNotEmpty) ...[
-                      const SizedBox(height: 4),
-                      Text(
-                        '主演：${_vod.actor}',
-                        maxLines: 2,
-                        overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(
-                          color: CupoColors.textSecondary,
-                          fontSize: 13,
-                        ),
-                      ),
-                    ],
-                  ],
-                  if (overview.isNotEmpty) ...[
-                    const SizedBox(height: 12),
-                    GestureDetector(
-                      onTap: () => setState(
-                        () => _synopsisExpanded = !_synopsisExpanded,
+                  // Actions, Cast & Synopsis
+                  SliverToBoxAdapter(
+                    child: Padding(
+                      padding: EdgeInsets.symmetric(
+                        horizontal: isWide ? 36 : 18,
                       ),
                       child: Column(
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
-                          Text(
-                            overview,
-                            maxLines: _synopsisExpanded ? 20 : 3,
-                            overflow: TextOverflow.ellipsis,
-                            style: const TextStyle(
-                              color: CupoColors.textSecondary,
-                              fontSize: 14,
-                              height: 1.6,
+                          const SizedBox(height: 8),
+                          _buildActionBar(),
+                          if (cleanDirector.isNotEmpty ||
+                              cleanActor.isNotEmpty) ...[
+                            const SizedBox(height: 18),
+                            if (cleanDirector.isNotEmpty)
+                              Text(
+                                '导演：$cleanDirector',
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(
+                                  color: CupoColors.textSecondary,
+                                  fontSize: 13,
+                                ),
+                              ),
+                            if (cleanActor.isNotEmpty) ...[
+                              const SizedBox(height: 4),
+                              Text(
+                                '主演：$cleanActor',
+                                maxLines: 2,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(
+                                  color: CupoColors.textSecondary,
+                                  fontSize: 13,
+                                ),
+                              ),
+                            ],
+                          ],
+                          if (overview.isNotEmpty) ...[
+                            const SizedBox(height: 12),
+                            GestureDetector(
+                              onTap: () => setState(
+                                () => _synopsisExpanded = !_synopsisExpanded,
+                              ),
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Text(
+                                    overview,
+                                    maxLines: _synopsisExpanded ? 20 : 3,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: const TextStyle(
+                                      color: CupoColors.textSecondary,
+                                      fontSize: 14,
+                                      height: 1.6,
+                                    ),
+                                  ),
+                                  const SizedBox(height: 4),
+                                  Text(
+                                    _synopsisExpanded ? '收起简介' : '展开完整简介',
+                                    style: const TextStyle(
+                                      color: CupoColors.textPrimary,
+                                      fontSize: 12,
+                                      fontWeight: FontWeight.w600,
+                                    ),
+                                  ),
+                                ],
+                              ),
                             ),
-                          ),
-                          const SizedBox(height: 4),
-                          Text(
-                            _synopsisExpanded ? '收起简介' : '展开完整简介',
-                            style: const TextStyle(
-                              color: CupoColors.textPrimary,
-                              fontSize: 12,
-                              fontWeight: FontWeight.w600,
-                            ),
-                          ),
+                          ],
+                          const SizedBox(height: 24),
+                          _buildRoutesAndEpisodes(activeSource, isWide),
+                          const SizedBox(height: 48),
                         ],
                       ),
                     ),
-                  ],
-                  const SizedBox(height: 24),
-                  _buildRoutesAndEpisodes(activeSource),
-                  const SizedBox(height: 48),
+                  ),
                 ],
               ),
-            ),
+
+              // Floating glass Back pill pinned at top-left regardless of scroll
+              Positioned(
+                top: 0,
+                left: 0,
+                child: SafeArea(
+                  bottom: false,
+                  child: Padding(
+                    padding: const EdgeInsets.only(top: 16, left: 20),
+                    child: ClipRRect(
+                      borderRadius: BorderRadius.circular(24),
+                      child: BackdropFilter(
+                        filter: ImageFilter.blur(sigmaX: 16, sigmaY: 16),
+                        child: Material(
+                          color: const Color(0xB814171F),
+                          shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(24),
+                            side: const BorderSide(
+                              color: CupoColors.hairlineStrong,
+                            ),
+                          ),
+                          child: InkWell(
+                            onTap: () => Navigator.of(context).maybePop(),
+                            borderRadius: BorderRadius.circular(24),
+                            child: const Padding(
+                              padding: EdgeInsets.symmetric(
+                                horizontal: 14,
+                                vertical: 9,
+                              ),
+                              child: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  Icon(
+                                    Icons.arrow_back_ios_new_rounded,
+                                    size: 15,
+                                    color: Colors.white,
+                                  ),
+                                  SizedBox(width: 6),
+                                  Text(
+                                    '返回',
+                                    style: TextStyle(
+                                      color: Colors.white,
+                                      fontSize: 13,
+                                      fontWeight: FontWeight.w600,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ],
           ),
-        ],
+        ),
       ),
     );
   }
@@ -421,7 +469,7 @@ class _DetailPageState extends State<DetailPage> {
     );
   }
 
-  Widget _buildRoutesAndEpisodes(PlaySource? activeSource) {
+  Widget _buildRoutesAndEpisodes(PlaySource? activeSource, bool isWide) {
     if (_isLoadingDetail && _vod.playSources.isEmpty) {
       return const Padding(
         padding: EdgeInsets.symmetric(vertical: 28),
@@ -601,76 +649,112 @@ class _DetailPageState extends State<DetailPage> {
         ],
 
         const SizedBox(height: 14),
-        GridView.builder(
-          shrinkWrap: true,
-          physics: const NeverScrollableScrollPhysics(),
-          gridDelegate: const SliverGridDelegateWithMaxCrossAxisExtent(
-            maxCrossAxisExtent: 170,
-            mainAxisSpacing: 10,
-            crossAxisSpacing: 10,
-            childAspectRatio: 3.1,
-          ),
-          itemCount: visible.length,
-          itemBuilder: (_, idx) {
-            final entry = visible[idx];
-            final isResumedEp = _history != null &&
-                _history!.routeIndex == _selectedRouteIndex &&
-                _history!.episodeIndex == entry.originalIndex;
-
-            return InkWell(
-              borderRadius: BorderRadius.circular(10),
-              onTap: () => _openPlayer(
-                routeIndex: _selectedRouteIndex,
-                episodeIndex: entry.originalIndex,
-                positionMs: isResumedEp ? _history!.positionMs : 0,
+        Builder(
+          builder: (_) {
+            final hasLongNames = visible.any((e) => e.ep.name.length > 16);
+            return GridView.builder(
+              shrinkWrap: true,
+              physics: const NeverScrollableScrollPhysics(),
+              gridDelegate: SliverGridDelegateWithMaxCrossAxisExtent(
+                maxCrossAxisExtent:
+                    hasLongNames ? (isWide ? 360 : 320) : 170,
+                mainAxisSpacing: 10,
+                crossAxisSpacing: 10,
+                childAspectRatio:
+                    hasLongNames ? (isWide ? 5.6 : 4.8) : 3.1,
               ),
-              child: Container(
-                padding: const EdgeInsets.symmetric(horizontal: 12),
-                decoration: BoxDecoration(
-                  color: isResumedEp
-                      ? CupoColors.red.withValues(alpha: 0.18)
-                      : CupoColors.surface,
-                  borderRadius: BorderRadius.circular(10),
-                  border: Border.all(
-                    color: isResumedEp ? CupoColors.red : CupoColors.hairline,
-                    width: isResumedEp ? 1.3 : 1.0,
-                  ),
-                ),
-                alignment: Alignment.center,
-                child: Row(
-                  mainAxisAlignment: MainAxisAlignment.center,
-                  children: [
-                    if (isResumedEp) ...[
-                      const Icon(
-                        Icons.play_arrow_rounded,
-                        size: 16,
-                        color: CupoColors.red,
-                      ),
-                      const SizedBox(width: 4),
-                    ],
-                    Flexible(
-                      child: Text(
-                        entry.ep.name,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(
+              itemCount: visible.length,
+              itemBuilder: (_, idx) {
+                final entry = visible[idx];
+                final isResumedEp = _history != null &&
+                    _history!.routeIndex == _selectedRouteIndex &&
+                    _history!.episodeIndex == entry.originalIndex;
+                final fullName = entry.ep.panFileName.isNotEmpty
+                    ? entry.ep.panFileName
+                    : entry.ep.name;
+                final displayLabel = _formatEpisodeLabel(
+                  entry.ep.name,
+                  maxLen: isWide ? 34 : 28,
+                );
+
+                return Tooltip(
+                  message: fullName,
+                  waitDuration: const Duration(milliseconds: 350),
+                  child: InkWell(
+                    borderRadius: BorderRadius.circular(10),
+                    onTap: () => _openPlayer(
+                      routeIndex: _selectedRouteIndex,
+                      episodeIndex: entry.originalIndex,
+                      positionMs: isResumedEp ? _history!.positionMs : 0,
+                    ),
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(horizontal: 12),
+                      decoration: BoxDecoration(
+                        color: isResumedEp
+                            ? CupoColors.red.withValues(alpha: 0.18)
+                            : CupoColors.surface,
+                        borderRadius: BorderRadius.circular(10),
+                        border: Border.all(
                           color: isResumedEp
-                              ? Colors.white
-                              : CupoColors.textPrimary,
-                          fontSize: 13,
-                          fontWeight:
-                              isResumedEp ? FontWeight.w700 : FontWeight.w500,
+                              ? CupoColors.red
+                              : CupoColors.hairline,
+                          width: isResumedEp ? 1.3 : 1.0,
                         ),
                       ),
+                      alignment: hasLongNames
+                          ? Alignment.centerLeft
+                          : Alignment.center,
+                      child: Row(
+                        mainAxisAlignment: hasLongNames
+                            ? MainAxisAlignment.start
+                            : MainAxisAlignment.center,
+                        children: [
+                          if (isResumedEp) ...[
+                            const Icon(
+                              Icons.play_arrow_rounded,
+                              size: 16,
+                              color: CupoColors.red,
+                            ),
+                            const SizedBox(width: 4),
+                          ],
+                          Flexible(
+                            child: Text(
+                              displayLabel,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                color: isResumedEp
+                                    ? Colors.white
+                                    : CupoColors.textPrimary,
+                                fontSize: 13,
+                                fontWeight: isResumedEp
+                                    ? FontWeight.w700
+                                    : FontWeight.w500,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
                     ),
-                  ],
-                ),
-              ),
+                  ),
+                );
+              },
             );
           },
         ),
       ],
     );
+  }
+
+  /// Preserves both leading title and trailing quality/edition tokens when
+  /// displaying long cloud-drive filenames so different 4K versions remain distinct.
+  static String _formatEpisodeLabel(String raw, {int maxLen = 32}) {
+    final s = raw.trim();
+    if (s.length <= maxLen) return s;
+    final head = (maxLen * 0.56).floor();
+    final tail = maxLen - head - 1;
+    if (head <= 4 || tail <= 4) return s;
+    return '${s.substring(0, head)}…${s.substring(s.length - tail)}';
   }
 }
 

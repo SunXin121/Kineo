@@ -230,8 +230,8 @@ class PanSiteEngine {
       year: year,
       area: area,
       score: score,
-      actor: actor,
-      director: director,
+      actor: TitleCleaner.cleanPeopleList(actor),
+      director: TitleCleaner.cleanPeopleList(director),
       content: content.replaceAll(RegExp(r'\s+'), ' ').trim(),
       playSources: playSources,
     );
