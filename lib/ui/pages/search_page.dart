@@ -244,10 +244,15 @@ class _SearchPageState extends State<SearchPage> {
 
     final viewPadding = MediaQuery.paddingOf(context);
     final hPad = isWide ? 32.0 : 16.0;
+    final showHistory = history.isNotEmpty &&
+        (_controller.text.trim().isEmpty ||
+            !(_activeKeyword.isNotEmpty &&
+                (_chunks.isNotEmpty || _isSearching)));
 
     return Padding(
       padding: EdgeInsets.only(top: viewPadding.top),
       child: CustomScrollView(
+        physics: const AlwaysScrollableScrollPhysics(),
         slivers: [
           // Collapsible header: Search bar + Pinyin suggestions + History + Status
           SliverPadding(
@@ -376,8 +381,8 @@ class _SearchPageState extends State<SearchPage> {
                     ],
                   ],
 
-                  // Search history pills
-                  if (history.isNotEmpty) ...[
+                  // Search history pills (auto-hidden when searching or showing results)
+                  if (showHistory) ...[
                     const SizedBox(height: 10),
                     Row(
                       children: [

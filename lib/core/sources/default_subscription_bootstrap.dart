@@ -30,84 +30,110 @@ class DefaultSubscriptionBootstrap {
   bool get isEnabled =>
       defaultSubUrl.trim().isNotEmpty || defaultSubB64.trim().isNotEmpty;
 
-  /// Applies the compile-time Base64 offline fallback on cold start, and on
-  /// app upgrades (when no third-party custom subscription URL is set) merges
-  /// any new or updated built-in sites/lives into local storage immediately
-  /// while preserving existing custom sites and `activeSiteKey`.
+  /// Unconditionally merges built-in [defaultSubB64] sites & lives into local
+  /// storage (both on cold start and on app upgrades), preserving user custom
+  /// sites and `activeSiteKey`. Migrates historical official `subscriptionUrl`
+  /// entries to the latest [defaultSubUrl].
   Future<bool> applyOfflineFallbackIfNeeded(SourceManager manager) async {
     final b64 = defaultSubB64.trim();
     if (b64.isEmpty) return false;
 
     final url = defaultSubUrl.trim();
-    final currentSub = manager.storage.subscriptionUrl.trim();
-    if (currentSub.isNotEmpty && currentSub != url) {
-      // User explicitly switched to their own subscription URL; respect it.
-      return false;
-    }
-
     try {
       final result = manager.subscriptionLoader.parseSubscriptionText(
         b64,
         baseUrl: url.isNotEmpty ? url : null,
       );
       if (result.sites.isEmpty) return false;
-
-      if (manager.sites.isEmpty) {
-        await manager.applySubscriptionResult(
-          result,
-          subscriptionUrl: url.isNotEmpty ? url : null,
-        );
-        return true;
-      }
-
-      final existingByKey = <String, SiteConfig>{
-        for (final s in manager.sites) s.key: s,
-      };
-      var changed = false;
-      final mergedSites = <SiteConfig>[];
-      final builtinKeys = <String>{};
-
-      for (final builtin in result.sites) {
-        builtinKeys.add(builtin.key);
-        final prev = existingByKey[builtin.key];
-        if (prev == null) {
-          changed = true;
-          mergedSites.add(builtin);
-        } else {
-          final updated = builtin.copyWith(enabled: prev.enabled);
-          if (_siteDiffers(prev, updated)) {
-            changed = true;
-          }
-          mergedSites.add(updated);
-        }
-      }
-      for (final prev in manager.sites) {
-        if (!builtinKeys.contains(prev.key)) {
-          mergedSites.add(prev);
-        }
-      }
-
-      final existingLiveUrls = {for (final l in manager.liveSources) l.url};
-      final mergedLives = List<LiveSourceConfig>.from(manager.liveSources);
-      var livesChanged = false;
-      for (final live in result.lives) {
-        if (existingLiveUrls.add(live.url)) {
-          mergedLives.add(live);
-          livesChanged = true;
-        }
-      }
-
-      if (!changed && !livesChanged) return false;
-
-      await manager.applyMergedBuiltinSubscription(
-        sites: mergedSites,
-        lives: livesChanged ? mergedLives : null,
-        subscriptionUrl: url.isNotEmpty ? url : null,
-      );
-      return true;
+      return await _mergeBuiltinSubscription(manager, result, url: url);
     } catch (_) {
       return false;
     }
+  }
+
+  /// Returns true when [currentSub] is empty or belongs to any current or
+  /// legacy official CupO-X built-in subscription URL.
+  static bool isOfficialBuiltinSubUrl(String currentSub, String targetUrl) {
+    final cur = currentSub.trim();
+    if (cur.isEmpty) return true;
+    final target = targetUrl.trim();
+    if (target.isNotEmpty && cur == target) return true;
+    final lower = cur.toLowerCase();
+    if (lower.contains('cupo_x_sources')) return true;
+    if (lower.contains('gist.githubusercontent.com/kbykb')) return true;
+    final gistIdMatch = RegExp(r'[a-f0-9]{20,}').firstMatch(target.toLowerCase());
+    if (gistIdMatch != null && lower.contains(gistIdMatch.group(0)!)) {
+      return true;
+    }
+    return false;
+  }
+
+  Future<bool> _mergeBuiltinSubscription(
+    SourceManager manager,
+    SubscriptionImportResult result, {
+    required String url,
+  }) async {
+    final currentSub = manager.storage.subscriptionUrl.trim();
+    final shouldMigrateUrl =
+        url.isNotEmpty && isOfficialBuiltinSubUrl(currentSub, url) && currentSub != url;
+
+    if (manager.sites.isEmpty) {
+      await manager.applySubscriptionResult(
+        result,
+        subscriptionUrl: shouldMigrateUrl || currentSub.isEmpty ? url : null,
+      );
+      return true;
+    }
+
+    final existingByKey = <String, SiteConfig>{
+      for (final s in manager.sites) s.key: s,
+    };
+    var changed = false;
+    final mergedSites = <SiteConfig>[];
+    final builtinKeys = <String>{};
+
+    for (final builtin in result.sites) {
+      builtinKeys.add(builtin.key);
+      final prev = existingByKey[builtin.key];
+      if (prev == null) {
+        changed = true;
+        final isWogg = SourceManager.isWoggPrioritySite(
+          siteName: builtin.name,
+          siteKey: builtin.key,
+        );
+        mergedSites.add(isWogg ? builtin.copyWith(enabled: true) : builtin);
+      } else {
+        final updated = builtin.copyWith(enabled: prev.enabled);
+        if (_siteDiffers(prev, updated)) {
+          changed = true;
+        }
+        mergedSites.add(updated);
+      }
+    }
+    for (final prev in manager.sites) {
+      if (!builtinKeys.contains(prev.key)) {
+        mergedSites.add(prev);
+      }
+    }
+
+    final existingLiveUrls = {for (final l in manager.liveSources) l.url};
+    final mergedLives = List<LiveSourceConfig>.from(manager.liveSources);
+    var livesChanged = false;
+    for (final live in result.lives) {
+      if (existingLiveUrls.add(live.url)) {
+        mergedLives.add(live);
+        livesChanged = true;
+      }
+    }
+
+    if (!changed && !livesChanged && !shouldMigrateUrl) return false;
+
+    await manager.applyMergedBuiltinSubscription(
+      sites: mergedSites,
+      lives: livesChanged ? mergedLives : null,
+      subscriptionUrl: shouldMigrateUrl ? url : null,
+    );
+    return true;
   }
 
   static bool _siteDiffers(SiteConfig a, SiteConfig b) {
@@ -122,8 +148,8 @@ class DefaultSubscriptionBootstrap {
   }
 
   /// Silently refreshes sites & live sources from [defaultSubUrl] in the
-  /// background when the user has not replaced it with a custom subscription URL.
-  /// Never clears local sites on network failure or empty remote results.
+  /// background via incremental merge when the user has not replaced it with
+  /// a third-party custom subscription URL.
   Future<bool> refreshRemoteSilently(
     SourceManager manager, {
     Future<SubscriptionImportResult> Function(String url)? remoteFetcher,
@@ -132,8 +158,8 @@ class DefaultSubscriptionBootstrap {
     if (url.isEmpty) return false;
 
     final currentSub = manager.storage.subscriptionUrl.trim();
-    if (currentSub.isNotEmpty && currentSub != url) {
-      // User explicitly switched to their own subscription URL; respect it.
+    if (!isOfficialBuiltinSubUrl(currentSub, url)) {
+      // User explicitly switched to a third-party custom subscription URL.
       return false;
     }
 
@@ -143,8 +169,7 @@ class DefaultSubscriptionBootstrap {
       if (result.sites.isEmpty) {
         return false;
       }
-      await manager.applySubscriptionResult(result, subscriptionUrl: url);
-      return true;
+      return await _mergeBuiltinSubscription(manager, result, url: url);
     } catch (_) {
       return false;
     }

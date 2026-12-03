@@ -5,6 +5,7 @@ import '../cloud/local_stream_proxy.dart';
 import '../cloud/pan_resolver.dart';
 import '../models/site_config.dart';
 import '../models/vod_item.dart';
+import '../utils/doh_resolver.dart';
 import '../utils/http_client.dart';
 import '../utils/title_cleaner.dart';
 
@@ -36,11 +37,24 @@ class PanSiteEngine {
 
   final HttpClient _http;
 
+  Future<String> _fetchHtml(String url, SiteConfig site) async {
+    final headers = <String, String>{
+      'Referer': site.apiUrl,
+      'User-Agent': DohResolver.compatUserAgent,
+    };
+    final html = await _http.getTextWithDohBypass(url, headers: headers);
+    if (html.trim().length < 200) {
+      return _http.getTextWithDohBypass(
+        url,
+        headers: headers,
+        forceBypass: true,
+      );
+    }
+    return html;
+  }
+
   Future<HomePageData> fetchHome(SiteConfig site) async {
-    final html = await _http.getTextWithDohBypass(
-      site.apiUrl,
-      headers: {'Referer': site.apiUrl},
-    );
+    final html = await _fetchHtml(site.apiUrl, site);
     final data = parseHomeHtml(html, site);
     final proxied = await _maybeProxyItems(data.items, site);
     return HomePageData(categories: data.categories, items: proxied);
@@ -61,10 +75,7 @@ class PanSiteEngine {
 
     for (final url in candidates) {
       try {
-        final html = await _http.getTextWithDohBypass(
-          url,
-          headers: {'Referer': site.apiUrl},
-        );
+        final html = await _fetchHtml(url, site);
         final items = parseCardListHtml(html, site);
         if (items.isNotEmpty) return await _maybeProxyItems(items, site);
       } catch (_) {
@@ -94,10 +105,7 @@ class PanSiteEngine {
 
     for (final url in candidates) {
       try {
-        final html = await _http.getTextWithDohBypass(
-          url,
-          headers: {'Referer': site.apiUrl},
-        );
+        final html = await _fetchHtml(url, site);
         final items = parseSearchHtml(html, site);
         if (items.isNotEmpty) return await _maybeProxyItems(items, site);
       } catch (_) {
@@ -109,10 +117,7 @@ class PanSiteEngine {
 
   Future<VodItem?> fetchDetail(SiteConfig site, String vodIdOrPath) async {
     final detailUrl = _buildDetailUrl(site.apiUrl, vodIdOrPath);
-    final html = await _http.getTextWithDohBypass(
-      detailUrl,
-      headers: {'Referer': site.apiUrl},
-    );
+    final html = await _fetchHtml(detailUrl, site);
     final item = parseDetailHtml(html, site, vodIdOrPath);
     return _maybeProxySingleItem(item, site);
   }

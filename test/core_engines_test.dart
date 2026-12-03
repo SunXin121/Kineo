@@ -834,9 +834,12 @@ CCTV-1,https://live.example.net/c1_a.m3u8
       );
       expect(manager.sites.map((s) => s.key).toList(), ['user_own']);
 
-      // 3. Subsequent launches must NOT overwrite user's sites (neither offline nor remote).
-      final appliedSecond = await bootstrap.applyOfflineFallbackIfNeeded(manager);
-      expect(appliedSecond, isFalse);
+      // 3. Subsequent launches incrementally merge built-in sites without
+      // overwriting user's custom site or third-party subscriptionUrl, and
+      // remote silent refresh respects third-party URLs.
+      await bootstrap.applyOfflineFallbackIfNeeded(manager);
+      expect(manager.sites.map((s) => s.key), contains('user_own'));
+      expect(storage.subscriptionUrl, 'https://user.example.com/my.json');
 
       final refreshedRemote = await bootstrap.refreshRemoteSilently(
         manager,
@@ -852,7 +855,8 @@ CCTV-1,https://live.example.net/c1_a.m3u8
         ),
       );
       expect(refreshedRemote, isFalse);
-      expect(manager.sites.map((s) => s.key).toList(), ['user_own']);
+      expect(manager.sites.map((s) => s.key), contains('user_own'));
+      expect(manager.sites.map((s) => s.key), isNot(contains('should_not_apply')));
     });
 
     test('remote silent refresh failure or empty result preserves existing local sites', () async {
@@ -1039,6 +1043,80 @@ CCTV-1,https://live.example.net/c1_a.m3u8
 
       // Second boot with same built-in list is an idempotent no-op.
       expect(await bootstrap.applyOfflineFallbackIfNeeded(manager), isFalse);
+    });
+
+    test('migrates legacy cupo_x_sources subscriptionUrl, enables wogg_4k, and preserves it on stale remote', () async {
+      SharedPreferences.setMockInitialValues({});
+      final tempDir = Directory.systemTemp.createTempSync('cupox_boot_legacy_');
+      addTearDown(() => tempDir.deleteSync(recursive: true));
+
+      final storage = StorageService(supportDirectory: tempDir);
+      await storage.init();
+      await storage.setSubscriptionUrl(
+        'https://legacy-host.example.net/dl/9f4a7c2e8b1d6053a4e91c7b2d80f5e3/cupo_x_sources.json',
+      );
+      final oldTwelve = List<SiteConfig>.generate(
+        12,
+        (i) => SiteConfig(
+          key: 'legacy_$i',
+          name: '老站$i',
+          type: i < 7 ? SiteType.cmsJson : SiteType.panHtml,
+          apiUrl: 'https://legacy$i.example.com/api',
+          order: i,
+        ),
+      );
+      await storage.saveSites(oldTwelve);
+
+      final manager = SourceManager(storage: storage);
+      await manager.init();
+
+      const newSubUrl =
+          'https://cdn-proxy.example.org/https://gist.githubusercontent.com/kbykb/demo123/raw/cupo_x_sources_online.json';
+      final newPayload = jsonEncode({
+        'sites': [
+          for (final s in oldTwelve)
+            {
+              'key': s.key,
+              'name': s.name,
+              'type': s.type == SiteType.cmsJson ? 1 : 'pan_html',
+              'api': s.apiUrl,
+            },
+          {
+            'key': 'wogg_4k',
+            'name': '玩偶哥哥 4K',
+            'type': 'pan_html',
+            'api': 'http://pan-demo.example.com',
+            'enabled': false,
+          },
+        ],
+      });
+      final bootstrap = DefaultSubscriptionBootstrap(
+        defaultSubUrl: newSubUrl,
+        defaultSubB64: base64Encode(utf8.encode(newPayload)),
+      );
+
+      final merged = await bootstrap.applyOfflineFallbackIfNeeded(manager);
+      expect(merged, isTrue);
+      expect(storage.subscriptionUrl, newSubUrl);
+      final wogg = manager.sites.firstWhere((s) => s.key == 'wogg_4k');
+      expect(wogg.enabled, isTrue);
+
+      // Even if remote CDN returns stale 12-site list without wogg_4k, incremental merge keeps wogg_4k.
+      await bootstrap.refreshRemoteSilently(
+        manager,
+        remoteFetcher: (_) async => SubscriptionImportResult(sites: oldTwelve),
+      );
+      expect(manager.sites.any((s) => s.key == 'wogg_4k'), isTrue);
+
+      // Search ordering places wogg_4k #1 regardless of Cloud Drive binding.
+      final sorted = SourceManager.sortSearchChunks(
+        [
+          const SearchChunk(siteKey: 'legacy_0', siteName: '老站0', isPanSite: false),
+          const SearchChunk(siteKey: 'wogg_4k', siteName: '玩偶哥哥 4K', isPanSite: true),
+        ],
+        panFirst: false,
+      );
+      expect(sorted.first.siteKey, 'wogg_4k');
     });
   });
 
@@ -1749,11 +1827,15 @@ CCTV-1,https://live.example.net/c1_a.m3u8
     test('detects Clash Fake-IP 198.18.0.0/15, public IPv4, DoH JSON, and WAF blocks', () {
       expect(DohResolver.isFakeIp('198.18.0.1'), isTrue);
       expect(DohResolver.isFakeIp('198.19.255.254'), isTrue);
+      expect(DohResolver.isFakeIp('240.0.0.12'), isTrue);
+      expect(DohResolver.isFakeIp('100.64.0.5'), isTrue);
       expect(DohResolver.isFakeIp('43.174.241.53'), isFalse);
       expect(DohResolver.isFakeIp('192.168.1.1'), isFalse);
 
       expect(DohResolver.isPublicIpv4('43.174.241.53'), isTrue);
       expect(DohResolver.isPublicIpv4('198.18.0.10'), isFalse);
+      expect(DohResolver.isPublicIpv4('240.0.0.12'), isFalse);
+      expect(DohResolver.isPublicIpv4('100.64.0.5'), isFalse);
       expect(DohResolver.isPublicIpv4('127.0.0.1'), isFalse);
       expect(DohResolver.isPublicIpv4('10.0.0.1'), isFalse);
       expect(DohResolver.isPublicIpv4('192.168.1.5'), isFalse);
@@ -1771,6 +1853,8 @@ CCTV-1,https://live.example.net/c1_a.m3u8
       expect(parsedIps, ['43.174.241.53', '43.174.240.230']);
 
       expect(DohResolver.isBlockedResponse(statusCode: 567), isTrue);
+      expect(DohResolver.isBlockedResponse(statusCode: 404, body: 'Not Found'), isTrue);
+      expect(DohResolver.isBlockedResponse(statusCode: 502, body: 'Bad Gateway'), isTrue);
       expect(
         DohResolver.isBlockedResponse(
           statusCode: 404,
@@ -1864,6 +1948,115 @@ CCTV-1,https://live.example.net/c1_a.m3u8
       expect(dohCalls, 1);
       expect(requestedUrls.length - countBeforeSecond, 1);
       expect(requestedUrls.last, startsWith('http://43.174.241.53/vodtype/1.html'));
+
+      // Direct non-Fake-IP path retries compatUserAgent immediately on 567 block without DoH.
+      var directDohCalls = 0;
+      final directUaHistory = <String>[];
+      final directOnlyDio = Dio()
+        ..httpClientAdapter = _MockDohAdapter((options) async {
+          final ua = (options.headers['User-Agent'] ?? '').toString();
+          directUaHistory.add(ua);
+          if (!ua.contains('AppleWebKlt')) {
+            return ResponseBody.fromString('<html>567</html>', 567);
+          }
+          return ResponseBody.fromString('<html>direct-ok</html>', 200);
+        });
+      final directDohDio = Dio()
+        ..httpClientAdapter = _MockDohAdapter((_) async {
+          directDohCalls++;
+          return ResponseBody.fromString('{}', 200);
+        });
+      final directResolver = DohResolver(
+        directDio: directOnlyDio,
+        dohDio: directDohDio,
+        lookupHost: (_) async => [InternetAddress('43.174.241.53')],
+      );
+      expect(
+        await directResolver.getTextWithBypass('http://direct-waf.example.com/'),
+        '<html>direct-ok</html>',
+      );
+      expect(directDohCalls, 0);
+      expect(directUaHistory, hasLength(2));
+      expect(directUaHistory.last, contains('AppleWebKlt'));
+    });
+
+    test('PanSiteEngine + DohResolver search recovers from plain 404 on drifted Wi-Fi DNS and Fake-IP for 童话继姐妹', () async {
+      const sampleResultHtml = '''
+      <html><head><title>童话继姐妹</title></head><body>
+      <div class="module-search-item">
+        <div class="video-cover"><div class="module-item-pic"><img data-src="https://img1.doubanio.com/p1.jpg" alt="童话继姐妹" /></div></div>
+        <div class="video-info"><div class="video-info-header">
+          <a class="video-serial" href="/voddetail/136777.html">4K</a>
+          <h3><a href="/voddetail/136777.html">童话继姐妹</a></h3>
+        </div></div>
+      </div>
+      </body></html>
+      ''';
+
+      for (final isHijacked in [false, true]) {
+        final dohDio = Dio()
+          ..httpClientAdapter = _MockDohAdapter((_) async {
+            return ResponseBody.fromString(
+              jsonEncode({
+                'Status': 0,
+                'Answer': [
+                  {'type': 1, 'data': '43.174.241.10'},
+                  {'type': 1, 'data': '43.174.241.53'},
+                ],
+              }),
+              200,
+            );
+          });
+
+        final directDio = Dio()
+          ..httpClientAdapter = _MockDohAdapter((options) async {
+            final url = options.uri.toString();
+            // Pure Wi-Fi DNS drifted node returns plain 404 (must NOT be cached!)
+            if (url.startsWith('http://pan-demo.example.com/')) {
+              return ResponseBody.fromString('<html>404 Not Found</html>', 404);
+            }
+            // DoH IP #1 returns 502, IP #2 succeeds with AppleWebKlt UA!
+            if (url.startsWith('http://43.174.241.10/')) {
+              return ResponseBody.fromString('Bad Gateway', 502);
+            }
+            if (url.startsWith('http://43.174.241.53/')) {
+              expect(
+                (options.headers['User-Agent'] ?? '').toString(),
+                contains('AppleWebKlt'),
+              );
+              return ResponseBody.fromString(
+                sampleResultHtml,
+                200,
+                headers: {
+                  Headers.contentTypeHeader: ['text/html; charset=utf-8'],
+                },
+              );
+            }
+            return ResponseBody.fromString('unexpected', 500);
+          });
+
+        final resolver = DohResolver(
+          directDio: directDio,
+          dohDio: dohDio,
+          lookupHost: (_) async => [
+            InternetAddress(isHijacked ? '198.18.0.19' : '1.2.3.4'),
+          ],
+        );
+        final httpClient = cupo_http.HttpClient(dohResolver: resolver);
+        final engine = PanSiteEngine(httpClient: httpClient);
+        const woggSite = SiteConfig(
+          key: 'wogg_4k',
+          name: '玩偶哥哥 4K',
+          type: SiteType.panHtml,
+          apiUrl: 'http://pan-demo.example.com',
+        );
+
+        final hits = await engine.search(woggSite, '童话继姐妹');
+        expect(hits, hasLength(1));
+        expect(hits.first.title, '童话继姐妹');
+        expect(hits.first.id, '/voddetail/136777.html');
+        expect(resolver.isHostBypassed('pan-demo.example.com'), isTrue);
+      }
     });
 
     test('PanSiteEngine unwraps /db.php?url= posters, parses .module-search-item and clean synopsis', () {

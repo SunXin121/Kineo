@@ -150,7 +150,7 @@ void main() {
     expect(find.text('TV / 快捷操作'), findsOneWidget);
     expect(find.text('站源与订阅'), findsOneWidget);
     expect(find.text('夸克 / UC 4K 原画绑定'), findsOneWidget);
-    expect(find.text('CupO-X v1.0.7 · 跨平台原生 4K 影院'), findsOneWidget);
+    expect(find.text('CupO-X v1.0.8 · 跨平台原生 4K 影院'), findsOneWidget);
   });
 
   testWidgets('CupoXApp renders mobile bottom bar on narrow screen',
@@ -755,6 +755,8 @@ void main() {
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 100));
 
+    // Search history header stays auto-collapsed while showing active results.
+    expect(find.text('历史搜索'), findsNothing);
     expect(find.byType(CustomScrollView), findsOneWidget);
     expect(find.byKey(const ValueKey('search_site_wogg_4k')), findsOneWidget);
     expect(find.byKey(const ValueKey('search_site_cms_fast')), findsOneWidget);

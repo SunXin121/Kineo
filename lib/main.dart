@@ -7,6 +7,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:media_kit/media_kit.dart';
 import 'package:window_manager/window_manager.dart';
 
+import 'core/cloud/local_stream_proxy.dart';
 import 'core/cloud/pan_resolver.dart';
 import 'core/metadata/media_meta_service.dart';
 import 'core/sources/default_subscription_bootstrap.dart';
@@ -39,7 +40,11 @@ Future<void> main() async {
     storage: storage,
     httpClient: httpClient,
   );
-  final panResolver = PanResolver(storage: storage);
+  final streamProxy = LocalStreamProxy(dohResolver: httpClient.dohResolver);
+  final panResolver = PanResolver(
+    storage: storage,
+    streamProxy: streamProxy,
+  );
   final sourceManager = SourceManager(
     storage: storage,
     httpClient: httpClient,

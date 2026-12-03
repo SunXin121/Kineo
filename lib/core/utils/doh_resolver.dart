@@ -84,7 +84,7 @@ class DohResolver {
       '(KHTML, like Gecko) Chrome/135.0.0.0 Safari/537.36';
 
   static const Duration cacheTtl = Duration(minutes: 10);
-  static const int maxIpsToTry = 3;
+  static const int maxIpsToTry = 4;
 
   final Dio _directDio;
   final Dio _dohDio;
@@ -94,7 +94,10 @@ class DohResolver {
   final Map<String, _DohCacheEntry> _ipCache = {};
   final Map<String, _WorkingBypassProfile> _workingProfiles = {};
 
-  /// Returns true when [ip] falls inside Clash/TUN Fake-IP CIDR `198.18.0.0/15`.
+  /// Returns true when [ip] falls inside common VPN/TUN Fake-IP CIDRs:
+  /// - `198.18.0.0/15` (Clash / Mihomo)
+  /// - `240.0.0.0/4` (Shadowrocket / Surge / Loon / Quantumult X)
+  /// - `100.64.0.0/10` (CGNAT / VPN TUN)
   static bool isFakeIp(String ip) {
     final parts = ip.trim().split('.');
     if (parts.length != 4) return false;
@@ -103,12 +106,17 @@ class DohResolver {
     final b2 = int.tryParse(parts[2]);
     final b3 = int.tryParse(parts[3]);
     if (b0 == null || b1 == null || b2 == null || b3 == null) return false;
-    if (b2 < 0 || b2 > 255 || b3 < 0 || b3 > 255) return false;
-    return b0 == 198 && (b1 == 18 || b1 == 19);
+    if (b0 < 0 || b0 > 255 || b1 < 0 || b1 > 255 || b2 < 0 || b2 > 255 || b3 < 0 || b3 > 255) {
+      return false;
+    }
+    if (b0 == 198 && (b1 == 18 || b1 == 19)) return true;
+    if (b0 >= 240) return true;
+    if (b0 == 100 && b1 >= 64 && b1 <= 127) return true;
+    return false;
   }
 
   /// Returns true for valid, globally routable IPv4 literals (rejecting
-  /// Fake-IP, RFC1918 private, loopback, and link-local addresses).
+  /// Fake-IP, CGNAT, RFC1918 private, loopback, and link-local addresses).
   static bool isPublicIpv4(String ip) {
     final parts = ip.trim().split('.');
     if (parts.length != 4) return false;
@@ -121,6 +129,7 @@ class DohResolver {
     final a = octets[0];
     final b = octets[1];
     if (a == 0 || a == 10 || a == 127) return false;
+    if (a == 100 && b >= 64 && b <= 127) return false;
     if (a == 169 && b == 254) return false;
     if (a == 172 && b >= 16 && b <= 31) return false;
     if (a == 192 && b == 168) return false;
@@ -150,11 +159,14 @@ class DohResolver {
     return ips;
   }
 
-  /// Detects EdgeOne WAF `567`, Tencent `404 MCP_VCLOUD_LIVE`, or `403` blocks.
+  /// Detects any HTTP error/WAF status (`< 200` or `>= 400`, including
+  /// `404`, `500`, `502`, `567`, `403`) as well as EdgeOne / `MCP_VCLOUD_LIVE`
+  /// challenge bodies so invalid responses are never cached or returned.
   static bool isBlockedResponse({int? statusCode, String? body}) {
-    if (statusCode == 567 || statusCode == 403) return true;
+    if (statusCode == null || statusCode < 200 || statusCode >= 400) {
+      return true;
+    }
     final text = body ?? '';
-    if (statusCode == 404 && text.contains('MCP_VCLOUD_LIVE')) return true;
     if (text.contains('MCP_VCLOUD_LIVE')) return true;
     if (text.contains('TencentEdgeOne')) return true;
     if (text.contains('EdgeOne') && text.contains('567')) return true;
@@ -351,12 +363,32 @@ class DohResolver {
           headers: callerHeaders,
           receiveTimeout: receiveTimeout,
         );
+      } on _DohBlockedException catch (e) {
+        directError = e;
+        // Immediately retry direct domain once with compatUserAgent before
+        // rotating DoH IPs (handles direct CN connections hitting WAF UA block).
+        final callerUa = (callerHeaders['User-Agent'] ?? '').trim();
+        if (callerUa != compatUserAgent) {
+          try {
+            return await _executeDirect<T>(
+              url,
+              responseType: responseType,
+              headers: {
+                ...callerHeaders,
+                'User-Agent': compatUserAgent,
+              },
+              receiveTimeout: receiveTimeout,
+            );
+          } catch (e2) {
+            directError = e2;
+          }
+        }
       } catch (e) {
         directError = e;
       }
     }
 
-    // 3. DoH IP resolution + rotation (up to 3 IPs), with WAF UA fallback.
+    // 3. DoH IP resolution + rotation (up to 3 IPs), prioritizing compatUserAgent.
     var ips = await resolveA(uri.host);
     if (ips.isEmpty) {
       ips = await resolveA(uri.host, forceRefresh: true);
@@ -371,14 +403,15 @@ class DohResolver {
 
     Object? lastError = directError;
     final limit = min(ips.length, maxIpsToTry);
+    final callerUa = (callerHeaders['User-Agent'] ?? '').trim();
     for (var i = 0; i < limit; i++) {
       final ip = ips[i];
       final uaCandidates = <String>[
-        if ((callerHeaders['User-Agent'] ?? '').trim().isNotEmpty)
-          callerHeaders['User-Agent']!.trim()
-        else
-          defaultUserAgent,
         compatUserAgent,
+        if (callerUa.isNotEmpty && callerUa != compatUserAgent)
+          callerUa
+        else if (callerUa.isEmpty)
+          defaultUserAgent,
       ];
 
       for (final ua in uaCandidates) {
