@@ -1,0 +1,479 @@
+import 'dart:async';
+
+import 'package:flutter/foundation.dart';
+
+import '../cloud/pan_resolver.dart';
+import '../metadata/media_meta_service.dart';
+import '../models/live_models.dart';
+import '../models/playback_models.dart';
+import '../models/site_config.dart';
+import '../models/vod_item.dart';
+import '../storage/storage_service.dart';
+import '../utils/http_client.dart';
+import '../utils/title_cleaner.dart';
+import 'cms_source_engine.dart';
+import 'live_engine.dart';
+import 'pan_site_engine.dart';
+import 'subscription_loader.dart';
+
+/// Unified application controller (`ChangeNotifier`) coordinating subscriptions,
+/// instant 0.1s Stale-While-Revalidate home snapshots, category paging, detail
+/// loading with automatic cloud share expansion, live TV playlists, and
+/// concurrent multi-site aggregate search (always ranking pan/wogg sites first).
+class SourceManager extends ChangeNotifier {
+  SourceManager({
+    required this.storage,
+    HttpClient? httpClient,
+    CmsSourceEngine? cmsEngine,
+    PanSiteEngine? panSiteEngine,
+    PanResolver? panResolver,
+    SubscriptionLoader? subscriptionLoader,
+    LiveEngine? liveEngine,
+    MediaMetaService? mediaMetaService,
+  }) : _http = httpClient ?? HttpClient() {
+    _cmsEngine = cmsEngine ?? CmsSourceEngine(httpClient: _http);
+    _panSiteEngine = panSiteEngine ?? PanSiteEngine(httpClient: _http);
+    _panResolver = panResolver ?? PanResolver(storage: storage);
+    _subscriptionLoader =
+        subscriptionLoader ?? SubscriptionLoader(httpClient: _http);
+    _liveEngine = liveEngine ?? LiveEngine(httpClient: _http);
+    _mediaMetaService = mediaMetaService ??
+        MediaMetaService(storage: storage, httpClient: _http);
+  }
+
+  final StorageService storage;
+  final HttpClient _http;
+  late final CmsSourceEngine _cmsEngine;
+  late final PanSiteEngine _panSiteEngine;
+  late final PanResolver _panResolver;
+  late final SubscriptionLoader _subscriptionLoader;
+  late final LiveEngine _liveEngine;
+  late final MediaMetaService _mediaMetaService;
+
+  List<SiteConfig> _sites = const [];
+  List<LiveSourceConfig> _liveSources = const [];
+  String _activeSiteKey = '';
+  HomePageData _homeData = const HomePageData();
+  bool _isLoadingHome = false;
+  String _homeError = '';
+  bool _initialized = false;
+
+  PanResolver get panResolver => _panResolver;
+  LiveEngine get liveEngine => _liveEngine;
+  MediaMetaService get mediaMetaService => _mediaMetaService;
+  SubscriptionLoader get subscriptionLoader => _subscriptionLoader;
+
+  List<SiteConfig> get sites => List<SiteConfig>.unmodifiable(_sites);
+  List<LiveSourceConfig> get liveSources =>
+      List<LiveSourceConfig>.unmodifiable(_liveSources);
+  String get activeSiteKey => _activeSiteKey;
+  HomePageData get homeData => _homeData;
+  bool get isLoadingHome => _isLoadingHome;
+  String get homeError => _homeError;
+  bool get isInitialized => _initialized;
+
+  SiteConfig? get activeSite {
+    if (_sites.isEmpty) return null;
+    for (final s in _sites) {
+      if (s.key == _activeSiteKey && s.enabled) return s;
+    }
+    for (final s in _sites) {
+      if (s.enabled) return s;
+    }
+    return _sites.first;
+  }
+
+  /// Initializes storage, restores persisted sites, and synchronously loads
+  /// the cached home snapshot for instant 0.1s SWR startup.
+  Future<void> init() async {
+    if (!storage.isInitialized) {
+      await storage.init();
+    }
+    _sites = _sortSitesPanFirst(storage.getSites());
+    _liveSources = storage.getLiveSources();
+    _activeSiteKey = storage.activeSiteKey;
+    if (_activeSiteKey.isEmpty && _sites.isNotEmpty) {
+      _activeSiteKey = _sites.first.key;
+    }
+
+    final current = activeSite;
+    if (current != null) {
+      final cached = await storage.readHomeSnapshot(current.key);
+      if (cached != null && !cached.isEmpty) {
+        _homeData = cached;
+      }
+    }
+
+    _initialized = true;
+    notifyListeners();
+  }
+
+  /// Imports a remote subscription / single CMS / Pan HTML URL, persists sites
+  /// and live sources, and activates the top-priority site.
+  Future<SubscriptionImportResult> importSubscription(String url) async {
+    final result = await _subscriptionLoader.loadFromUrl(url);
+    await _applyImportResult(result, subscriptionUrl: url);
+    return result;
+  }
+
+  /// Imports from raw JSON subscription text directly.
+  Future<SubscriptionImportResult> importSubscriptionText(
+    String rawText, {
+    String? baseUrl,
+  }) async {
+    final result =
+        _subscriptionLoader.parseSubscriptionText(rawText, baseUrl: baseUrl);
+    await _applyImportResult(result, subscriptionUrl: baseUrl);
+    return result;
+  }
+
+  /// Applies a pre-parsed [SubscriptionImportResult] cleanly without clearing
+  /// existing local sites if [result.sites] is empty.
+  Future<void> applySubscriptionResult(
+    SubscriptionImportResult result, {
+    String? subscriptionUrl,
+  }) =>
+      _applyImportResult(result, subscriptionUrl: subscriptionUrl);
+
+  /// Adds or replaces a single custom site manually.
+  Future<void> addCustomSite(SiteConfig site) async {
+    final updated = List<SiteConfig>.from(_sites)
+      ..removeWhere((s) => s.key == site.key);
+    updated.insert(0, site);
+    _sites = _sortSitesPanFirst(updated);
+    await storage.saveSites(_sites);
+    if (_activeSiteKey.isEmpty) {
+      _activeSiteKey = site.key;
+      await storage.setActiveSiteKey(_activeSiteKey);
+    }
+    notifyListeners();
+  }
+
+  Future<void> addCustomLiveSource(LiveSourceConfig source) async {
+    final updated = List<LiveSourceConfig>.from(_liveSources)
+      ..removeWhere((l) => l.url == source.url);
+    updated.add(source);
+    _liveSources = updated;
+    await storage.saveLiveSources(_liveSources);
+    notifyListeners();
+  }
+
+  Future<void> removeSite(String siteKey) async {
+    final updated = List<SiteConfig>.from(_sites)
+      ..removeWhere((s) => s.key == siteKey);
+    _sites = updated;
+    await storage.saveSites(_sites);
+    if (_activeSiteKey == siteKey) {
+      _activeSiteKey = _sites.isNotEmpty ? _sites.first.key : '';
+      await storage.setActiveSiteKey(_activeSiteKey);
+      _homeData = _activeSiteKey.isNotEmpty
+          ? (await storage.readHomeSnapshot(_activeSiteKey) ??
+              const HomePageData())
+          : const HomePageData();
+    }
+    notifyListeners();
+  }
+
+  Future<void> removeLiveSource(String url) async {
+    final updated = List<LiveSourceConfig>.from(_liveSources)
+      ..removeWhere((l) => l.url == url);
+    _liveSources = updated;
+    await storage.saveLiveSources(_liveSources);
+    notifyListeners();
+  }
+
+  /// Convenience alias for [aggregateSearch].
+  Stream<SearchChunk> searchStream(
+    String keyword, {
+    int concurrency = 4,
+    List<SiteConfig>? sitesOverride,
+  }) =>
+      aggregateSearch(
+        keyword,
+        concurrency: concurrency,
+        sitesOverride: sitesOverride,
+      );
+
+  Future<void> setActiveSite(String siteKey, {bool refreshHome = true}) async {
+    if (siteKey == _activeSiteKey && !_homeData.isEmpty && !refreshHome) return;
+    _activeSiteKey = siteKey;
+    await storage.setActiveSiteKey(siteKey);
+
+    final cached = await storage.readHomeSnapshot(siteKey);
+    _homeData = cached ?? const HomePageData();
+    _homeError = '';
+    notifyListeners();
+
+    if (refreshHome) {
+      await loadHome(forceRefresh: true);
+    }
+  }
+
+  /// Stale-While-Revalidate home loader: immediately surfaces cached snapshot,
+  /// then asynchronously fetches fresh catalog data and updates the snapshot.
+  Future<HomePageData> loadHome({bool forceRefresh = false}) async {
+    final site = activeSite;
+    if (site == null) {
+      _homeData = const HomePageData();
+      _homeError = '';
+      notifyListeners();
+      return _homeData;
+    }
+
+    if (!forceRefresh && _homeData.isEmpty) {
+      final cached = await storage.readHomeSnapshot(site.key);
+      if (cached != null && !cached.isEmpty) {
+        _homeData = cached;
+        notifyListeners();
+      }
+    }
+
+    _isLoadingHome = true;
+    _homeError = '';
+    notifyListeners();
+
+    try {
+      final fresh = site.type == SiteType.panHtml
+          ? await _panSiteEngine.fetchHome(site)
+          : await _cmsEngine.fetchHome(site);
+      if (!fresh.isEmpty) {
+        _homeData = fresh;
+        await storage.writeHomeSnapshot(site.key, fresh);
+      }
+      return _homeData;
+    } catch (e) {
+      _homeError = '加载站源「${site.name}」首页失败: $e';
+      return _homeData;
+    } finally {
+      _isLoadingHome = false;
+      notifyListeners();
+    }
+  }
+
+  Future<List<VodItem>> loadCategory(
+    String typeId, {
+    int page = 1,
+    SiteConfig? siteOverride,
+  }) async {
+    final site = siteOverride ?? activeSite;
+    if (site == null) return const [];
+    if (site.type == SiteType.panHtml) {
+      return _panSiteEngine.fetchCategory(site, typeId, page: page);
+    }
+    return _cmsEngine.fetchCategory(site, typeId, page: page);
+  }
+
+  /// Fetches complete detail info for [item]. When [expandPanShares] is true,
+  /// any unexpanded Quark / UC share link episode is automatically expanded
+  /// into its full sorted episode list.
+  Future<VodItem> loadDetail(
+    VodItem item, {
+    bool expandPanShares = true,
+  }) async {
+    final site = _findSiteByKey(item.siteKey);
+    VodItem detailed = item;
+    if (site != null) {
+      final fetched = site.type == SiteType.panHtml
+          ? await _panSiteEngine.fetchDetail(site, item.id)
+          : await _cmsEngine.fetchDetail(site, item.id);
+      if (fetched != null) {
+        detailed = fetched.copyWith(
+          posterUrl:
+              fetched.posterUrl.isNotEmpty ? fetched.posterUrl : item.posterUrl,
+          remarks: fetched.remarks.isNotEmpty ? fetched.remarks : item.remarks,
+        );
+      }
+    }
+
+    if (!expandPanShares || detailed.playSources.isEmpty) {
+      return detailed;
+    }
+
+    final expandedSources = <PlaySource>[];
+    for (final source in detailed.playSources) {
+      final expandedEpisodes = <PlayEpisode>[];
+      for (final ep in source.episodes) {
+        if (ep.isPanLink && !ep.isExpandedPanFile) {
+          try {
+            final children = await _panResolver.expandShareEpisodes(ep);
+            expandedEpisodes.addAll(children);
+          } catch (_) {
+            // Keep unexpanded share link so user still sees it and gets a clear message on play.
+            expandedEpisodes.add(ep);
+          }
+        } else {
+          expandedEpisodes.add(ep);
+        }
+      }
+      expandedSources.add(source.copyWith(episodes: expandedEpisodes));
+    }
+
+    return detailed.copyWith(playSources: expandedSources);
+  }
+
+  Future<PlayableStream> resolveEpisodeStream(PlayEpisode episode) {
+    return _panResolver.resolvePlayableStream(episode);
+  }
+
+  Future<List<LiveGroup>> loadLivePlaylist(LiveSourceConfig source) {
+    return _liveEngine.fetchFromUrl(source.url);
+  }
+
+  /// Concurrent multi-site real-time aggregate search.
+  /// Pan / Wogg cloud-drive sites are ALWAYS scheduled first and marked with
+  /// `isPanSite: true` so the UI keeps them pinned at the top of search results.
+  Stream<SearchChunk> aggregateSearch(
+    String keyword, {
+    int concurrency = 4,
+    List<SiteConfig>? sitesOverride,
+  }) {
+    final kw = keyword.trim();
+    if (kw.isEmpty) {
+      return const Stream<SearchChunk>.empty();
+    }
+
+    final candidates = _sortSitesPanFirst(
+      (sitesOverride ?? _sites)
+          .where((s) => s.enabled && s.searchable)
+          .toList(),
+    );
+
+    if (candidates.isEmpty) {
+      return const Stream<SearchChunk>.empty();
+    }
+
+    final controller = StreamController<SearchChunk>();
+    var cancelled = false;
+    controller.onCancel = () {
+      cancelled = true;
+    };
+
+    () async {
+      // Phase 1: Pan / Wogg sites first so high-bitrate 4K cloud results ALWAYS
+      // arrive at the top before general CMS sites.
+      final panSites = candidates.where(isPanPrioritySite).toList();
+      final normalSites = candidates.where((s) => !isPanPrioritySite(s)).toList();
+
+      Future<void> runBatch(List<SiteConfig> batch, bool isPan) async {
+        if (batch.isEmpty || cancelled) return;
+        var nextIndex = 0;
+        final workerCount =
+            concurrency < batch.length ? concurrency : batch.length;
+
+        Future<void> worker() async {
+          while (!cancelled) {
+            if (nextIndex >= batch.length) return;
+            final site = batch[nextIndex++];
+            try {
+              final items = site.type == SiteType.panHtml
+                  ? await _panSiteEngine.search(site, kw)
+                  : await _cmsEngine.search(site, kw);
+              if (!cancelled && !controller.isClosed) {
+                controller.add(
+                  SearchChunk(
+                    siteKey: site.key,
+                    siteName: site.name,
+                    isPanSite: isPan,
+                    items: items,
+                    completed: false,
+                  ),
+                );
+              }
+            } catch (e) {
+              if (!cancelled && !controller.isClosed) {
+                controller.add(
+                  SearchChunk(
+                    siteKey: site.key,
+                    siteName: site.name,
+                    isPanSite: isPan,
+                    items: const [],
+                    completed: false,
+                    error: e.toString(),
+                  ),
+                );
+              }
+            }
+          }
+        }
+
+        await Future.wait(List.generate(workerCount, (_) => worker()));
+      }
+
+      await runBatch(panSites, true);
+      await runBatch(normalSites, false);
+
+      if (!cancelled && !controller.isClosed) {
+        controller.add(
+          const SearchChunk(
+            siteKey: '',
+            siteName: '',
+            isPanSite: false,
+            items: [],
+            completed: true,
+          ),
+        );
+        await controller.close();
+      }
+    }();
+
+    return controller.stream;
+  }
+
+  /// Deterministically sorts accumulated search chunks so cloud-drive / pan
+  /// sites are ALWAYS placed before regular CMS sites.
+  static List<SearchChunk> sortSearchChunks(List<SearchChunk> chunks) {
+    final copy = List<SearchChunk>.from(chunks);
+    copy.sort((a, b) {
+      if (a.isPanSite != b.isPanSite) {
+        return a.isPanSite ? -1 : 1;
+      }
+      return 0;
+    });
+    return copy;
+  }
+
+  static bool isPanPrioritySite(SiteConfig site) {
+    return site.type == SiteType.panHtml ||
+        TitleCleaner.isPanPreferredSite(site.name, site.key);
+  }
+
+  Future<void> _applyImportResult(
+    SubscriptionImportResult result, {
+    String? subscriptionUrl,
+  }) async {
+    if (subscriptionUrl != null && subscriptionUrl.trim().isNotEmpty) {
+      await storage.setSubscriptionUrl(subscriptionUrl.trim());
+    }
+    if (result.sites.isNotEmpty) {
+      _sites = _sortSitesPanFirst(result.sites);
+      await storage.saveSites(_sites);
+      if (!_sites.any((s) => s.key == _activeSiteKey)) {
+        _activeSiteKey = _sites.first.key;
+        await storage.setActiveSiteKey(_activeSiteKey);
+      }
+    }
+    if (result.lives.isNotEmpty) {
+      _liveSources = result.lives;
+      await storage.saveLiveSources(_liveSources);
+    }
+    notifyListeners();
+  }
+
+  SiteConfig? _findSiteByKey(String key) {
+    for (final s in _sites) {
+      if (s.key == key) return s;
+    }
+    return null;
+  }
+
+  static List<SiteConfig> _sortSitesPanFirst(List<SiteConfig> list) {
+    final copy = List<SiteConfig>.from(list);
+    copy.sort((a, b) {
+      final panA = isPanPrioritySite(a);
+      final panB = isPanPrioritySite(b);
+      if (panA != panB) return panA ? -1 : 1;
+      return a.order.compareTo(b.order);
+    });
+    return copy;
+  }
+}

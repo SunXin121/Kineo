@@ -1,0 +1,545 @@
+import 'package:cached_network_image/cached_network_image.dart';
+import 'package:material_ui/material_ui.dart';
+
+import '../../core/models/media_meta.dart';
+import '../../core/models/playback_models.dart';
+import '../../core/models/vod_item.dart';
+import '../../core/sources/source_manager.dart';
+import '../../core/utils/title_cleaner.dart';
+import '../theme/cupo_theme.dart';
+import '../widgets/cinema_backdrop.dart';
+import '../widgets/poster_card.dart';
+
+/// Cinema Home Page: top `CinemaBackdrop` hero stage (live-updated on hover/focus),
+/// "继续观看" horizontal history rail with red progress bars, "热门推荐" poster
+/// wall, and a sleek first-run onboarding card when no sites are configured.
+class HomePage extends StatefulWidget {
+  const HomePage({
+    super.key,
+    required this.sourceManager,
+    required this.onOpenDetail,
+    required this.onPlayItem,
+    required this.onResumeHistory,
+    required this.onGoSettings,
+  });
+
+  final SourceManager sourceManager;
+  final ValueChanged<VodItem> onOpenDetail;
+  final ValueChanged<VodItem> onPlayItem;
+  final ValueChanged<WatchHistoryItem> onResumeHistory;
+  final VoidCallback onGoSettings;
+
+  @override
+  State<HomePage> createState() => _HomePageState();
+}
+
+class _HomePageState extends State<HomePage> {
+  VodItem? _featuredItem;
+  MediaMeta? _featuredMeta;
+  String _lastMetaKey = '';
+
+  @override
+  void initState() {
+    super.initState();
+    widget.sourceManager.addListener(_onManagerChanged);
+    _syncDefaultFeatured();
+  }
+
+  @override
+  void dispose() {
+    widget.sourceManager.removeListener(_onManagerChanged);
+    super.dispose();
+  }
+
+  void _onManagerChanged() {
+    if (!mounted) return;
+    _syncDefaultFeatured();
+    setState(() {});
+  }
+
+  void _syncDefaultFeatured() {
+    final items = widget.sourceManager.homeData.items;
+    if (items.isEmpty) {
+      _featuredItem = null;
+      _featuredMeta = null;
+      _lastMetaKey = '';
+      return;
+    }
+    final stillExists = _featuredItem != null &&
+        items.any((e) => e.vodKey == _featuredItem!.vodKey);
+    if (!stillExists) {
+      _selectFeatured(items.first, notify: false);
+    }
+  }
+
+  void _selectFeatured(VodItem item, {bool notify = true}) {
+    _featuredItem = item;
+    final key = '${item.title}|${item.year}';
+    if (key != _lastMetaKey) {
+      _lastMetaKey = key;
+      _featuredMeta = null;
+      widget.sourceManager.mediaMetaService
+          .fetchMeta(item.title, rawYear: item.year)
+          .then((meta) {
+        if (!mounted || _lastMetaKey != key) return;
+        setState(() => _featuredMeta = meta);
+      }).catchError((_) {});
+    }
+    if (notify && mounted) setState(() {});
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final manager = widget.sourceManager;
+    final sites = manager.sites;
+    final items = manager.homeData.items;
+    final history = manager.storage.isInitialized
+        ? manager.storage.getWatchHistory()
+        : const <WatchHistoryItem>[];
+    final isWide = CupoBreakpoints.isWide(context);
+
+    if (sites.isEmpty) {
+      return _buildOnboarding(isWide);
+    }
+
+    final heroItem = _featuredItem ?? (items.isNotEmpty ? items.first : null);
+
+    return RefreshIndicator(
+      color: CupoColors.red,
+      backgroundColor: CupoColors.surface,
+      onRefresh: () => manager.loadHome(forceRefresh: true),
+      child: CustomScrollView(
+        slivers: [
+          if (heroItem != null)
+            SliverToBoxAdapter(
+              child: _buildHeroStage(heroItem, isWide),
+            )
+          else if (manager.isLoadingHome)
+            const SliverToBoxAdapter(
+              child: SizedBox(
+                height: 300,
+                child: Center(
+                  child: CircularProgressIndicator(color: CupoColors.red),
+                ),
+              ),
+            ),
+
+          if (manager.homeError.isNotEmpty)
+            SliverToBoxAdapter(
+              child: Padding(
+                padding: EdgeInsets.fromLTRB(isWide ? 32 : 16, 8, isWide ? 32 : 16, 4),
+                child: Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+                  decoration: BoxDecoration(
+                    color: CupoColors.red.withValues(alpha: 0.14),
+                    borderRadius: BorderRadius.circular(10),
+                    border: Border.all(
+                      color: CupoColors.red.withValues(alpha: 0.4),
+                    ),
+                  ),
+                  child: Row(
+                    children: [
+                      const Icon(
+                        Icons.warning_amber_rounded,
+                        color: CupoColors.red,
+                        size: 18,
+                      ),
+                      const SizedBox(width: 10),
+                      Expanded(
+                        child: Text(
+                          manager.homeError,
+                          style: const TextStyle(
+                            color: CupoColors.textPrimary,
+                            fontSize: 12.5,
+                          ),
+                        ),
+                      ),
+                      TextButton(
+                        onPressed: () => manager.loadHome(forceRefresh: true),
+                        child: const Text('重试'),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+
+          // Continue Watching rail
+          if (history.isNotEmpty) ...[
+            SliverToBoxAdapter(
+              child: Padding(
+                padding: EdgeInsets.fromLTRB(
+                  isWide ? 32 : 16,
+                  18,
+                  isWide ? 32 : 16,
+                  12,
+                ),
+                child: const Text(
+                  '继续观看',
+                  style: TextStyle(
+                    color: CupoColors.textPrimary,
+                    fontSize: 18,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+              ),
+            ),
+            SliverToBoxAdapter(
+              child: SizedBox(
+                height: 248,
+                child: ListView.separated(
+                  scrollDirection: Axis.horizontal,
+                  padding: EdgeInsets.symmetric(horizontal: isWide ? 32 : 16),
+                  itemCount: history.length.clamp(0, 16),
+                  separatorBuilder: (_, _) => const SizedBox(width: 14),
+                  itemBuilder: (_, idx) {
+                    final h = history[idx];
+                    return PosterCard(
+                      width: 122,
+                      title: h.title,
+                      posterUrl: h.posterUrl,
+                      remarks: h.episodeName,
+                      subtitle: h.positionMs > 0
+                          ? '已看 ${formatPlaybackTime(h.positionMs)}'
+                          : h.siteName,
+                      progress: h.progress > 0 ? h.progress : 0.05,
+                      onTap: () => widget.onResumeHistory(h),
+                    );
+                  },
+                ),
+              ),
+            ),
+          ],
+
+          // Trending / Recommended wall
+          SliverToBoxAdapter(
+            child: Padding(
+              padding: EdgeInsets.fromLTRB(
+                isWide ? 32 : 16,
+                16,
+                isWide ? 32 : 16,
+                12,
+              ),
+              child: Row(
+                children: [
+                  const Text(
+                    '热门推荐',
+                    style: TextStyle(
+                      color: CupoColors.textPrimary,
+                      fontSize: 18,
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                  const SizedBox(width: 10),
+                  if (manager.activeSite != null)
+                    Text(
+                      manager.activeSite!.name,
+                      style: const TextStyle(
+                        color: CupoColors.textSecondary,
+                        fontSize: 13,
+                      ),
+                    ),
+                  const Spacer(),
+                  if (manager.isLoadingHome)
+                    const SizedBox(
+                      width: 15,
+                      height: 15,
+                      child: CircularProgressIndicator(
+                        strokeWidth: 2,
+                        color: CupoColors.red,
+                      ),
+                    ),
+                ],
+              ),
+            ),
+          ),
+
+          if (items.isEmpty && !manager.isLoadingHome)
+            SliverToBoxAdapter(
+              child: Padding(
+                padding: const EdgeInsets.all(36),
+                child: Center(
+                  child: Column(
+                    children: [
+                      const Icon(
+                        Icons.movie_filter_outlined,
+                        color: CupoColors.textMuted,
+                        size: 40,
+                      ),
+                      const SizedBox(height: 10),
+                      const Text(
+                        '当前站源暂无推荐片单，可下拉刷新或切换其他站源',
+                        style: TextStyle(color: CupoColors.textSecondary),
+                      ),
+                      const SizedBox(height: 12),
+                      OutlinedButton.icon(
+                        onPressed: () => manager.loadHome(forceRefresh: true),
+                        icon: const Icon(Icons.refresh_rounded, size: 18),
+                        label: const Text('刷新片单'),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            )
+          else
+            SliverPadding(
+              padding: EdgeInsets.fromLTRB(
+                isWide ? 32 : 16,
+                4,
+                isWide ? 32 : 16,
+                36,
+              ),
+              sliver: SliverGrid(
+                gridDelegate: SliverGridDelegateWithMaxCrossAxisExtent(
+                  maxCrossAxisExtent: isWide ? 185 : 135,
+                  mainAxisSpacing: 18,
+                  crossAxisSpacing: isWide ? 16 : 12,
+                  childAspectRatio: 0.56,
+                ),
+                delegate: SliverChildBuilderDelegate(
+                  (_, idx) {
+                    final item = items[idx];
+                    return PosterCard(
+                      title: item.title,
+                      posterUrl: item.posterUrl,
+                      remarks: item.remarks,
+                      score: item.score,
+                      onHighlight: () => _selectFeatured(item),
+                      onTap: () => widget.onOpenDetail(item),
+                    );
+                  },
+                  childCount: items.length,
+                ),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildHeroStage(VodItem item, bool isWide) {
+    final cleanTitle = TitleCleaner.cleanTitle(item.title);
+    final score = TitleCleaner.extractScore(item.score) ??
+        ((_featuredMeta != null && _featuredMeta!.hasValidRating)
+            ? _featuredMeta!.rating
+            : null);
+    final year = item.year.isNotEmpty ? item.year : (_featuredMeta?.year ?? '');
+    final genres = _featuredMeta?.genres ?? const <String>[];
+    final overview = _featuredMeta?.overview.isNotEmpty == true
+        ? _featuredMeta!.overview
+        : item.content;
+    final logoUrl = _featuredMeta?.clearLogoUrl ?? '';
+
+    return CinemaBackdrop(
+      title: cleanTitle,
+      posterUrl: item.posterUrl,
+      meta: _featuredMeta,
+      height: isWide ? 380 : 320,
+      overlay: Padding(
+        padding: EdgeInsets.fromLTRB(
+          isWide ? 32 : 18,
+          isWide ? 28 : 20,
+          isWide ? 32 : 18,
+          20,
+        ),
+        child: Align(
+          alignment: Alignment.bottomLeft,
+          child: ConstrainedBox(
+            constraints: BoxConstraints(maxWidth: isWide ? 520 : double.infinity),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                if (logoUrl.isNotEmpty)
+                  Padding(
+                    padding: const EdgeInsets.only(bottom: 10),
+                    child: CachedNetworkImage(
+                      imageUrl: logoUrl,
+                      height: isWide ? 56 : 42,
+                      fit: BoxFit.contain,
+                      alignment: Alignment.centerLeft,
+                      errorWidget: (_, _, _) => Text(
+                        cleanTitle,
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          color: CupoColors.textPrimary,
+                          fontSize: isWide ? 32 : 24,
+                          fontWeight: FontWeight.w800,
+                        ),
+                      ),
+                    ),
+                  )
+                else
+                  Text(
+                    cleanTitle,
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      color: CupoColors.textPrimary,
+                      fontSize: isWide ? 32 : 24,
+                      fontWeight: FontWeight.w800,
+                      height: 1.15,
+                    ),
+                  ),
+                const SizedBox(height: 10),
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 6,
+                  children: [
+                    if (score != null)
+                      _HeroTag(
+                        label: '★ ${score.toStringAsFixed(1)}',
+                        color: CupoColors.gold,
+                        bg: CupoColors.gold.withValues(alpha: 0.16),
+                      ),
+                    if (year.isNotEmpty) _HeroTag(label: year),
+                    for (final g in genres.take(3)) _HeroTag(label: g),
+                    if (TitleCleaner.cleanRemarks(item.remarks).isNotEmpty)
+                      _HeroTag(label: TitleCleaner.cleanRemarks(item.remarks)),
+                  ],
+                ),
+                if (overview.isNotEmpty) ...[
+                  const SizedBox(height: 10),
+                  Text(
+                    overview,
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(
+                      color: CupoColors.textSecondary,
+                      fontSize: 13.5,
+                      height: 1.5,
+                    ),
+                  ),
+                ],
+                const SizedBox(height: 16),
+                Row(
+                  children: [
+                    FilledButton.icon(
+                      onPressed: () => widget.onPlayItem(item),
+                      icon: const Icon(Icons.play_arrow_rounded, size: 20),
+                      label: const Text('立即播放'),
+                    ),
+                    const SizedBox(width: 12),
+                    OutlinedButton.icon(
+                      onPressed: () => widget.onOpenDetail(item),
+                      style: OutlinedButton.styleFrom(
+                        backgroundColor: const Color(0x8814171F),
+                      ),
+                      icon: const Icon(Icons.info_outline_rounded, size: 18),
+                      label: const Text('更多详情'),
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildOnboarding(bool isWide) {
+    return Center(
+      child: SingleChildScrollView(
+        padding: EdgeInsets.all(isWide ? 40 : 20),
+        child: Container(
+          constraints: const BoxConstraints(maxWidth: 640),
+          padding: EdgeInsets.all(isWide ? 36 : 24),
+          decoration: BoxDecoration(
+            color: CupoColors.surface,
+            borderRadius: BorderRadius.circular(22),
+            border: Border.all(color: CupoColors.hairline),
+            boxShadow: [
+              BoxShadow(
+                color: Colors.black.withValues(alpha: 0.5),
+                blurRadius: 36,
+                offset: const Offset(0, 16),
+              ),
+            ],
+          ),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const CupoBrandMark(logoSize: 42, fontSize: 24),
+              const SizedBox(height: 18),
+              const Text(
+                '欢迎来到 CupO-X 私人影院',
+                style: TextStyle(
+                  color: CupoColors.textPrimary,
+                  fontSize: 24,
+                  fontWeight: FontWeight.w800,
+                ),
+              ),
+              const SizedBox(height: 10),
+              const Text(
+                '当前尚未导入任何站源。你可以一键导入跨平台 TVBox JSON 订阅、手动添加网盘目录站或苹果 CMS 接口，并扫码绑定夸克 / UC 网盘畅享无损 4K 原画硬解播放。',
+                style: TextStyle(
+                  color: CupoColors.textSecondary,
+                  fontSize: 14,
+                  height: 1.65,
+                ),
+              ),
+              const SizedBox(height: 24),
+              Wrap(
+                spacing: 12,
+                runSpacing: 12,
+                children: [
+                  FilledButton.icon(
+                    onPressed: widget.onGoSettings,
+                    icon: const Icon(Icons.link_rounded, size: 19),
+                    label: const Text('导入订阅'),
+                  ),
+                  OutlinedButton.icon(
+                    onPressed: widget.onGoSettings,
+                    icon: const Icon(Icons.add_circle_outline_rounded, size: 19),
+                    label: const Text('添加网盘站'),
+                  ),
+                  OutlinedButton.icon(
+                    onPressed: widget.onGoSettings,
+                    icon: const Icon(Icons.qr_code_scanner_rounded, size: 19),
+                    label: const Text('绑定夸克 4K'),
+                  ),
+                ],
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _HeroTag extends StatelessWidget {
+  const _HeroTag({
+    required this.label,
+    this.color = CupoColors.textPrimary,
+    this.bg = const Color(0x991C202B),
+  });
+
+  final String label;
+  final Color color;
+  final Color bg;
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 3.5),
+      decoration: BoxDecoration(
+        color: bg,
+        borderRadius: BorderRadius.circular(7),
+        border: Border.all(color: CupoColors.hairline),
+      ),
+      child: Text(
+        label,
+        style: TextStyle(
+          color: color,
+          fontSize: 11.5,
+          fontWeight: FontWeight.w600,
+        ),
+      ),
+    );
+  }
+}

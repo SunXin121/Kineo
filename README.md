@@ -1,0 +1,91 @@
+<div align="center">
+
+<img src="docs/assets/logo.svg" width="56" height="56" alt="CupO-X" />
+
+# CupO-X
+
+为 macOS · Windows · iOS · Android · Android TV 打造的全平台极简影院端
+
+</div>
+
+<p align="center">
+  <img src="docs/assets/01_hero_cover.png" alt="CupO-X 全端影院视图" width="100%" />
+</p>
+
+## 设计理念与核心特性
+
+CupO-X 是 [CupO](https://github.com/kbykb/CupO) 家族的现代全平台统一版本，基于 **Flutter + `media_kit`（`libmpv`）** 一套代码构建五端原生体验，保留纯正的网飞风大屏影院美学与 4K 硬解实力。
+
+- **五端自适应单壳交互**：桌面端与 Android TV 采用可折叠毛玻璃左栏，支持鼠标悬停、键盘快捷键与遥控器方向键游走；iPhone 与 Android 手机自动切换为底部磨砂导览栏与沉浸竖屏布局。
+- **剧照舞台与三向云雾羽化**：右上角 16:9 剧照舞台结合左、下、角三向 100% 丝滑羽化渐变融入 `#0A0B0E` 黑曜石画布，悬停或聚焦海报实时切换高清剧照。
+- **原生 `libmpv` 4K 硬解播放器**：全平台原生硬解 MKV / MP4 / M3U8 / H.265 10-bit 4K 原盘，支持自定义 HTTP 请求头透传、多音轨切换、内封与外挂字幕、倍速、精准断点续播。
+- **跨平台多源与网盘 4K 直链引擎**：内置标准苹果 CMS（JSON / XML）、TVBox JSON 订阅解析、通用 MacCMS 网盘目录站（HTML）解析、M3U / TXT 直播源，以及夸克官方扫码登录 / UC 网盘 4K 原画直链引擎与临时转存自动清理。
+- **免 Key 豆瓣高清剧照与可选 TMDB**：开箱免配置拉取豆瓣横版高清剧照、评分与简介，本地 30 天磁盘缓存；填入个人 TMDB Token 后可进一步解锁 1080P 剧照与透明 ClearLogo。
+- **0.1 秒本地快照秒开**：基于 Stale-While-Revalidate 本地快照缓存，冷启动瞬间呈现首页海报墙，随后后台静默刷新。
+
+## 界面预览
+
+![片库影院墙](docs/assets/02_browse_theater.png)
+<sub>片库影院墙 — 顶部频道胶囊与海报墙联动，悬停或聚焦实时切换右上角剧照舞台。</sub>
+
+![无小窗全屏沉浸详情](docs/assets/03_detail_cinema.png)
+<sub>全屏沉浸详情页 — 摒弃预览小窗，以全幅羽化剧照承载评分、简介、多线路与分段选集。</sub>
+
+![单壳多源实时聚合搜片](docs/assets/04_search_hub.png)
+<sub>单壳聚合搜片 — 多站源并发检索，4K 网盘源自动置顶，点击直入详情并保留当前结果。</sub>
+
+## 选型说明：CupO-X 还是 CupO？
+
+| 版本 | 适用设备与场景 | 源生态支持 |
+| --- | --- | --- |
+| **CupO-X（本仓库）** | macOS、Windows、iPhone / iPad、Android 手机与高配 64 位 Android TV / 盒子 | 4K 网盘目录站（夸克 / UC）、苹果 CMS JSON/XML、TVBox JSON 订阅、M3U/TXT 直播 |
+| **[CupO](https://github.com/kbykb/CupO)** | 老旧 32 位 / 2GB 小内存 Android TV（如早期智能电视） | 完整兼容传统 Android 专属 `.jar`（`.dex`）加密爬虫源及低内存原生 Media3 优化 |
+
+## 下载与安装
+
+前往 [GitHub Releases](https://github.com/kbykb/CupO-X/releases) 下载对应平台安装包：
+
+| 平台 | 安装包 | 说明 |
+| --- | --- | --- |
+| **macOS (Apple Silicon)** | `CupO-X-v1.0.0-macos-arm64.dmg` | 拖入「应用程序」即可使用（首次运行若提示未公证，右键选择打开或在系统设置中放行） |
+| **Windows (x64)** | `CupO-X-v1.0.0-windows-x64.zip` | 便携免安装版，解压后直接运行 `CupO-X.exe` |
+| **iPhone / iPad (iOS)** | `CupO-X-v1.0.0-ios-unsigned.ipa` | 纯净无签名 IPA，可使用自签工具（如 LCSign / AltStore / TrollStore）安装 |
+| **Android 手机 / 64 位 TV** | `CupO-X-v1.0.0-android-arm64_v8a.apk` | 独立包名 `com.cupo.x`，自带电视桌面横幅，可与 `CupO` 并存 |
+| **Android 32 位兼容** | `CupO-X-v1.0.0-android-armeabi_v7a.apk` | 适用于 32 位 Android 设备 |
+
+- **空壳说明**：CupO-X 为纯本地播放器与界面壳，不内置、不提供任何影视或直播源；首次使用请在「设置」导入兼容的 JSON 订阅、添加站源或扫码绑定个人网盘。
+
+## 从源码构建
+
+### 环境要求
+
+- Flutter `3.24+`（推荐最新 `stable`）与 Dart SDK
+- macOS / iOS：Xcode + CocoaPods
+- Android：JDK 21 + Android SDK
+- Windows：Visual Studio 2022（Desktop development with C++）
+
+### 常用命令
+
+```bash
+flutter pub get
+flutter analyze
+flutter test
+
+# macOS Release
+flutter build macos --release
+
+# Windows Release
+flutter build windows --release
+
+# iOS Unsigned Release
+flutter build ios --release --no-codesign
+
+# Android Split APKs (手机 & Android TV)
+flutter build apk --release --split-per-abi
+```
+
+## 致谢与协议
+
+感谢 [Flutter](https://flutter.dev)、[media_kit / libmpv](https://github.com/media-kit/media-kit)、[FongMi/TV](https://github.com/FongMi/TV) 及相关开源社区的优秀基础设施。
+
+本项目遵循 [MIT License](LICENSE) 开源协议发布。

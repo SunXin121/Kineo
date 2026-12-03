@@ -1,0 +1,227 @@
+import 'dart:convert';
+
+import 'package:dio/dio.dart';
+
+import 'json_comment_stripper.dart';
+
+/// Unified cross-platform HTTP client built on [Dio] with generous timeouts,
+/// redirect support, standard mobile/desktop User-Agents, and lenient JSON
+/// decoding for servers that respond with `text/plain` or `text/html`.
+class HttpClient {
+  HttpClient({Dio? dio})
+      : _dio = dio ??
+            Dio(
+              BaseOptions(
+                connectTimeout: const Duration(seconds: 12),
+                receiveTimeout: const Duration(seconds: 18),
+                sendTimeout: const Duration(seconds: 12),
+                followRedirects: true,
+                maxRedirects: 6,
+                responseType: ResponseType.plain,
+                headers: const {
+                  'User-Agent': desktopUserAgent,
+                  'Accept': 'application/json, text/plain, text/html, */*',
+                  'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
+                },
+                validateStatus: (status) =>
+                    status != null && status >= 200 && status < 400,
+              ),
+            );
+
+  static const String desktopUserAgent =
+      'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 '
+      '(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+
+  static const String mobileUserAgent =
+      'Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) '
+      'AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 '
+      'Mobile/15E148 Safari/604.1';
+
+  final Dio _dio;
+
+  Dio get dio => _dio;
+
+  Future<Response<String>> getResponse(
+    String url, {
+    Map<String, dynamic>? queryParameters,
+    Map<String, String>? headers,
+    bool mobileUa = false,
+    Duration? receiveTimeout,
+    bool followRedirects = true,
+    bool Function(int?)? validateStatus,
+  }) async {
+    final mergedHeaders = <String, dynamic>{
+      'User-Agent': mobileUa ? mobileUserAgent : desktopUserAgent,
+      ...?headers,
+    };
+    return _dio.get<String>(
+      url,
+      queryParameters: queryParameters,
+      options: Options(
+        headers: mergedHeaders,
+        responseType: ResponseType.plain,
+        receiveTimeout: receiveTimeout,
+        followRedirects: followRedirects,
+        validateStatus: validateStatus,
+      ),
+    );
+  }
+
+  Future<String> getText(
+    String url, {
+    Map<String, dynamic>? queryParameters,
+    Map<String, String>? headers,
+    bool mobileUa = false,
+    Duration? receiveTimeout,
+  }) async {
+    final response = await getResponse(
+      url,
+      queryParameters: queryParameters,
+      headers: headers,
+      mobileUa: mobileUa,
+      receiveTimeout: receiveTimeout,
+    );
+    return response.data ?? '';
+  }
+
+  Future<dynamic> getJson(
+    String url, {
+    Map<String, dynamic>? queryParameters,
+    Map<String, String>? headers,
+    bool mobileUa = false,
+    bool allowComments = false,
+    Duration? receiveTimeout,
+  }) async {
+    final text = await getText(
+      url,
+      queryParameters: queryParameters,
+      headers: headers,
+      mobileUa: mobileUa,
+      receiveTimeout: receiveTimeout,
+    );
+    return decodeLenientJson(text, allowComments: allowComments);
+  }
+
+  Future<Response<String>> postResponse(
+    String url, {
+    Object? data,
+    Map<String, dynamic>? queryParameters,
+    Map<String, String>? headers,
+    String contentType = Headers.jsonContentType,
+    bool mobileUa = false,
+    Duration? receiveTimeout,
+    bool Function(int?)? validateStatus,
+  }) async {
+    final mergedHeaders = <String, dynamic>{
+      'User-Agent': mobileUa ? mobileUserAgent : desktopUserAgent,
+      ...?headers,
+    };
+    final body = (contentType == Headers.jsonContentType &&
+            data != null &&
+            data is! String)
+        ? jsonEncode(data)
+        : data;
+    return _dio.post<String>(
+      url,
+      data: body,
+      queryParameters: queryParameters,
+      options: Options(
+        headers: mergedHeaders,
+        contentType: contentType,
+        responseType: ResponseType.plain,
+        receiveTimeout: receiveTimeout,
+        validateStatus: validateStatus,
+      ),
+    );
+  }
+
+  Future<dynamic> postJson(
+    String url, {
+    Object? data,
+    Map<String, dynamic>? queryParameters,
+    Map<String, String>? headers,
+    bool mobileUa = false,
+    bool allowComments = false,
+    Duration? receiveTimeout,
+  }) async {
+    final response = await postResponse(
+      url,
+      data: data,
+      queryParameters: queryParameters,
+      headers: headers,
+      mobileUa: mobileUa,
+      receiveTimeout: receiveTimeout,
+    );
+    return decodeLenientJson(response.data ?? '', allowComments: allowComments);
+  }
+
+  /// Lenient JSON decoder handling UTF-8 BOM, `text/plain` bodies, optional
+  /// comments, and leading/trailing garbage outside the outermost JSON braces.
+  static dynamic decodeLenientJson(String raw, {bool allowComments = false}) {
+    var text = raw;
+    if (text.startsWith('\uFEFF')) {
+      text = text.substring(1);
+    }
+    text = allowComments ? JsonCommentStripper.strip(text).trim() : text.trim();
+    if (text.isEmpty) {
+      throw const FormatException('Empty JSON response');
+    }
+    try {
+      return jsonDecode(text);
+    } on FormatException {
+      // Some CMS endpoints prepend PHP warnings before the JSON object/array.
+      final objStart = text.indexOf('{');
+      final arrStart = text.indexOf('[');
+      int start = -1;
+      String closeChar = '}';
+      if (objStart >= 0 && (arrStart < 0 || objStart < arrStart)) {
+        start = objStart;
+        closeChar = '}';
+      } else if (arrStart >= 0) {
+        start = arrStart;
+        closeChar = ']';
+      }
+      if (start >= 0) {
+        final end = text.lastIndexOf(closeChar);
+        if (end > start) {
+          final slice = text.substring(start, end + 1);
+          return jsonDecode(slice);
+        }
+      }
+      rethrow;
+    }
+  }
+
+  /// Extracts `name=value` cookie pairs from `Set-Cookie` response headers and
+  /// merges them with an optional existing cookie string.
+  static String mergeSetCookieHeaders(
+    List<String>? setCookies, {
+    String existingCookie = '',
+  }) {
+    final jar = <String, String>{};
+    if (existingCookie.trim().isNotEmpty) {
+      for (final part in existingCookie.split(';')) {
+        final idx = part.indexOf('=');
+        if (idx > 0) {
+          final k = part.substring(0, idx).trim();
+          final v = part.substring(idx + 1).trim();
+          if (k.isNotEmpty) jar[k] = v;
+        }
+      }
+    }
+    if (setCookies != null) {
+      for (final header in setCookies) {
+        final firstSemi = header.indexOf(';');
+        final pair =
+            (firstSemi >= 0 ? header.substring(0, firstSemi) : header).trim();
+        final idx = pair.indexOf('=');
+        if (idx > 0) {
+          final k = pair.substring(0, idx).trim();
+          final v = pair.substring(idx + 1).trim();
+          if (k.isNotEmpty) jar[k] = v;
+        }
+      }
+    }
+    return jar.entries.map((e) => '${e.key}=${e.value}').join('; ');
+  }
+}

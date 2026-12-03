@@ -1,0 +1,334 @@
+import 'package:cached_network_image/cached_network_image.dart';
+import 'package:flutter/services.dart';
+import 'package:material_ui/material_ui.dart';
+
+import '../../core/metadata/media_meta_service.dart';
+import '../../core/utils/title_cleaner.dart';
+import '../theme/cupo_theme.dart';
+
+/// Standard 2:3 cinema poster card supporting mouse hover (macOS/Windows),
+/// keyboard/D-pad focus (Android TV / desktop), and tap (iOS/Android).
+/// Scales cleanly to 1.04x with a crisp white rim on hover/focus and triggers
+/// [onHighlight] so the page's [CinemaBackdrop] previews the item live.
+class PosterCard extends StatefulWidget {
+  const PosterCard({
+    super.key,
+    required this.title,
+    this.posterUrl = '',
+    this.remarks = '',
+    this.score = '',
+    this.siteBadge = '',
+    this.subtitle = '',
+    this.progress,
+    this.onTap,
+    this.onHighlight,
+    this.onLongPress,
+    this.width,
+  });
+
+  final String title;
+  final String posterUrl;
+  final String remarks;
+  final String score;
+  final String siteBadge;
+  final String subtitle;
+  final double? progress;
+  final VoidCallback? onTap;
+  final VoidCallback? onHighlight;
+  final VoidCallback? onLongPress;
+  final double? width;
+
+  @override
+  State<PosterCard> createState() => _PosterCardState();
+}
+
+class _PosterCardState extends State<PosterCard> {
+  bool _hovered = false;
+  bool _focused = false;
+
+  bool get _active => _hovered || _focused;
+
+  void _setHovered(bool value) {
+    if (_hovered == value) return;
+    setState(() => _hovered = value);
+    if (value) widget.onHighlight?.call();
+  }
+
+  void _setFocused(bool value) {
+    if (_focused == value) return;
+    setState(() => _focused = value);
+    if (value) widget.onHighlight?.call();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final displayTitle = TitleCleaner.cleanTitle(widget.title);
+    final cleanRemark = TitleCleaner.cleanRemarks(widget.remarks);
+    final parsedScore = TitleCleaner.extractScore(widget.score);
+    final hasProgress = widget.progress != null && widget.progress! > 0;
+
+    return Focus(
+      onFocusChange: _setFocused,
+      onKeyEvent: (_, event) {
+        if (event is KeyDownEvent &&
+            (event.logicalKey == LogicalKeyboardKey.select ||
+                event.logicalKey == LogicalKeyboardKey.enter ||
+                event.logicalKey == LogicalKeyboardKey.gameButtonA)) {
+          widget.onTap?.call();
+          return KeyEventResult.handled;
+        }
+        return KeyEventResult.ignored;
+      },
+      child: MouseRegion(
+        cursor: SystemMouseCursors.click,
+        onEnter: (_) => _setHovered(true),
+        onExit: (_) => _setHovered(false),
+        child: GestureDetector(
+          onTap: widget.onTap,
+          onLongPress: widget.onLongPress,
+          child: SizedBox(
+            width: widget.width,
+            child: AnimatedScale(
+              scale: _active ? 1.04 : 1.0,
+              duration: const Duration(milliseconds: 180),
+              curve: Curves.easeOutCubic,
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  AspectRatio(
+                    aspectRatio: 2 / 3,
+                    child: AnimatedContainer(
+                      duration: const Duration(milliseconds: 180),
+                      decoration: BoxDecoration(
+                        borderRadius: BorderRadius.circular(12),
+                        color: CupoColors.surface,
+                        border: Border.all(
+                          color: _active
+                              ? Colors.white.withValues(alpha: 0.92)
+                              : CupoColors.hairline,
+                          width: _active ? 1.6 : 0.9,
+                        ),
+                        boxShadow: _active
+                            ? [
+                                BoxShadow(
+                                  color: Colors.black.withValues(alpha: 0.6),
+                                  blurRadius: 18,
+                                  offset: const Offset(0, 8),
+                                ),
+                              ]
+                            : const [],
+                      ),
+                      child: ClipRRect(
+                        borderRadius: BorderRadius.circular(11),
+                        child: Stack(
+                          fit: StackFit.expand,
+                          children: [
+                            _buildPosterImage(),
+                            // Subtle bottom vignette for crisp badge readability
+                            const IgnorePointer(
+                              child: DecoratedBox(
+                                decoration: BoxDecoration(
+                                  gradient: LinearGradient(
+                                    begin: Alignment.topCenter,
+                                    end: Alignment.bottomCenter,
+                                    colors: [
+                                      Color(0x00000000),
+                                      Color(0x00000000),
+                                      Color(0xBA0A0B0E),
+                                    ],
+                                    stops: [0.0, 0.62, 1.0],
+                                  ),
+                                ),
+                              ),
+                            ),
+                            if (widget.siteBadge.isNotEmpty ||
+                                parsedScore != null)
+                              Positioned(
+                                top: 7,
+                                left: 7,
+                                right: 7,
+                                child: Row(
+                                  children: [
+                                    if (widget.siteBadge.isNotEmpty)
+                                      Flexible(
+                                        child: Container(
+                                          padding: const EdgeInsets.symmetric(
+                                            horizontal: 6,
+                                            vertical: 3,
+                                          ),
+                                          decoration: BoxDecoration(
+                                            color: const Color(0xCC0A0B0E),
+                                            borderRadius:
+                                                BorderRadius.circular(6),
+                                            border: Border.all(
+                                              color: CupoColors.hairlineStrong,
+                                              width: 0.7,
+                                            ),
+                                          ),
+                                          child: Text(
+                                            widget.siteBadge,
+                                            maxLines: 1,
+                                            overflow: TextOverflow.ellipsis,
+                                            style: const TextStyle(
+                                              color: CupoColors.textPrimary,
+                                              fontSize: 10,
+                                              fontWeight: FontWeight.w600,
+                                            ),
+                                          ),
+                                        ),
+                                      ),
+                                    if (widget.siteBadge.isNotEmpty &&
+                                        parsedScore != null)
+                                      const SizedBox(width: 4),
+                                    if (widget.siteBadge.isEmpty)
+                                      const Spacer(),
+                                    if (parsedScore != null)
+                                      Container(
+                                        padding: const EdgeInsets.symmetric(
+                                          horizontal: 6,
+                                          vertical: 2.5,
+                                        ),
+                                        decoration: BoxDecoration(
+                                          color: const Color(0xD90A0B0E),
+                                          borderRadius:
+                                              BorderRadius.circular(6),
+                                        ),
+                                        child: Text(
+                                          parsedScore.toStringAsFixed(1),
+                                          style: const TextStyle(
+                                            color: CupoColors.gold,
+                                            fontSize: 10.5,
+                                            fontWeight: FontWeight.w800,
+                                          ),
+                                        ),
+                                      ),
+                                  ],
+                                ),
+                              ),
+                            if (cleanRemark.isNotEmpty)
+                              Positioned(
+                                left: 7,
+                                right: 7,
+                                bottom: hasProgress ? 9 : 7,
+                                child: Text(
+                                  cleanRemark,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: const TextStyle(
+                                    color: CupoColors.textPrimary,
+                                    fontSize: 10.5,
+                                    fontWeight: FontWeight.w600,
+                                    shadows: [
+                                      Shadow(
+                                        color: Colors.black,
+                                        blurRadius: 4,
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                              ),
+                            if (hasProgress)
+                              Positioned(
+                                left: 0,
+                                right: 0,
+                                bottom: 0,
+                                child: Container(
+                                  height: 3.5,
+                                  color: Colors.white.withValues(alpha: 0.2),
+                                  alignment: Alignment.centerLeft,
+                                  child: FractionallySizedBox(
+                                    widthFactor: widget.progress!.clamp(0.02, 1.0),
+                                    child: Container(color: CupoColors.red),
+                                  ),
+                                ),
+                              ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                  Text(
+                    displayTitle.isNotEmpty ? displayTitle : widget.title,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      color: _active
+                          ? Colors.white
+                          : CupoColors.textPrimary.withValues(alpha: 0.92),
+                      fontSize: 13,
+                      fontWeight: _active ? FontWeight.w700 : FontWeight.w500,
+                    ),
+                  ),
+                  if (widget.subtitle.isNotEmpty) ...[
+                    const SizedBox(height: 2),
+                    Text(
+                      widget.subtitle,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        color: CupoColors.textSecondary,
+                        fontSize: 11,
+                      ),
+                    ),
+                  ],
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildPosterImage() {
+    final url = widget.posterUrl.trim();
+    if (url.isEmpty) {
+      return _buildPlaceholder();
+    }
+    return CachedNetworkImage(
+      imageUrl: url,
+      httpHeaders: MediaMetaService.imageHeadersFor(url),
+      fit: BoxFit.cover,
+      fadeInDuration: const Duration(milliseconds: 180),
+      placeholder: (_, _) => _buildPlaceholder(),
+      errorWidget: (_, _, _) => _buildPlaceholder(),
+    );
+  }
+
+  Widget _buildPlaceholder() {
+    return Container(
+      decoration: const BoxDecoration(
+        gradient: LinearGradient(
+          begin: Alignment.topLeft,
+          end: Alignment.bottomRight,
+          colors: [Color(0xFF1A1E29), Color(0xFF11131A)],
+        ),
+      ),
+      alignment: Alignment.center,
+      padding: const EdgeInsets.all(10),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          const Icon(
+            Icons.movie_creation_outlined,
+            color: CupoColors.textMuted,
+            size: 28,
+          ),
+          const SizedBox(height: 6),
+          Text(
+            TitleCleaner.cleanTitle(widget.title),
+            maxLines: 2,
+            textAlign: TextAlign.center,
+            overflow: TextOverflow.ellipsis,
+            style: const TextStyle(
+              color: CupoColors.textMuted,
+              fontSize: 11,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}

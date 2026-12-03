@@ -1,0 +1,893 @@
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:cupo_x/core/cloud/pan_resolver.dart';
+import 'package:cupo_x/core/cloud/quark_drive.dart';
+import 'package:cupo_x/core/cloud/uc_drive.dart';
+import 'package:cupo_x/core/metadata/media_meta_service.dart';
+import 'package:cupo_x/core/models/media_meta.dart';
+import 'package:cupo_x/core/models/playback_models.dart';
+import 'package:cupo_x/core/models/site_config.dart';
+import 'package:cupo_x/core/models/vod_item.dart';
+import 'package:cupo_x/core/sources/cms_source_engine.dart';
+import 'package:cupo_x/core/sources/default_subscription_bootstrap.dart';
+import 'package:cupo_x/core/sources/live_engine.dart';
+import 'package:cupo_x/core/sources/pan_site_engine.dart';
+import 'package:cupo_x/core/sources/source_manager.dart';
+import 'package:cupo_x/core/sources/subscription_loader.dart';
+import 'package:cupo_x/core/storage/storage_service.dart';
+import 'package:cupo_x/core/utils/json_comment_stripper.dart';
+import 'package:cupo_x/core/utils/title_cleaner.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+
+void main() {
+  group('TitleCleaner', () {
+    test('cleans tags, bracket noise, and resolution suffixes for Douban', () {
+      expect(
+        TitleCleaner.cleanTitleForDouban(
+          '<修复夸父扫码>[4K]【国语】流浪地球2 2160P HDR 杜比视界 (2023)',
+        ),
+        '流浪地球2',
+      );
+      expect(
+        TitleCleaner.cleanTitleForDouban('【完结】繁花 - 4K高码率 中字'),
+        '繁花',
+      );
+      expect(
+        TitleCleaner.cleanSiteName('<修复扫码> 玩偶哥哥 | 4K线路'),
+        '玩偶哥哥',
+      );
+    });
+
+    test('suppresses garbage zero remarks and preserves valid remarks', () {
+      for (final junk in const [
+        '',
+        '0',
+        '0.0',
+        '评分: 0',
+        '评分：0.0',
+        '豆瓣: 0',
+        '豆瓣评分: 0.0分',
+        '更新至0集',
+        'null',
+        'N/A',
+        '暂无',
+        '---',
+      ]) {
+        expect(TitleCleaner.cleanRemarks(junk), isEmpty, reason: 'junk=$junk');
+      }
+
+      expect(TitleCleaner.cleanRemarks('<b>更新至12集</b>'), '更新至12集');
+      expect(TitleCleaner.cleanRemarks('HD中字'), 'HD中字');
+    });
+
+    test('extracts valid ratings and rejects zero or episode text', () {
+      expect(TitleCleaner.extractScore('0'), isNull);
+      expect(TitleCleaner.extractScore('0.0'), isNull);
+      expect(TitleCleaner.extractScore('评分: 0'), isNull);
+      expect(TitleCleaner.extractScore('豆瓣: 0.0'), isNull);
+      expect(TitleCleaner.extractScore('更新至10集'), isNull);
+      expect(TitleCleaner.extractScore('8.9'), 8.9);
+      expect(TitleCleaner.extractScore('豆瓣: 9.2分'), 9.2);
+      expect(TitleCleaner.extractScore('评分：10.0'), 10.0);
+    });
+
+    test('sorts episodes in natural numeric order', () {
+      final list = ['第10集', '第2集', '第1集', '第20集', '第3集'];
+      list.sort(TitleCleaner.naturalEpisodeCompare);
+      expect(list, ['第1集', '第2集', '第3集', '第10集', '第20集']);
+
+      final sList = ['S01E12.mkv', 'S01E02.mkv', 'S01E1.mkv', 'S01E10.mkv'];
+      sList.sort(TitleCleaner.naturalEpisodeCompare);
+      expect(sList, ['S01E1.mkv', 'S01E02.mkv', 'S01E10.mkv', 'S01E12.mkv']);
+    });
+  });
+
+  group('JsonCommentStripper', () {
+    test('strips line and block comments while keeping https:// inside strings', () {
+      const raw = '\uFEFF'
+          '{\n'
+          '  // Top comment\n'
+          '  "url": "https://cms.example.com/api.php/provide/vod/", // trailing comment\n'
+          '  /* multi-line\n'
+          '     block comment */\n'
+          '  "note": "keep /* not a comment */ and // inside string"\n'
+          '}\n';
+
+      final stripped = JsonCommentStripper.strip(raw);
+      final parsed = jsonDecode(stripped) as Map<String, dynamic>;
+      expect(parsed['url'], 'https://cms.example.com/api.php/provide/vod/');
+      expect(
+        parsed['note'],
+        'keep /* not a comment */ and // inside string',
+      );
+    });
+
+    test('decodes Base64 and TVBox **-prefixed subscription payloads', () {
+      const jsonText =
+          '// comment inside base64\n{"sites":[{"key":"demo","name":"Demo","type":1,"api":"https://cms.example.com/api"}]}';
+      final b64 = base64Encode(utf8.encode(jsonText));
+
+      final decodedDirect = JsonCommentStripper.decodeSubscriptionPayload(b64);
+      expect((jsonDecode(decodedDirect) as Map)['sites'], hasLength(1));
+
+      final tvboxWrapped = 'cupo_header**$b64';
+      final decodedWrapped =
+          JsonCommentStripper.decodeSubscriptionPayload(tvboxWrapped);
+      expect((jsonDecode(decodedWrapped) as Map)['sites'], hasLength(1));
+    });
+  });
+
+  group('CmsSourceEngine', () {
+    final engine = CmsSourceEngine();
+    const jsonSite = SiteConfig(
+      key: 'demo_cms_json',
+      name: '示例资源站',
+      type: SiteType.cmsJson,
+      apiUrl: 'https://cms.example.com/api.php/provide/vod/',
+    );
+    const xmlSite = SiteConfig(
+      key: 'demo_cms_xml',
+      name: '示例XML站',
+      type: SiteType.cmsXml,
+      apiUrl: 'https://cms.example.com/api.php/provide/vod/at/xml/',
+    );
+
+    test('parses Apple CMS v10 JSON home/detail and recognizes cloud links', () {
+      final sampleJson = {
+        'class': [
+          {'type_id': 1, 'type_name': '电影'},
+          {'type_id': 2, 'type_name': '连续剧'},
+        ],
+        'list': [
+          {
+            'vod_id': 1001,
+            'vod_name': '星际穿越',
+            'vod_pic': 'https://img.example.com/interstellar.jpg',
+            'vod_remarks': '4K超清',
+            'vod_year': '2014',
+            'vod_area': '美国',
+            'type_name': '科幻片',
+            'vod_douban_score': '9.4',
+            'vod_actor': '马修·麦康纳',
+            'vod_director': '克里斯托弗·诺兰',
+            'vod_content': '<p>近未来的地球黄沙遍野&nbsp;人类寻找新家园。</p>',
+            'vod_play_from': r'高速m3u8$$$夸克原画',
+            'vod_play_url':
+                r'正片$https://stream.example.com/1001.m3u8$$$4K原盘$https://pan.quark.cn/s/abc123def456?pwd=q1w2',
+          },
+          {
+            'vod_id': 1002,
+            'vod_name': '无评分示例',
+            'vod_pic': 'https://img.example.com/zero.jpg',
+            'vod_remarks': '评分: 0',
+            'vod_score': '0.0',
+          },
+        ],
+      };
+
+      final home = engine.parseJsonHome(sampleJson, jsonSite);
+      expect(home.categories, hasLength(2));
+      expect(home.items, hasLength(2));
+
+      final first = home.items.first;
+      expect(first.id, '1001');
+      expect(first.score, '9.4');
+      expect(first.content, '近未来的地球黄沙遍野 人类寻找新家园。');
+      expect(first.playSources, hasLength(2));
+      expect(first.playSources[0].name, '高速m3u8');
+      expect(
+        first.playSources[0].episodes.first.url,
+        'https://stream.example.com/1001.m3u8',
+      );
+      expect(first.playSources[0].episodes.first.isPanLink, isFalse);
+
+      final panEp = first.playSources[1].episodes.first;
+      expect(panEp.isPanLink, isTrue);
+      expect(panEp.panProvider, 'quark');
+      expect(panEp.url, 'https://pan.quark.cn/s/abc123def456');
+      expect(panEp.passcode, 'q1w2');
+
+      final second = home.items[1];
+      expect(second.remarks, isEmpty);
+      expect(second.score, isEmpty);
+    });
+
+    test('parses Apple CMS XML feed with categories and play sources', () {
+      const sampleXml = '''
+<?xml version="1.0" encoding="utf-8"?>
+<rss version="5.1">
+  <class>
+    <ty id="1">动作片</ty>
+    <ty id="2">喜剧片</ty>
+  </class>
+  <list page="1" pagecount="1" pagesize="20" recordcount="1">
+    <video>
+      <id>2048</id>
+      <name><![CDATA[盗梦空间]]></name>
+      <type>动作片</type>
+      <pic>https://img.example.com/inception.jpg</pic>
+      <note><![CDATA[蓝光原盘]]></note>
+      <year>2010</year>
+      <area>美国</area>
+      <score>9.4</score>
+      <director><![CDATA[克里斯托弗·诺兰]]></director>
+      <actor><![CDATA[莱昂纳多·迪卡普里奥]]></actor>
+      <des><![CDATA[<p>梦境盗窃团队执行植入任务。</p>]]></des>
+      <dl>
+        <dd flag="m3u8"><![CDATA[正片\$https://stream.example.com/2048.m3u8#花絮\$https://stream.example.com/2048_extra.m3u8]]></dd>
+        <dd flag="ucpan"><![CDATA[UC 4K\$https://drive.uc.cn/s/uc9876543210?pwd=abcd]]></dd>
+      </dl>
+    </video>
+  </list>
+</rss>
+''';
+
+      final home = engine.parseXmlHome(sampleXml, xmlSite);
+      expect(home.categories, hasLength(2));
+      expect(home.categories.first.typeName, '动作片');
+      expect(home.items, hasLength(1));
+
+      final vod = home.items.first;
+      expect(vod.id, '2048');
+      expect(vod.title, '盗梦空间');
+      expect(vod.score, '9.4');
+      expect(vod.playSources, hasLength(2));
+      expect(vod.playSources[0].episodes, hasLength(2));
+      expect(vod.playSources[1].episodes.first.panProvider, 'uc');
+      expect(vod.playSources[1].episodes.first.passcode, 'abcd');
+    });
+  });
+
+  group('PanSiteEngine', () {
+    final engine = PanSiteEngine();
+    const panSite = SiteConfig(
+      key: 'pan_demo',
+      name: '示例玩偶网盘站',
+      type: SiteType.panHtml,
+      apiUrl: 'https://pan-site.example.org',
+    );
+
+    test('parses MacCMS home categories and poster cards', () {
+      const html = '''
+<!doctype html>
+<html>
+  <body>
+    <header>
+      <nav>
+        <a href="/">首页</a>
+        <a href="/vodtype/1.html">电影</a>
+        <a href="/vodtype/2.html">剧集</a>
+        <a href="/vodtype/3.html">动漫</a>
+      </nav>
+    </header>
+    <div class="module-items">
+      <a class="module-poster-item" href="/voddetail/5566.html" title="沙丘2">
+        <div class="module-item-pic">
+          <img data-original="/upload/vod/dune2.jpg" alt="沙丘2" />
+        </div>
+        <div class="module-item-note">4K HDR</div>
+        <div class="module-poster-item-title">沙丘2</div>
+      </a>
+      <div class="stui-vodlist__box">
+        <a class="stui-vodlist__thumb" href="/voddetail/7788.html" title="三体" data-original="https://img.example.org/3body.jpg">
+          <span class="pic-text">全30集</span>
+        </a>
+        <div class="stui-vodlist__detail">
+          <h4 class="title"><a href="/voddetail/7788.html">三体</a></h4>
+        </div>
+      </div>
+    </div>
+  </body>
+</html>
+''';
+
+      final home = engine.parseHomeHtml(html, panSite);
+      expect(home.categories.map((c) => c.typeName).toList(), ['电影', '剧集', '动漫']);
+      expect(home.items, hasLength(2));
+      expect(home.items[0].id, '/voddetail/5566.html');
+      expect(home.items[0].title, '沙丘2');
+      expect(
+        home.items[0].posterUrl,
+        'https://pan-site.example.org/upload/vod/dune2.jpg',
+      );
+      expect(home.items[0].remarks, '4K HDR');
+      expect(home.items[1].id, '/voddetail/7788.html');
+      expect(home.items[1].title, '三体');
+      expect(home.items[1].remarks, '全30集');
+    });
+
+    test('extracts detail metadata, Quark/UC share links and passcodes', () {
+      const detailHtml = '''
+<!doctype html>
+<html>
+  <body>
+    <div class="module-info-heading"><h1>沙丘2</h1></div>
+    <div class="module-info-poster">
+      <img data-original="https://img.example.org/dune2_hd.jpg" />
+    </div>
+    <div class="module-info-tag-link">
+      <a href="/vodshow/1---2024.html">2024</a>
+      <a href="/vodshow/1-美国.html">美国</a>
+    </div>
+    <div class="module-info-item">导演：丹尼斯·维伦纽瓦</div>
+    <div class="module-info-item">主演：提莫西·查拉梅 / 赞达亚</div>
+    <div class="module-info-item">豆瓣评分：8.2</div>
+    <div class="module-info-introduction-content">保罗·厄崔迪与弗雷曼人联手踏上复仇之路。</div>
+    <div class="module-row-one">
+      <div class="module-row-title"><h4>沙丘2 2160P 杜比视界</h4></div>
+      <a href="https://pan.quark.cn/s/99aa88bb77cc">夸克下载</a>
+      <span>提取码：x9y8</span>
+    </div>
+    <div class="module-row-one">
+      <div class="module-row-title"><h4>沙丘2 UC原盘</h4></div>
+      <a href="https://drive.uc.cn/s/112233aabbcc?pwd=m4n5">UC网盘</a>
+    </div>
+  </body>
+</html>
+''';
+
+      final vod = engine.parseDetailHtml(detailHtml, panSite, '5566');
+      expect(vod.title, '沙丘2');
+      expect(vod.year, '2024');
+      expect(vod.area, '美国');
+      expect(vod.director, '丹尼斯·维伦纽瓦');
+      expect(vod.score, '8.2');
+      expect(vod.playSources, hasLength(2));
+
+      final quarkSource = vod.playSources.firstWhere((s) => s.name == '夸克网盘');
+      expect(quarkSource.episodes, hasLength(1));
+      expect(
+        quarkSource.episodes.first.url,
+        'https://pan.quark.cn/s/99aa88bb77cc',
+      );
+      expect(quarkSource.episodes.first.passcode, 'x9y8');
+      expect(quarkSource.episodes.first.panProvider, 'quark');
+
+      final ucSource = vod.playSources.firstWhere((s) => s.name == 'UC 网盘');
+      expect(ucSource.episodes, hasLength(1));
+      expect(ucSource.episodes.first.url, 'https://drive.uc.cn/s/112233aabbcc');
+      expect(ucSource.episodes.first.passcode, 'm4n5');
+      expect(ucSource.episodes.first.panProvider, 'uc');
+    });
+  });
+
+  group('LiveEngine', () {
+    final engine = LiveEngine();
+
+    test('parses #EXTM3U and merges multi-line backup URLs per channel', () {
+      const m3u = '''
+#EXTM3U
+#EXTINF:-1 tvg-id="cctv1" tvg-logo="https://logo.example.net/cctv1.png" group-title="央视",CCTV-1 综合
+#EXTVLCOPT:http-user-agent=CustomTV/1.0
+https://live.example.net/cctv1_line1.m3u8
+#EXTINF:-1 group-title="央视",CCTV-1 综合
+https://live.example.net/cctv1_line2.m3u8
+#EXTINF:-1 group-title="卫视",湖南卫视
+https://live.example.net/hunan.m3u8
+''';
+
+      final groups = engine.parse(m3u);
+      expect(groups, hasLength(2));
+      expect(groups[0].name, '央视');
+      expect(groups[0].channels, hasLength(1));
+      expect(groups[0].channels.first.name, 'CCTV-1 综合');
+      expect(groups[0].channels.first.urls, [
+        'https://live.example.net/cctv1_line1.m3u8',
+        'https://live.example.net/cctv1_line2.m3u8',
+      ]);
+      expect(groups[0].channels.first.headers['User-Agent'], 'CustomTV/1.0');
+      expect(groups[1].name, '卫视');
+      expect(groups[1].channels.first.urls, [
+        'https://live.example.net/hunan.m3u8',
+      ]);
+    });
+
+    test('parses TVBox #genre# txt format and aggregates backup streams', () {
+      const txt = '''
+央视频道,#genre#
+CCTV-1,https://live.example.net/c1_a.m3u8#https://live.example.net/c1_b.m3u8
+CCTV-1,https://live.example.net/c1_c.m3u8\$备用线路
+CCTV-1,https://live.example.net/c1_a.m3u8
+
+电影轮播,#genre#
+经典港片,https://live.example.net/hk.m3u8
+''';
+
+      final groups = engine.parse(txt);
+      expect(groups, hasLength(2));
+      expect(groups[0].name, '央视频道');
+      expect(groups[0].channels.first.urls, [
+        'https://live.example.net/c1_a.m3u8',
+        'https://live.example.net/c1_b.m3u8',
+        'https://live.example.net/c1_c.m3u8',
+      ]);
+      expect(groups[1].name, '电影轮播');
+      expect(groups[1].channels.first.name, '经典港片');
+    });
+  });
+
+  group('SubscriptionLoader', () {
+    final loader = SubscriptionLoader();
+
+    test('parses commented TVBox JSON, counts skipped .jar spiders, keeps native sites', () {
+      const tvboxJson = '''
+// CupO-X test subscription
+{
+  /* Android JAR spiders should be filtered out safely */
+  "sites": [
+    {
+      "key": "jar_spider_1",
+      "name": "安卓Jar源1",
+      "type": 3,
+      "api": "csp_DemoSpider",
+      "searchable": 1
+    },
+    {
+      "key": "jar_spider_2",
+      "name": "安卓Jar源2",
+      "type": 3,
+      "api": "csp_AnotherSpider",
+      "jar": "https://cdn.example.com/spider.jar"
+    },
+    {
+      "key": "native_json",
+      "name": "<修复> 原生JSON站",
+      "type": 1,
+      "api": "https://cms.example.com/api.php/provide/vod/",
+      "searchable": 1,
+      "quickSearch": 1
+    },
+    {
+      "key": "native_xml",
+      "name": "原生XML站",
+      "type": 0,
+      "api": "https://cms.example.com/api.php/provide/vod/at/xml/",
+      "searchable": 1
+    },
+    {
+      "key": "native_pan",
+      "name": "玩偶网盘目录",
+      "type": "panHtml",
+      "api": "https://pan-site.example.org"
+    }
+  ],
+  "lives": [
+    {
+      "name": "测试直播源",
+      "url": "./live/channels.m3u"
+    }
+  ]
+}
+''';
+
+      final result = loader.parseSubscriptionText(
+        tvboxJson,
+        baseUrl: 'https://sub.example.com/config/tv.json',
+      );
+      expect(result.skippedJarCount, 2);
+      expect(result.sites, hasLength(3));
+      expect(result.sites[0].name, '原生JSON站');
+      expect(result.sites[0].type, SiteType.cmsJson);
+      expect(result.sites[1].type, SiteType.cmsXml);
+      expect(result.sites[2].type, SiteType.panHtml);
+      expect(result.lives, hasLength(1));
+      expect(
+        result.lives.first.url,
+        'https://sub.example.com/config/live/channels.m3u',
+      );
+      expect(result.warnings, isNotEmpty);
+    });
+  });
+
+  group('PanResolver, MediaMetaService, StorageService & SourceManager', () {
+    test('detects Quark/UC links, sorts naturally, and throws clear auth error without cookie', () async {
+      SharedPreferences.setMockInitialValues({});
+      final tempDir = Directory.systemTemp.createTempSync('cupox_test_');
+      addTearDown(() => tempDir.deleteSync(recursive: true));
+
+      final storage = StorageService(supportDirectory: tempDir);
+      await storage.init();
+      final resolver = PanResolver(storage: storage);
+
+      expect(
+        PanResolver.detectProvider('https://pan.quark.cn/s/abc123def'),
+        PanProvider.quark,
+      );
+      expect(
+        PanResolver.detectProvider('https://drive.uc.cn/s/xyz987654'),
+        PanProvider.uc,
+      );
+      expect(
+        PanResolver.detectProvider('https://stream.example.com/video.m3u8'),
+        isNull,
+      );
+
+      final sorted = PanResolver.sortEpisodesNaturally(const [
+        PlayEpisode(name: 'E12.mkv', url: 'https://pan.quark.cn/s/abc'),
+        PlayEpisode(name: 'E2.mkv', url: 'https://pan.quark.cn/s/abc'),
+        PlayEpisode(name: 'E1.mkv', url: 'https://pan.quark.cn/s/abc'),
+      ]);
+      expect(sorted.map((e) => e.name).toList(), ['E1.mkv', 'E2.mkv', 'E12.mkv']);
+
+      await expectLater(
+        () => resolver.resolvePlayableStream(
+          const PlayEpisode(
+            name: '第1集',
+            url: 'https://pan.quark.cn/s/abc123def',
+            panProvider: 'quark',
+          ),
+        ),
+        throwsA(
+          isA<PanAuthRequiredException>().having(
+            (e) => e.message,
+            'message',
+            contains('扫码登录夸克网盘'),
+          ),
+        ),
+      );
+
+      // Direct non-pan URL resolves immediately.
+      final direct = await resolver.resolvePlayableStream(
+        const PlayEpisode(
+          name: '正片',
+          url: 'https://stream.example.com/play.m3u8',
+        ),
+      );
+      expect(direct.url, 'https://stream.example.com/play.m3u8');
+    });
+
+    test('MediaMetaService attaches Douban Referer header and prefers 16:9 HD stills', () {
+      final headers = MediaMetaService.imageHeadersFor(
+        'https://img9.doubanio.com/view/photo/l/public/p123456.jpg',
+      );
+      expect(headers['Referer'], 'https://m.douban.com/');
+      expect(MediaMetaService.imageHeadersFor('https://img.example.com/a.jpg'), isEmpty);
+
+      final picked = MediaMetaService.pickBestLandscapePhotoUrl([
+        {
+          'image': {
+            'large': {
+              'url': 'https://img9.doubanio.com/portrait.jpg',
+              'width': 1000,
+              'height': 1500,
+            },
+          },
+        },
+        {
+          'image': {
+            'large': {
+              'url': 'https://img9.doubanio.com/still_hd.jpg',
+              'width': 1920,
+              'height': 1080,
+            },
+          },
+        },
+        {
+          'image': {
+            'large': {
+              'url': 'https://img9.doubanio.com/still_small.jpg',
+              'width': 900,
+              'height': 600,
+            },
+          },
+        },
+      ]);
+      expect(picked, 'https://img9.doubanio.com/still_hd.jpg');
+    });
+
+    test('StorageService persists watch history, meta cache, and SWR home snapshot', () async {
+      SharedPreferences.setMockInitialValues({});
+      final tempDir = Directory.systemTemp.createTempSync('cupox_storage_');
+      addTearDown(() => tempDir.deleteSync(recursive: true));
+
+      final storage = StorageService(supportDirectory: tempDir);
+      await storage.init();
+
+      await storage.upsertWatchHistory(
+        WatchHistoryItem(
+          vodKey: 'site1::100',
+          siteKey: 'site1',
+          siteName: '站源1',
+          vodId: '100',
+          title: '星际穿越',
+          episodeName: '第1集',
+          positionMs: 120000,
+          durationMs: 3600000,
+          updatedAt: DateTime.now().millisecondsSinceEpoch,
+        ),
+      );
+      await storage.updateWatchProgress(
+        siteKey: 'site1',
+        vodId: '100',
+        positionMs: 600000,
+        durationMs: 3600000,
+      );
+      final record = storage.findWatchHistory('site1', '100');
+      expect(record, isNotNull);
+      expect(record!.positionMs, 600000);
+
+      final meta = MediaMeta(
+        cleanTitle: '星际穿越',
+        doubanId: '1889243',
+        backdropUrl: 'https://img9.doubanio.com/still.jpg',
+        rating: 9.4,
+        year: '2014',
+        cachedAt: DateTime.now().millisecondsSinceEpoch,
+      );
+      await storage.writeMediaMeta('星际穿越|2014', meta);
+      final cachedMeta = await storage.readMediaMeta('星际穿越|2014');
+      expect(cachedMeta?.doubanId, '1889243');
+
+      const snapshot = HomePageData(
+        categories: [VodCategory(typeId: '1', typeName: '电影')],
+        items: [
+          VodItem(id: '1', siteKey: 'site1', siteName: '站源1', title: '测试影片'),
+        ],
+      );
+      await storage.writeHomeSnapshot('site1', snapshot);
+      final readSnap = await storage.readHomeSnapshot('site1');
+      expect(readSnap?.items.first.title, '测试影片');
+
+      // SourceManager guarantees pan sites are ranked ahead of normal CMS sites.
+      final ordered = SourceManager.sortSearchChunks(const [
+        SearchChunk(siteKey: 'cms1', siteName: '普通站', isPanSite: false),
+        SearchChunk(siteKey: 'wogg', siteName: '玩偶站', isPanSite: true),
+        SearchChunk(siteKey: 'cms2', siteName: '普通站2', isPanSite: false),
+      ]);
+      expect(ordered.first.isPanSite, isTrue);
+      expect(ordered.first.siteKey, 'wogg');
+    });
+
+    test('Regression: malformed XML, bare ampersand, BOM and PHP prefix tolerance', () {
+      final cms = CmsSourceEngine();
+      const xmlSite = SiteConfig(
+        key: 'xml_reg',
+        name: 'XML容错站',
+        type: SiteType.cmsXml,
+        apiUrl: 'https://cms.example.com/api.php/provide/vod/at/xml/',
+      );
+
+      const dirtyXml = '\uFEFFWarning: deprecated header\n'
+          '<rss version="5.1"><list>'
+          '<video><id>9</id><name>Tom & Jerry</name><note>HD & 4K</note></video>'
+          '</list></rss>';
+      final parsed = cms.parseXmlHome(dirtyXml, xmlSite);
+      expect(parsed.items, hasLength(1));
+      expect(parsed.items.first.title, 'Tom & Jerry');
+      expect(parsed.items.first.remarks, 'HD & 4K');
+
+      final broken = cms.parseXmlHome('<rss><broken><unclosed>', xmlSite);
+      expect(broken.isEmpty, isTrue);
+    });
+
+    test('Regression: concurrent StorageService atomic writes never race or throw', () async {
+      SharedPreferences.setMockInitialValues({});
+      final tempDir = Directory.systemTemp.createTempSync('cupox_concurrent_');
+      addTearDown(() => tempDir.deleteSync(recursive: true));
+
+      final storage = StorageService(supportDirectory: tempDir);
+      await storage.init();
+
+      final futures = <Future<void>>[];
+      for (var i = 0; i < 20; i++) {
+        futures.add(
+          storage.writeMediaMeta(
+            'movie_$i|2024',
+            MediaMeta(
+              cleanTitle: '电影 $i',
+              rating: 8.5,
+              cachedAt: DateTime.now().millisecondsSinceEpoch,
+            ),
+          ),
+        );
+        futures.add(
+          storage.writeHomeSnapshot(
+            'site_1',
+            HomePageData(
+              items: [
+                VodItem(
+                  id: '$i',
+                  siteKey: 'site_1',
+                  siteName: '站1',
+                  title: '片$i',
+                ),
+              ],
+            ),
+          ),
+        );
+      }
+      await Future.wait(futures);
+      expect(await storage.getMediaMetaCacheCount(), 20);
+      expect((await storage.readHomeSnapshot('site_1'))?.items, hasLength(1));
+    });
+
+    test('Regression: UC 401 rejected, cloud filename matching, multi-repo cycle guard', () async {
+      // UC 401 / unauthorized / zero-quota must return null (no false positive).
+      expect(
+        UcDriveEngine.parseVerifyResponse(
+          memberJson: {'status': 401, 'message': 'unauthorized', 'data': {}},
+        ),
+        isNull,
+      );
+      expect(
+        UcDriveEngine.parseVerifyResponse(
+          memberJson: {
+            'status': 200,
+            'data': {'total_capacity': 0, 'use_capacity': 0},
+          },
+        ),
+        isNull,
+      );
+      final validUc = UcDriveEngine.parseVerifyResponse(
+        memberJson: {
+          'status': 200,
+          'data': {
+            'nickname': '测试用户',
+            'total_capacity': 1024 * 1024 * 1024,
+            'use_capacity': 1024,
+            'member_type': 'SVIP',
+          },
+        },
+      );
+      expect(validUc?.nickname, '测试用户');
+      expect(validUc?.isVip, isTrue);
+
+      // Cloud filename reuse matches both original and extension-stripped names.
+      expect(QuarkDriveEngine.matchesFileName('E01.4K.mkv', 'E01.4K.mkv'), isTrue);
+      expect(QuarkDriveEngine.matchesFileName('E01.4K.mkv', 'E01.4K'), isTrue);
+      expect(QuarkDriveEngine.matchesFileName('E02.4K.mkv', 'E01.4K'), isFalse);
+
+      const ep = PlayEpisode(
+        name: 'E01.4K',
+        url: 'https://pan.quark.cn/s/abc',
+        panProvider: 'quark',
+        panFid: 'f1',
+        panFileToken: 't1',
+        panFileName: 'E01.4K.mkv',
+      );
+      expect(PlayEpisode.fromJson(ep.toJson()).panFileName, 'E01.4K.mkv');
+
+      // Douban Referer applies to both doubanio.com and douban.com.
+      expect(
+        MediaMetaService.imageHeadersFor('https://img.douban.com/a.jpg')['Referer'],
+        'https://m.douban.com/',
+      );
+
+      // Multi-warehouse cycle & depth protection.
+      final loader = SubscriptionLoader();
+      await expectLater(
+        () => loader.loadFromUrl(
+          'https://sub.example.com/loop.json',
+          visited: {'https://sub.example.com/loop.json'},
+        ),
+        throwsA(isA<FormatException>()),
+      );
+      await expectLater(
+        () => loader.loadFromUrl(
+          'https://sub.example.com/deep.json',
+          depth: 4,
+        ),
+        throwsA(isA<FormatException>()),
+      );
+    });
+  });
+
+  group('DefaultSubscriptionBootstrap', () {
+    test('loads offline Base64 fallback on empty DB and never overwrites user custom sites', () async {
+      SharedPreferences.setMockInitialValues({});
+      final tempDir = Directory.systemTemp.createTempSync('cupox_boot_1_');
+      addTearDown(() => tempDir.deleteSync(recursive: true));
+
+      final storage = StorageService(supportDirectory: tempDir);
+      await storage.init();
+      final manager = SourceManager(storage: storage);
+      await manager.init();
+
+      const fallbackJson = '''
+{
+  "sites": [
+    {
+      "key": "fallback_pan",
+      "name": "离线兜底网盘站",
+      "type": "panHtml",
+      "api": "https://pan-fallback.example.org"
+    },
+    {
+      "key": "fallback_cms",
+      "name": "离线兜底CMS站",
+      "type": 1,
+      "api": "https://cms-fallback.example.com/api.php/provide/vod/"
+    }
+  ]
+}
+''';
+      final fallbackB64 = base64Encode(utf8.encode(fallbackJson));
+      final bootstrap = DefaultSubscriptionBootstrap(
+        defaultSubUrl: 'https://sub.example.com/default.json',
+        defaultSubB64: fallbackB64,
+      );
+
+      // 1. First cold start (empty local DB): loads offline Base64 fallback.
+      final appliedFirst = await bootstrap.applyOfflineFallbackIfNeeded(manager);
+      expect(appliedFirst, isTrue);
+      expect(manager.sites, hasLength(2));
+      expect(manager.sites.first.key, 'fallback_pan');
+      expect(
+        storage.subscriptionUrl,
+        'https://sub.example.com/default.json',
+      );
+
+      // 2. User replaces with their own custom site & subscription URL.
+      await manager.importSubscriptionText(
+        '{"sites":[{"key":"user_own","name":"用户自选站","type":1,"api":"https://user.example.com/api.php/provide/vod/"}]}',
+        baseUrl: 'https://user.example.com/my.json',
+      );
+      expect(manager.sites.map((s) => s.key).toList(), ['user_own']);
+
+      // 3. Subsequent launches must NOT overwrite user's sites (neither offline nor remote).
+      final appliedSecond = await bootstrap.applyOfflineFallbackIfNeeded(manager);
+      expect(appliedSecond, isFalse);
+
+      final refreshedRemote = await bootstrap.refreshRemoteSilently(
+        manager,
+        remoteFetcher: (_) async => const SubscriptionImportResult(
+          sites: [
+            SiteConfig(
+              key: 'should_not_apply',
+              name: '不应覆盖',
+              type: SiteType.cmsJson,
+              apiUrl: 'https://override.example.com/api',
+            ),
+          ],
+        ),
+      );
+      expect(refreshedRemote, isFalse);
+      expect(manager.sites.map((s) => s.key).toList(), ['user_own']);
+    });
+
+    test('remote silent refresh failure or empty result preserves existing local sites', () async {
+      SharedPreferences.setMockInitialValues({});
+      final tempDir = Directory.systemTemp.createTempSync('cupox_boot_2_');
+      addTearDown(() => tempDir.deleteSync(recursive: true));
+
+      final storage = StorageService(supportDirectory: tempDir);
+      await storage.init();
+      final manager = SourceManager(storage: storage);
+      await manager.init();
+
+      final fallbackB64 = base64Encode(
+        utf8.encode(
+          '{"sites":[{"key":"local_keep","name":"本地保留站","type":1,"api":"https://keep.example.com/api.php/provide/vod/"}]}',
+        ),
+      );
+      final bootstrap = DefaultSubscriptionBootstrap(
+        defaultSubUrl: 'https://sub.example.com/default.json',
+        defaultSubB64: fallbackB64,
+      );
+
+      await bootstrap.applyOfflineFallbackIfNeeded(manager);
+      expect(manager.sites.map((s) => s.key).toList(), ['local_keep']);
+
+      // Case A: network exception during remote silent refresh -> must keep local sites.
+      final failedNet = await bootstrap.refreshRemoteSilently(
+        manager,
+        remoteFetcher: (_) async => throw const SocketException('offline'),
+      );
+      expect(failedNet, isFalse);
+      expect(manager.sites.map((s) => s.key).toList(), ['local_keep']);
+
+      // Case B: remote returns 0 valid sites -> must keep local sites.
+      final emptyRemote = await bootstrap.refreshRemoteSilently(
+        manager,
+        remoteFetcher: (_) async => const SubscriptionImportResult(
+          sites: [],
+          skippedJarCount: 3,
+        ),
+      );
+      expect(emptyRemote, isFalse);
+      expect(manager.sites.map((s) => s.key).toList(), ['local_keep']);
+    });
+  });
+}

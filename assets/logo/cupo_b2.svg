@@ -1,0 +1,148 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512">
+  <defs>
+    <!-- Cinema Obsidian Stage -->
+    <radialGradient id="bgB2" cx="256" cy="170" r="390" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#191B24"/>
+      <stop offset="54%" stop-color="#0B0C11"/>
+      <stop offset="100%" stop-color="#050608"/>
+    </radialGradient>
+
+    <!-- Focal crimson theater glow illuminating the focal "O" -->
+    <radialGradient id="oSpotlightB2" cx="326" cy="256" r="185" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#E50914" stop-opacity="0.34"/>
+      <stop offset="48%" stop-color="#A6040D" stop-opacity="0.11"/>
+      <stop offset="100%" stop-color="#050608" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- Brushed Platinum-Silver Folded Ribbon Gradients for "C" -->
+    <linearGradient id="platSpineB2" x1="0" y1="150" x2="0" y2="362" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#8C94A6"/>
+      <stop offset="30%" stop-color="#C8D0DF"/>
+      <stop offset="70%" stop-color="#B0B8C9"/>
+      <stop offset="100%" stop-color="#767E90"/>
+    </linearGradient>
+    <linearGradient id="platTopB2" x1="106" y1="148" x2="276" y2="210" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="55%" stop-color="#EAEFF7"/>
+      <stop offset="100%" stop-color="#C4CCD9"/>
+    </linearGradient>
+    <linearGradient id="platBotB2" x1="106" y1="364" x2="276" y2="302" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#BAC2D1"/>
+      <stop offset="52%" stop-color="#E6EBF5"/>
+      <stop offset="100%" stop-color="#FFFFFF"/>
+    </linearGradient>
+
+    <!-- Radiant Netflix Cinema Red Folded Ribbon Gradients for focal "O" -->
+    <linearGradient id="redSpineB2" x1="0" y1="162" x2="0" y2="350" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#8E030A"/>
+      <stop offset="30%" stop-color="#CA0711"/>
+      <stop offset="70%" stop-color="#B3050E"/>
+      <stop offset="100%" stop-color="#740207"/>
+    </linearGradient>
+    <linearGradient id="redTopB2" x1="242" y1="162" x2="404" y2="218" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FF2D3A"/>
+      <stop offset="50%" stop-color="#E50914"/>
+      <stop offset="100%" stop-color="#C40610"/>
+    </linearGradient>
+    <linearGradient id="redBotB2" x1="242" y1="350" x2="404" y2="294" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#B5050E"/>
+      <stop offset="48%" stop-color="#E50914"/>
+      <stop offset="100%" stop-color="#FF2835"/>
+    </linearGradient>
+
+    <!-- Clean fold shadows -->
+    <linearGradient id="foldDownPlat" x1="0" y1="202" x2="0" y2="256" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#06080E" stop-opacity="0.72"/>
+      <stop offset="50%" stop-color="#06080E" stop-opacity="0.24"/>
+      <stop offset="100%" stop-color="#06080E" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="foldUpPlat" x1="0" y1="310" x2="0" y2="256" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#06080E" stop-opacity="0.72"/>
+      <stop offset="50%" stop-color="#06080E" stop-opacity="0.24"/>
+      <stop offset="100%" stop-color="#06080E" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="foldDownRed" x1="0" y1="206" x2="0" y2="256" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#000000" stop-opacity="0.78"/>
+      <stop offset="50%" stop-color="#000000" stop-opacity="0.26"/>
+      <stop offset="100%" stop-color="#000000" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="foldUpRed" x1="0" y1="306" x2="0" y2="256" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#000000" stop-opacity="0.78"/>
+      <stop offset="50%" stop-color="#000000" stop-opacity="0.26"/>
+      <stop offset="100%" stop-color="#000000" stop-opacity="0"/>
+    </linearGradient>
+
+    <clipPath id="clipCSpineB2"><rect x="108" y="210" width="44" height="92"/></clipPath>
+    <clipPath id="clipOLSpineB2"><rect x="246" y="216" width="42" height="80"/></clipPath>
+    <clipPath id="clipORSpineB2"><rect x="362" y="216" width="42" height="80"/></clipPath>
+  </defs>
+
+  <!-- Layer 0: Cinema Obsidian Stage + Crimson Spotlight on O -->
+  <rect width="512" height="512" fill="url(#bgB2)"/>
+  <circle cx="326" cy="256" r="185" fill="url(#oSpotlightB2)"/>
+
+  <!-- Layer 1: Brushed Platinum Folded-Ribbon "C" reaching out to embrace "O" (x=108..282, y=148..364) -->
+  <g>
+    <rect x="108" y="210" width="44" height="92" fill="url(#platSpineB2)"/>
+    <g clip-path="url(#clipCSpineB2)">
+      <rect x="104" y="202" width="52" height="54" fill="url(#foldDownPlat)"/>
+      <rect x="104" y="256" width="52" height="54" fill="url(#foldUpPlat)"/>
+    </g>
+    <!-- Upper Platinum Ribbon -->
+    <path d="M 108 212
+             C 108 164, 138 148, 192 148
+             L 276 148
+             C 281 148, 284 152, 282 157
+             L 268 192
+             C 266 196, 262 198, 257 198
+             L 188 198
+             C 166 198, 156 206, 148 222
+             L 108 212 Z"
+          fill="url(#platTopB2)"/>
+    <!-- Lower Platinum Ribbon -->
+    <path d="M 108 300
+             L 148 290
+             C 156 306, 166 314, 188 314
+             L 257 314
+             C 262 314, 266 316, 268 320
+             L 282 355
+             C 284 360, 281 364, 276 364
+             L 192 364
+             C 138 364, 108 348, 108 300 Z"
+          fill="url(#platBotB2)"/>
+  </g>
+
+  <!-- Layer 2: Focal Luminous Netflix Cinema-Red Folded-Ribbon "O" (x=246..404, y=162..350) -->
+  <g>
+    <rect x="246" y="216" width="42" height="80" fill="url(#redSpineB2)"/>
+    <rect x="362" y="216" width="42" height="80" fill="url(#redSpineB2)"/>
+    <g clip-path="url(#clipOLSpineB2)">
+      <rect x="242" y="206" width="50" height="50" fill="url(#foldDownRed)"/>
+      <rect x="242" y="256" width="50" height="50" fill="url(#foldUpRed)"/>
+    </g>
+    <g clip-path="url(#clipORSpineB2)">
+      <rect x="358" y="206" width="50" height="50" fill="url(#foldDownRed)"/>
+      <rect x="358" y="256" width="50" height="50" fill="url(#foldUpRed)"/>
+    </g>
+    <!-- O Top Sweeping Folded Ribbon -->
+    <path d="M 246 218
+             C 246 176, 276 162, 325 162
+             C 374 162, 404 176, 404 218
+             L 368 228
+             C 362 216, 348 209, 325 209
+             C 302 209, 288 216, 282 228
+             L 246 218 Z"
+          fill="url(#redTopB2)"/>
+    <path d="M 252 206 C 256 176, 282 165, 325 165 C 368 165, 394 176, 398 206"
+          fill="none" stroke="#FFA3A8" stroke-opacity="0.34" stroke-width="2" stroke-linecap="round"/>
+    <!-- O Bottom Sweeping Folded Ribbon -->
+    <path d="M 246 294
+             L 282 284
+             C 288 296, 302 303, 325 303
+             C 348 303, 362 296, 368 284
+             L 404 294
+             C 404 336, 374 350, 325 350
+             C 276 350, 246 336, 246 294 Z"
+          fill="url(#redBotB2)"/>
+  </g>
+</svg>

@@ -1,0 +1,76 @@
+name: Private Windows Build (Manual Artifact Only)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-windows-private:
+    name: Build Windows x64 (Private Artifact)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Flutter (stable)
+        uses: subosito/flutter-action@v2
+        with:
+          channel: 'stable'
+          cache: true
+
+      - name: Install dependencies
+        run: flutter pub get
+
+      - name: Build Windows Release with optional private defines
+        shell: pwsh
+        env:
+          PRIVATE_SUB_URL: ${{ secrets.PRIVATE_SUB_URL }}
+          PRIVATE_SUB_B64: ${{ secrets.PRIVATE_SUB_B64 }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $defines = @{}
+          if (-not [string]::IsNullOrWhiteSpace($env:PRIVATE_SUB_URL)) {
+            $defines['CUPO_DEFAULT_SUB_URL'] = $env:PRIVATE_SUB_URL.Trim()
+          }
+          if (-not [string]::IsNullOrWhiteSpace($env:PRIVATE_SUB_B64)) {
+            $defines['CUPO_DEFAULT_SUB_B64'] = $env:PRIVATE_SUB_B64.Trim()
+          }
+          $defineFile = Join-Path $env:RUNNER_TEMP 'cupo_private_defines.json'
+          try {
+            if ($defines.Count -gt 0) {
+              $defines | ConvertTo-Json -Compress | Set-Content -Path $defineFile -Encoding utf8NoBOM
+              & flutter build windows --release "--dart-define-from-file=$defineFile"
+            } else {
+              & flutter build windows --release
+            }
+            if ($LASTEXITCODE -ne 0) {
+              throw "flutter build windows --release failed with exit code $LASTEXITCODE"
+            }
+          } finally {
+            if (Test-Path $defineFile) {
+              Remove-Item -Path $defineFile -Force
+            }
+          }
+
+      - name: Package portable private Windows ZIP
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $releaseDir = 'build\windows\x64\runner\Release'
+          if (-not (Test-Path "$releaseDir\CupO-X.exe")) {
+            throw "Expected CupO-X.exe not found in $releaseDir"
+          }
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          $zipPath = 'dist\CupO-X-windows-x64-private.zip'
+          Compress-Archive -Path "$releaseDir\*" -DestinationPath $zipPath -Force
+          Get-Item $zipPath | Format-List Name, Length
+
+      - name: Upload private Windows artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: CupO-X-windows-x64-private
+          path: dist/CupO-X-windows-x64-private.zip
+          retention-days: 7
+          if-no-files-found: error

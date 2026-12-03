@@ -1,0 +1,326 @@
+import 'package:material_ui/material_ui.dart';
+
+import '../../core/models/media_meta.dart';
+import '../../core/models/vod_item.dart';
+import '../../core/sources/source_manager.dart';
+import '../../core/utils/title_cleaner.dart';
+import '../theme/cupo_theme.dart';
+import '../widgets/cinema_backdrop.dart';
+import '../widgets/poster_card.dart';
+
+/// Browse Cinema Wall: compact `CinemaBackdrop` synced to hovered/focused card,
+/// category pill strip, adaptive multi-column poster grid (3 cols mobile, 5-6
+/// cols desktop/TV), and automatic infinite scroll pagination.
+class BrowsePage extends StatefulWidget {
+  const BrowsePage({
+    super.key,
+    required this.sourceManager,
+    required this.onOpenDetail,
+  });
+
+  final SourceManager sourceManager;
+  final ValueChanged<VodItem> onOpenDetail;
+
+  @override
+  State<BrowsePage> createState() => _BrowsePageState();
+}
+
+class _BrowsePageState extends State<BrowsePage> {
+  final ScrollController _scrollController = ScrollController();
+
+  String _selectedTypeId = '';
+  String _lastSiteKey = '';
+  int _requestSeq = 0;
+  int _page = 1;
+  bool _isLoading = false;
+  bool _hasMore = true;
+  final List<VodItem> _items = [];
+
+  VodItem? _previewItem;
+  MediaMeta? _previewMeta;
+  String _lastMetaKey = '';
+
+  @override
+  void initState() {
+    super.initState();
+    widget.sourceManager.addListener(_onManagerChanged);
+    _scrollController.addListener(_onScroll);
+    _syncSiteAndLoad();
+  }
+
+  @override
+  void dispose() {
+    widget.sourceManager.removeListener(_onManagerChanged);
+    _scrollController.dispose();
+    super.dispose();
+  }
+
+  void _onManagerChanged() {
+    if (!mounted) return;
+    final activeKey = widget.sourceManager.activeSite?.key ?? '';
+    if (activeKey != _lastSiteKey) {
+      _syncSiteAndLoad();
+    } else if (_selectedTypeId.isEmpty &&
+        widget.sourceManager.homeData.categories.isNotEmpty) {
+      _syncSiteAndLoad();
+    } else {
+      setState(() {});
+    }
+  }
+
+  void _syncSiteAndLoad() {
+    _lastSiteKey = widget.sourceManager.activeSite?.key ?? '';
+    _previewItem = null;
+    _previewMeta = null;
+    _lastMetaKey = '';
+    final categories = widget.sourceManager.homeData.categories;
+    if (categories.isNotEmpty) {
+      _selectCategory(categories.first.typeId);
+    } else {
+      _requestSeq++;
+      setState(() {
+        _selectedTypeId = '';
+        _isLoading = false;
+        _hasMore = false;
+        _items
+          ..clear()
+          ..addAll(widget.sourceManager.homeData.items);
+        if (_items.isNotEmpty) _updatePreview(_items.first, notify: false);
+      });
+    }
+  }
+
+  Future<void> _selectCategory(String typeId) async {
+    _requestSeq++;
+    setState(() {
+      _selectedTypeId = typeId;
+      _page = 1;
+      _isLoading = false;
+      _hasMore = true;
+      _items.clear();
+      _previewItem = null;
+      _previewMeta = null;
+      _lastMetaKey = '';
+    });
+    await _loadNextPage();
+  }
+
+  Future<void> _loadNextPage() async {
+    if (_isLoading || !_hasMore || _selectedTypeId.isEmpty) return;
+    final seq = _requestSeq;
+    setState(() => _isLoading = true);
+    try {
+      final fetched = await widget.sourceManager.loadCategory(
+        _selectedTypeId,
+        page: _page,
+      );
+      if (!mounted || seq != _requestSeq) return;
+      setState(() {
+        if (fetched.isEmpty) {
+          _hasMore = false;
+        } else {
+          final existing = _items.map((e) => e.id).toSet();
+          for (final item in fetched) {
+            if (existing.add(item.id)) {
+              _items.add(item);
+            }
+          }
+          _page++;
+          if (_previewItem == null && _items.isNotEmpty) {
+            _updatePreview(_items.first, notify: false);
+          }
+        }
+      });
+    } catch (_) {
+      if (mounted && seq == _requestSeq) setState(() => _hasMore = false);
+    } finally {
+      if (mounted && seq == _requestSeq) setState(() => _isLoading = false);
+    }
+  }
+
+  void _onScroll() {
+    if (!_scrollController.hasClients) return;
+    final pos = _scrollController.position;
+    if (pos.pixels >= pos.maxScrollExtent - 420) {
+      _loadNextPage();
+    }
+  }
+
+  void _updatePreview(VodItem item, {bool notify = true}) {
+    _previewItem = item;
+    final key = '${item.title}|${item.year}';
+    if (key != _lastMetaKey) {
+      _lastMetaKey = key;
+      _previewMeta = null;
+      widget.sourceManager.mediaMetaService
+          .fetchMeta(item.title, rawYear: item.year)
+          .then((meta) {
+        if (!mounted || _lastMetaKey != key) return;
+        setState(() => _previewMeta = meta);
+      }).catchError((_) {});
+    }
+    if (notify && mounted) setState(() {});
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final isWide = CupoBreakpoints.isWide(context);
+    final categories = widget.sourceManager.homeData.categories;
+    final preview = _previewItem ?? (_items.isNotEmpty ? _items.first : null);
+    final columns = isWide
+        ? (MediaQuery.sizeOf(context).width >= 1240 ? 6 : 5)
+        : 3;
+
+    return CustomScrollView(
+      controller: _scrollController,
+      slivers: [
+        if (preview != null)
+          SliverToBoxAdapter(
+            child: CinemaBackdrop(
+              title: preview.title,
+              posterUrl: preview.posterUrl,
+              meta: _previewMeta,
+              height: isWide ? 245 : 210,
+              compact: true,
+              overlay: Padding(
+                padding: EdgeInsets.fromLTRB(
+                  isWide ? 32 : 16,
+                  18,
+                  isWide ? 32 : 16,
+                  18,
+                ),
+                child: Align(
+                  alignment: Alignment.bottomLeft,
+                  child: ConstrainedBox(
+                    constraints: BoxConstraints(
+                      maxWidth: isWide ? 540 : double.infinity,
+                    ),
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          TitleCleaner.cleanTitle(preview.title),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            color: CupoColors.textPrimary,
+                            fontSize: isWide ? 24 : 20,
+                            fontWeight: FontWeight.w800,
+                          ),
+                        ),
+                        const SizedBox(height: 6),
+                        Text(
+                          (_previewMeta?.overview.isNotEmpty == true)
+                              ? _previewMeta!.overview
+                              : (TitleCleaner.cleanRemarks(preview.remarks)
+                                      .isNotEmpty
+                                  ? TitleCleaner.cleanRemarks(preview.remarks)
+                                  : preview.siteName),
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                            color: CupoColors.textSecondary,
+                            fontSize: 13,
+                            height: 1.45,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+
+        // Category pills
+        if (categories.isNotEmpty)
+          SliverToBoxAdapter(
+            child: SizedBox(
+              height: 52,
+              child: ListView.separated(
+                scrollDirection: Axis.horizontal,
+                padding: EdgeInsets.symmetric(
+                  horizontal: isWide ? 32 : 16,
+                  vertical: 8,
+                ),
+                itemCount: categories.length,
+                separatorBuilder: (_, _) => const SizedBox(width: 8),
+                itemBuilder: (_, idx) {
+                  final cat = categories[idx];
+                  final selected = cat.typeId == _selectedTypeId;
+                  return ChoiceChip(
+                    label: Text(cat.typeName),
+                    selected: selected,
+                    selectedColor: CupoColors.red,
+                    backgroundColor: CupoColors.surface,
+                    side: BorderSide(
+                      color: selected ? CupoColors.red : CupoColors.hairline,
+                    ),
+                    labelStyle: TextStyle(
+                      color: selected ? Colors.white : CupoColors.textPrimary,
+                      fontSize: 13,
+                      fontWeight: FontWeight.w600,
+                    ),
+                    onSelected: (_) => _selectCategory(cat.typeId),
+                  );
+                },
+              ),
+            ),
+          ),
+
+        if (_items.isEmpty && !_isLoading)
+          const SliverFillRemaining(
+            hasScrollBody: false,
+            child: Center(
+              child: Text(
+                '暂无分类影片，请先在设置中导入站源或切换分类',
+                style: TextStyle(color: CupoColors.textSecondary),
+              ),
+            ),
+          )
+        else
+          SliverPadding(
+            padding: EdgeInsets.fromLTRB(
+              isWide ? 32 : 16,
+              10,
+              isWide ? 32 : 16,
+              32,
+            ),
+            sliver: SliverGrid(
+              gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+                crossAxisCount: columns,
+                mainAxisSpacing: 18,
+                crossAxisSpacing: isWide ? 16 : 12,
+                childAspectRatio: 0.56,
+              ),
+              delegate: SliverChildBuilderDelegate(
+                (_, idx) {
+                  final item = _items[idx];
+                  return PosterCard(
+                    title: item.title,
+                    posterUrl: item.posterUrl,
+                    remarks: item.remarks,
+                    score: item.score,
+                    onHighlight: () => _updatePreview(item),
+                    onTap: () => widget.onOpenDetail(item),
+                  );
+                },
+                childCount: _items.length,
+              ),
+            ),
+          ),
+
+        if (_isLoading)
+          const SliverToBoxAdapter(
+            child: Padding(
+              padding: EdgeInsets.symmetric(vertical: 20),
+              child: Center(
+                child: CircularProgressIndicator(color: CupoColors.red),
+              ),
+            ),
+          ),
+      ],
+    );
+  }
+}
