@@ -1015,22 +1015,22 @@ void main() {
     await tester.pump();
     expect(find.byKey(const ValueKey('browse_filter_drawer')), findsNothing);
 
-    await tester.tap(togglePill); // re-open -> auto-focuses row 0 ('by')
+    await tester.tap(togglePill); // re-open -> auto-focuses row 0 ('channel' / 频道)
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 60));
     expect(find.byKey(const ValueKey('browse_filter_drawer')), findsOneWidget);
-    final byDefaultFocus = Focus.of(
+    final channelCat1Focus = Focus.of(
       tester.element(
         find.descendant(
-          of: find.byKey(const ValueKey('browse_filter_by_')),
+          of: find.byKey(const ValueKey('browse_filter_channel_1')),
           matching: find.byType(MouseRegion),
         ),
       ),
     );
-    expect(byDefaultFocus.hasFocus, isTrue);
+    expect(channelCat1Focus.hasFocus, isTrue);
 
     // Even if focus is explicitly on far-right Filter toggle, pressing ArrowDown
-    // MUST enter row 0 instead of shooting past the drawer onto Column 6 poster!
+    // MUST enter row 0 ('channel') instead of shooting past the drawer onto Column 6 poster!
     final toggleFocus = Focus.of(
       tester.element(
         find.descendant(of: togglePill, matching: find.byType(MouseRegion)),
@@ -1040,10 +1040,10 @@ void main() {
     await tester.pump();
     await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
     await tester.pump();
-    expect(byDefaultFocus.hasFocus, isTrue);
+    expect(channelCat1Focus.hasFocus, isTrue);
 
-    // Step down through all 4 filter rows (by -> class -> area -> year -> apply -> first poster)!
-    for (final key in ['class', 'area', 'year']) {
+    // Step down through all filter rows (channel -> by -> class -> area -> year -> apply -> first poster)!
+    for (final key in ['by', 'class', 'area', 'year']) {
       await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
       await tester.pump();
       final rowFirst = Focus.of(
@@ -1228,6 +1228,186 @@ void main() {
     expect(find.textContaining('当前范围：热播电影'), findsOneWidget);
     expect(tester.takeException(), isNull);
   });
+
+  testWidgets(
+      'BrowsePage row-0 频道 switches Douban pool immediately & preserves CMS filters across channels',
+      (WidgetTester tester) async {
+    SharedPreferences.setMockInitialValues({});
+    final tempDir = Directory.systemTemp.createTempSync('cupox_channel_row_');
+    addTearDown(() => tempDir.deleteSync(recursive: true));
+
+    final doubanEngine = _MockChannelDoubanEngine();
+    final manager = (await tester.runAsync(() async {
+      final storage = StorageService(supportDirectory: tempDir);
+      await storage.init();
+      await storage.saveSites([
+        const SiteConfig(
+          key: 'cms_chan_demo',
+          name: 'CMS频道测试',
+          type: SiteType.cmsJson,
+          apiUrl: 'https://cms.example.com/api.php/provide/vod/',
+        ),
+      ]);
+      final m = SourceManager(
+        storage: storage,
+        doubanDiscoveryEngine: doubanEngine,
+        cmsEngine: _MockPagedBrowseCmsEngine(),
+      );
+      await m.init();
+      await m.setActiveSite(DoubanDiscoveryEngine.siteKey, refreshHome: true);
+      return m;
+    }))!;
+
+    tester.view.physicalSize = const Size(1280, 720);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: CupoTheme.build(),
+        home: Scaffold(
+          body: BrowsePage(
+            sourceManager: manager,
+            onOpenDetail: (_) {},
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 150));
+
+    // Open filter drawer on Douban -> row 0 is 频道 with 全部 selected by default.
+    await tester.tap(find.byKey(const ValueKey('browse_filter_toggle')));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 60));
+    expect(find.byKey(const ValueKey('browse_filter_drawer')), findsOneWidget);
+    expect(find.byKey(const ValueKey('browse_filter_channel_')), findsOneWidget);
+    expect(
+      tester
+          .widget<CupoFocusPill>(
+            find.byKey(const ValueKey('browse_filter_channel_')),
+          )
+          .selected,
+      isTrue,
+    );
+    expect(
+      find.byKey(const ValueKey('browse_filter_channel_tv')),
+      findsOneWidget,
+    );
+    expect(
+      find.byKey(const ValueKey('browse_filter_channel_variety')),
+      findsOneWidget,
+    );
+    expect(
+      find.byKey(const ValueKey('browse_filter_channel_anime')),
+      findsOneWidget,
+    );
+
+    // Switch 频道 -> 电视剧 while all other rows remain 全部: refreshes wall immediately!
+    await tester.tap(find.byKey(const ValueKey('browse_filter_channel_tv')));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 120));
+    expect(find.text('豆瓣电视剧频道-片0'), findsWidgets);
+    expect(doubanEngine.lastFilters?.channel, 'tv');
+
+    // Switch back to 全部 + select 科幻: passes channel='' & genreClass='科幻'.
+    await tester.tap(find.byKey(const ValueKey('browse_filter_channel_')));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 120));
+    await tester.tap(find.byKey(const ValueKey('browse_filter_class_科幻')));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 120));
+    expect(doubanEngine.lastFilters?.channel, '');
+    expect(doubanEngine.lastFilters?.genreClass, '科幻');
+    expect(find.text('豆瓣全部科幻-片0'), findsWidgets);
+
+    // Now switch to 3rd-party CMS site: row 0 频道 lists main categories and
+    // preserves compatible 科幻 filter when switching from cat 1 to cat 2!
+    await tester.runAsync(() => manager.setActiveSite('cms_chan_demo', refreshHome: true));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 120));
+    expect(find.byKey(const ValueKey('browse_filter_drawer')), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('browse_filter_class_科幻')));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 120));
+    expect(find.text('cat1-科幻-片0'), findsWidgets);
+
+    await tester.tap(find.byKey(const ValueKey('browse_filter_channel_2')));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 120));
+    expect(find.byKey(const ValueKey('browse_filter_drawer')), findsOneWidget);
+    expect(
+      tester
+          .widget<CupoFocusPill>(
+            find.byKey(const ValueKey('browse_cat_2')),
+          )
+          .selected,
+      isTrue,
+    );
+    expect(find.text('cat2-科幻-片0'), findsWidgets);
+    expect(tester.takeException(), isNull);
+  });
+}
+
+class _MockChannelDoubanEngine extends DoubanDiscoveryEngine {
+  BrowseFilterSelection? lastFilters;
+
+  @override
+  Future<HomePageData> fetchHome() async {
+    return HomePageData(
+      categories: DoubanDiscoveryEngine.defaultCategories,
+      items: const [
+        VodItem(
+          id: 'd_init',
+          siteKey: DoubanDiscoveryEngine.siteKey,
+          siteName: DoubanDiscoveryEngine.siteName,
+          title: '豆瓣初始片',
+        ),
+      ],
+    );
+  }
+
+  @override
+  Future<List<VodItem>> fetchCategory(
+    String collectionId, {
+    int page = 1,
+    int pageSize = 20,
+    BrowseFilterSelection? filters,
+  }) async {
+    if (page > 1) return const [];
+    lastFilters = filters;
+    if (filters != null && !filters.isEmpty) {
+      if (filters.channel == 'tv') {
+        return const [
+          VodItem(
+            id: 'd_tv_0',
+            siteKey: DoubanDiscoveryEngine.siteKey,
+            siteName: DoubanDiscoveryEngine.siteName,
+            title: '豆瓣电视剧频道-片0',
+          ),
+        ];
+      }
+      if (filters.channel.isEmpty && filters.genreClass.isNotEmpty) {
+        return [
+          VodItem(
+            id: 'd_all_genre_0',
+            siteKey: DoubanDiscoveryEngine.siteKey,
+            siteName: DoubanDiscoveryEngine.siteName,
+            title: '豆瓣全部${filters.genreClass}-片0',
+          ),
+        ];
+      }
+    }
+    return [
+      VodItem(
+        id: '${collectionId}_0',
+        siteKey: DoubanDiscoveryEngine.siteKey,
+        siteName: DoubanDiscoveryEngine.siteName,
+        title: '$collectionId-片0',
+      ),
+    ];
+  }
 }
 
 class _MockDoubanMultiCatBrowseEngine extends CmsSourceEngine {

@@ -266,24 +266,32 @@ class BrowseFilterGroup {
 
 class BrowseFilterSelection {
   const BrowseFilterSelection({
+    this.channel = '',
     this.sortBy = '',
     this.genreClass = '',
     this.area = '',
     this.year = '',
   });
 
+  final String channel;
   final String sortBy;
   final String genreClass;
   final String area;
   final String year;
 
   bool get isEmpty =>
-      sortBy.isEmpty && genreClass.isEmpty && area.isEmpty && year.isEmpty;
+      channel.isEmpty &&
+      sortBy.isEmpty &&
+      genreClass.isEmpty &&
+      area.isEmpty &&
+      year.isEmpty;
 
-  int get activeCount =>
-      [sortBy, genreClass, area, year].where((e) => e.isNotEmpty).length;
+  int get activeCount => [channel, sortBy, genreClass, area, year]
+      .where((e) => e.isNotEmpty)
+      .length;
 
   String valueForKey(String key) => switch (key) {
+        'channel' => channel,
         'by' => sortBy,
         'class' => genreClass,
         'area' => area,
@@ -292,6 +300,7 @@ class BrowseFilterSelection {
       };
 
   BrowseFilterSelection withKeyValue(String key, String value) => switch (key) {
+        'channel' => copyWith(channel: value),
         'by' => copyWith(sortBy: value),
         'class' => copyWith(genreClass: value),
         'area' => copyWith(area: value),
@@ -300,12 +309,14 @@ class BrowseFilterSelection {
       };
 
   BrowseFilterSelection copyWith({
+    String? channel,
     String? sortBy,
     String? genreClass,
     String? area,
     String? year,
   }) {
     return BrowseFilterSelection(
+      channel: channel ?? this.channel,
       sortBy: sortBy ?? this.sortBy,
       genreClass: genreClass ?? this.genreClass,
       area: area ?? this.area,
@@ -362,6 +373,18 @@ class BrowseFilterSelection {
     }
     return 0;
   }
+
+  static const BrowseFilterGroup doubanChannelGroup = BrowseFilterGroup(
+    key: 'channel',
+    label: '频道',
+    options: [
+      BrowseFilterOption(label: '全部', value: ''),
+      BrowseFilterOption(label: '电影', value: 'movie'),
+      BrowseFilterOption(label: '电视剧', value: 'tv'),
+      BrowseFilterOption(label: '综艺', value: 'variety'),
+      BrowseFilterOption(label: '动漫', value: 'anime'),
+    ],
+  );
 
   static const List<BrowseFilterGroup> defaultGroups = [
     BrowseFilterGroup(

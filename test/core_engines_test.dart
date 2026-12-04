@@ -3037,6 +3037,89 @@ CCTV-1,https://live.example.net/c1_a.m3u8
       );
       expect(poolResults.map((e) => e.title).toList(), ['喜剧剧2', '喜剧剧1']);
     });
+
+    test(
+        'DoubanDiscoveryEngine channel=all merges concurrent movie+tv recommend & channel=variety/anime targets specific pool',
+        () async {
+      final urls = <String>[];
+      final dio = Dio()
+        ..httpClientAdapter = _MockDohAdapter((options) async {
+          final u = options.uri.toString();
+          urls.add(u);
+          if (u.contains('/rexxar/api/v2/movie/recommend')) {
+            return ResponseBody.fromString(
+              jsonEncode({
+                'items': [
+                  {
+                    'id': 'm1',
+                    'type': 'movie',
+                    'title': '并发电影1',
+                    'pic': {'large': 'https://img9.doubanio.com/m1.jpg'},
+                  },
+                ],
+              }),
+              200,
+              headers: {
+                Headers.contentTypeHeader: ['application/json'],
+              },
+            );
+          }
+          if (u.contains('/rexxar/api/v2/tv/recommend')) {
+            final isVariety = u.contains('%E7%BB%BC%E8%89%BA');
+            return ResponseBody.fromString(
+              jsonEncode({
+                'items': [
+                  {
+                    'id': 'dl1',
+                    'type': 'playlist',
+                    'card': 'doulist',
+                    'title': '应过滤的豆列',
+                    'pic': {'large': 'https://img9.doubanio.com/dl.jpg'},
+                  },
+                  {
+                    'id': isVariety ? 'v1' : 't1',
+                    'type': 'tv',
+                    'title': isVariety ? '并发综艺1' : '并发剧集1',
+                    'pic': {'large': 'https://img9.doubanio.com/t1.jpg'},
+                  },
+                ],
+              }),
+              200,
+              headers: {
+                Headers.contentTypeHeader: ['application/json'],
+              },
+            );
+          }
+          return ResponseBody.fromString('{"subject_collection_items":[]}', 200);
+        });
+
+      final engine = DoubanDiscoveryEngine(
+        httpClient: cupo_http.HttpClient(dio: dio),
+      );
+      final allResults = await engine.fetchCategory(
+        'movie_hot_gaia',
+        filters: const BrowseFilterSelection(genreClass: '悬疑'),
+      );
+      expect(
+        urls.any((u) => u.contains('/rexxar/api/v2/movie/recommend')),
+        isTrue,
+      );
+      expect(
+        urls.any((u) => u.contains('/rexxar/api/v2/tv/recommend')),
+        isTrue,
+      );
+      expect(allResults.map((e) => e.title).toList(), ['并发电影1', '并发剧集1']);
+
+      urls.clear();
+      final varietyResults = await engine.fetchCategory(
+        'movie_hot_gaia',
+        filters: const BrowseFilterSelection(channel: 'variety'),
+      );
+      expect(urls.length, 1);
+      expect(urls.single, contains('/rexxar/api/v2/tv/recommend'));
+      expect(urls.single, contains('%E7%BB%BC%E8%89%BA'));
+      expect(varietyResults.map((e) => e.title).toList(), ['并发综艺1']);
+    });
   });
 }
 

@@ -60,32 +60,59 @@ class DoubanDiscoveryEngine {
     return id.isEmpty || id.startsWith('movie');
   }
 
-  /// Maps category + multi-dimensional filters to Douban Rexxar `/recommend`
-  /// query URL (`kind` = `movie` | `tv`, `selected_categories`, `tags`, `sort`).
+  /// Maps channel/category + multi-dimensional filters to Douban Rexxar
+  /// `/recommend` query URL (`kind` = `movie` | `tv`, `selected_categories`,
+  /// `tags`, `sort`). When [kindOverride] is specified (e.g. `'movie'` or `'tv'`
+  /// under the `全部` channel), collection-specific locks are bypassed.
   static String buildRecommendUrl(
     String collectionId, {
     int page = 1,
     int pageSize = 20,
     required BrowseFilterSelection filters,
+    String? kindOverride,
   }) {
     final safeId = collectionId.trim().isEmpty
         ? defaultCategories.first.typeId
         : collectionId.trim();
-    final isMovie = isMovieCollection(safeId);
-    final kind = isMovie ? 'movie' : 'tv';
-    final safePage = page < 1 ? 1 : page;
-    final start = (safePage - 1) * pageSize;
-
+    final channel = filters.channel.trim();
     final selectedCategories = <String, String>{};
     final tags = <String>[];
 
-    if (safeId == 'tv_variety_show') {
-      selectedCategories['形式'] = '综艺';
-      tags.add('综艺');
-    } else if (safeId == 'tv_animation') {
-      selectedCategories['形式'] = '动画';
-      tags.add('动画');
+    late final String kind;
+    var applyChineseCollectionArea = false;
+    if (kindOverride != null && kindOverride.isNotEmpty) {
+      kind = kindOverride;
+    } else if (channel.isNotEmpty) {
+      switch (channel) {
+        case 'movie':
+          kind = 'movie';
+        case 'variety':
+          kind = 'tv';
+          selectedCategories['形式'] = '综艺';
+          tags.add('综艺');
+        case 'anime':
+          kind = 'tv';
+          selectedCategories['形式'] = '动画';
+          tags.add('动画');
+        case 'tv':
+        default:
+          kind = 'tv';
+      }
+    } else {
+      kind = isMovieCollection(safeId) ? 'movie' : 'tv';
+      if (safeId == 'tv_variety_show') {
+        selectedCategories['形式'] = '综艺';
+        tags.add('综艺');
+      } else if (safeId == 'tv_animation') {
+        selectedCategories['形式'] = '动画';
+        tags.add('动画');
+      } else if (safeId == 'tv_chinese_best_weekly') {
+        applyChineseCollectionArea = true;
+      }
     }
+
+    final safePage = page < 1 ? 1 : page;
+    final start = (safePage - 1) * pageSize;
 
     if (filters.genreClass.isNotEmpty) {
       selectedCategories['类型'] = filters.genreClass;
@@ -93,7 +120,7 @@ class DoubanDiscoveryEngine {
     }
 
     var effectiveArea = filters.area;
-    if (effectiveArea.isEmpty && safeId == 'tv_chinese_best_weekly') {
+    if (effectiveArea.isEmpty && applyChineseCollectionArea) {
       effectiveArea = '华语';
     }
     if (effectiveArea.isNotEmpty) {
@@ -203,13 +230,16 @@ class DoubanDiscoveryEngine {
       return fetchCollectionPage(safeId, page);
     }
 
-    // 1. Primary: live Douban Rexxar native multi-dimensional recommend API.
-    try {
+    Future<List<VodItem>> fetchRecommend({
+      String? kindOverride,
+      String recLabel = '',
+    }) async {
       final recUrl = buildRecommendUrl(
         safeId,
         page: page,
         pageSize: pageSize,
         filters: filters,
+        kindOverride: kindOverride,
       );
       final decoded = await _http.getJson(
         recUrl,
@@ -217,24 +247,83 @@ class DoubanDiscoveryEngine {
         mobileUa: false,
         receiveTimeout: const Duration(seconds: 10),
       );
-      final recItems =
-          parseRecommendItems(decoded, categoryName: categoryName);
-      if (recItems.isNotEmpty) {
-        if (filters.sortBy.isNotEmpty && filters.sortBy == 'score') {
-          recItems.sort(
-            (a, b) => BrowseFilterSelection.compareForSort(a, b, 'score'),
-          );
-        }
-        return recItems;
-      }
-    } catch (_) {}
+      return parseRecommendItems(
+        decoded,
+        categoryName: recLabel.isNotEmpty ? recLabel : categoryName,
+      );
+    }
 
-    // 2. Fallback: aggregate concurrently across same-bucket collection pool on page 1.
+    final channel = filters.channel.trim();
+    // 1. Primary: live Douban Rexxar native multi-dimensional recommend API.
+    if (channel.isEmpty) {
+      // "全部" channel concurrently fetches both movie/recommend & tv/recommend
+      // and interleaves them into a unified cross-channel discovery pool.
+      try {
+        final batches = await Future.wait<List<VodItem>>([
+          fetchRecommend(kindOverride: 'movie', recLabel: '电影')
+              .catchError((_) => const <VodItem>[]),
+          fetchRecommend(kindOverride: 'tv', recLabel: '剧集')
+              .catchError((_) => const <VodItem>[]),
+        ]);
+        final movies = batches[0];
+        final shows = batches[1];
+        final combined = <VodItem>[];
+        final seenRec = <String>{};
+        final maxLen =
+            movies.length > shows.length ? movies.length : shows.length;
+        for (var i = 0; i < maxLen; i++) {
+          if (i < movies.length && seenRec.add(movies[i].id)) {
+            combined.add(movies[i]);
+          }
+          if (i < shows.length && seenRec.add(shows[i].id)) {
+            combined.add(shows[i]);
+          }
+        }
+        if (combined.isNotEmpty) {
+          if (filters.sortBy == 'score' || filters.sortBy == 'time') {
+            combined.sort(
+              (a, b) =>
+                  BrowseFilterSelection.compareForSort(a, b, filters.sortBy),
+            );
+          }
+          return combined;
+        }
+      } catch (_) {}
+    } else {
+      final channelLabel = switch (channel) {
+        'movie' => '电影',
+        'tv' => '电视剧',
+        'variety' => '综艺',
+        'anime' => '动漫',
+        _ => categoryName,
+      };
+      try {
+        final recItems = await fetchRecommend(recLabel: channelLabel);
+        if (recItems.isNotEmpty) {
+          if (filters.sortBy == 'score') {
+            recItems.sort(
+              (a, b) => BrowseFilterSelection.compareForSort(a, b, 'score'),
+            );
+          }
+          return recItems;
+        }
+      } catch (_) {}
+    }
+
+    // 2. Fallback: aggregate concurrently across collection pool on page 1.
     if (page > 1) return const [];
+    final poolSourceIds = switch (channel) {
+      'movie' => _moviePoolIds,
+      'tv' => _tvPoolIds,
+      'variety' => const ['tv_variety_show'],
+      'anime' => const ['tv_animation'],
+      _ => isMovieCollection(safeId)
+          ? [..._moviePoolIds, ..._tvPoolIds]
+          : [..._tvPoolIds, ..._moviePoolIds],
+    };
     final poolIds = <String>[
-      safeId,
-      for (final cid
-          in (isMovieCollection(safeId) ? _moviePoolIds : _tvPoolIds))
+      if (channel.isEmpty || poolSourceIds.contains(safeId)) safeId,
+      for (final cid in poolSourceIds)
         if (cid != safeId) cid,
     ];
 
@@ -253,7 +342,8 @@ class DoubanDiscoveryEngine {
         }
       }
     }
-    if (merged.length < 10) {
+    if (merged.length < 10 &&
+        (channel.isEmpty || poolSourceIds.contains(safeId))) {
       for (final extraPage in [2, 3]) {
         try {
           final more = await fetchCollectionPage(safeId, extraPage);
@@ -278,7 +368,8 @@ class DoubanDiscoveryEngine {
   }
 
   /// Pure offline parser for Douban Rexxar `/rexxar/api/v2/{movie|tv}/recommend` payloads.
-  /// Filters out embedded `subject_collection` banners and retains real `movie`/`tv` entries.
+  /// Filters out embedded `subject_collection`, `doulist`, and `ad` entries,
+  /// retaining only real `movie`/`tv` items.
   static List<VodItem> parseRecommendItems(
     dynamic decoded, {
     String categoryName = '',
@@ -290,7 +381,14 @@ class DoubanDiscoveryEngine {
       if (raw is! Map) return false;
       final type = (raw['type'] ?? '').toString().trim();
       final card = (raw['card'] ?? '').toString().trim();
-      if (type == 'subject_collection' || card == 'subject_collection') {
+      if (type == 'subject_collection' ||
+          card == 'subject_collection' ||
+          type == 'playlist' ||
+          card == 'doulist' ||
+          type == 'ad') {
+        return false;
+      }
+      if (type.isNotEmpty && type != 'movie' && type != 'tv') {
         return false;
       }
       return raw['pic'] is Map;

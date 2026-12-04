@@ -5,6 +5,7 @@ import 'package:material_ui/material_ui.dart';
 
 import '../../core/models/media_meta.dart';
 import '../../core/models/vod_item.dart';
+import '../../core/sources/douban_discovery_engine.dart';
 import '../../core/sources/source_manager.dart';
 import '../../core/utils/title_cleaner.dart';
 import '../theme/cupo_theme.dart';
@@ -129,6 +130,40 @@ class BrowsePageState extends State<BrowsePage> {
     }
   }
 
+  bool get _isDoubanSite =>
+      DoubanDiscoveryEngine.isDoubanSiteKey(
+        widget.sourceManager.activeSite?.key ?? '',
+      );
+
+  List<BrowseFilterGroup> _composeFilterGroups(
+    List<BrowseFilterGroup> baseGroups,
+  ) {
+    final cleaned = baseGroups.where((g) => g.key != 'channel').toList();
+    if (_isDoubanSite) {
+      return [BrowseFilterSelection.doubanChannelGroup, ...cleaned];
+    }
+    final categories = widget.sourceManager.homeData.categories;
+    if (categories.isEmpty) return cleaned;
+    return [
+      BrowseFilterGroup(
+        key: 'channel',
+        label: '频道',
+        options: [
+          for (final c in categories)
+            BrowseFilterOption(label: c.typeName, value: c.typeId),
+        ],
+      ),
+      ...cleaned,
+    ];
+  }
+
+  String _selectedValueForGroup(String key) {
+    if (key == 'channel' && !_isDoubanSite) {
+      return _selectedTypeId;
+    }
+    return _filters.valueForKey(key);
+  }
+
   bool get _isCurrentFilterCategory {
     final cat = widget.sourceManager.homeData.categories
         .where((c) => c.typeId == _selectedTypeId)
@@ -205,7 +240,7 @@ class BrowsePageState extends State<BrowsePage> {
     final nodes = _filterRowNodes[group.key];
     if (nodes == null || nodes.isEmpty) return;
 
-    final selectedVal = _filters.valueForKey(group.key);
+    final selectedVal = _selectedValueForGroup(group.key);
     final selectedIdx = group.options.indexWhere((o) => o.value == selectedVal);
     var targetIdx = selectedIdx >= 0 ? selectedIdx : 0;
     if (selectedIdx <= 0 && preferredColumn >= 0) {
@@ -345,11 +380,14 @@ class BrowsePageState extends State<BrowsePage> {
       _selectCategory(categories.first.typeId, settledImmediately: true);
     } else {
       _requestSeq++;
+      final composed = _composeFilterGroups(BrowseFilterSelection.defaultGroups);
       setState(() {
         _selectedTypeId = '';
         _settledTypeId = '';
         _isLoading = false;
         _hasMore = false;
+        _filterGroups = composed;
+        _syncFilterRowNodes(composed);
         _items
           ..clear()
           ..addAll(widget.sourceManager.homeData.items);
@@ -386,6 +424,7 @@ class BrowsePageState extends State<BrowsePage> {
         if (mounted) _recentTransientSwitch = false;
       });
     }
+    final initialGroups = _composeFilterGroups(BrowseFilterSelection.defaultGroups);
     setState(() {
       _selectedTypeId = typeId;
       _page = 1;
@@ -393,6 +432,8 @@ class BrowsePageState extends State<BrowsePage> {
       _hasMore = true;
       _filters = const BrowseFilterSelection();
       _filterOpen = openByDefault;
+      _filterGroups = initialGroups;
+      _syncFilterRowNodes(initialGroups);
       _items.clear();
     });
     if (matchedCat != null) {
@@ -401,23 +442,70 @@ class BrowsePageState extends State<BrowsePage> {
     await _loadNextPage();
   }
 
-  Future<void> _loadFiltersForCategory(VodCategory category) async {
+  Future<void> _loadFiltersForCategory(
+    VodCategory category, {
+    bool preserveCompatibleFilters = false,
+  }) async {
     final seq = ++_filterSeq;
     try {
       final groups = await widget.sourceManager.loadCategoryFilters(category);
       if (!mounted || seq != _filterSeq || _selectedTypeId != category.typeId) {
         return;
       }
-      final nextGroups =
-          groups.isNotEmpty ? groups : BrowseFilterSelection.defaultGroups;
+      final nextGroups = _composeFilterGroups(
+        groups.isNotEmpty ? groups : BrowseFilterSelection.defaultGroups,
+      );
+      var nextFilters = _filters;
+      if (preserveCompatibleFilters && !_filters.isEmpty) {
+        for (final key in const ['by', 'class', 'area', 'year']) {
+          final currentVal = nextFilters.valueForKey(key);
+          if (currentVal.isEmpty) continue;
+          final group = nextGroups.where((g) => g.key == key).firstOrNull;
+          final compatible =
+              group?.options.any((o) => o.value == currentVal) ?? false;
+          if (!compatible) {
+            nextFilters = nextFilters.withKeyValue(key, '');
+          }
+        }
+      }
       setState(() {
+        _filters = nextFilters;
         _filterGroups = nextGroups;
         _syncFilterRowNodes(nextGroups);
       });
     } catch (_) {}
   }
 
+  Future<void> _switchChannelFromFilterDrawer(String typeId) async {
+    final matchedCat = widget.sourceManager.homeData.categories
+        .where((c) => c.typeId == typeId)
+        .firstOrNull;
+    if (matchedCat == null) return;
+    _settleTimer?.cancel();
+    _transientWindowTimer?.cancel();
+    _recentTransientSwitch = false;
+    _requestSeq++;
+    setState(() {
+      _selectedTypeId = typeId;
+      _settledTypeId = typeId;
+      _page = 1;
+      _isLoading = false;
+      _hasMore = true;
+    });
+    await _loadFiltersForCategory(matchedCat, preserveCompatibleFilters: true);
+    if (!mounted || _selectedTypeId != typeId) return;
+    await _loadNextPage(replaceExisting: true);
+  }
+
   void _applyFilterValue(String key, String value) {
+    if (key == 'channel' && !_isDoubanSite) {
+      if (value == _selectedTypeId) {
+        _closeFilterAndFocusPoster();
+        return;
+      }
+      _switchChannelFromFilterDrawer(value);
+      return;
+    }
     final current = _filters.valueForKey(key);
     // Re-activating an already selected non-empty option confirms filters,
     // collapses the drawer, and moves focus straight to the first poster!
@@ -526,6 +614,7 @@ class BrowsePageState extends State<BrowsePage> {
     }
     final labels = <String>[];
     for (final g in _filterGroups) {
+      if (g.key == 'channel' && !_isDoubanSite) continue;
       final val = _filters.valueForKey(g.key);
       if (val.isEmpty) continue;
       final opt = g.options.where((o) => o.value == val).firstOrNull;
@@ -552,7 +641,7 @@ class BrowsePageState extends State<BrowsePage> {
     // Tighten hero backdrop height when the filter drawer is open so at least
     // an entire row of live-updated posters remains visible simultaneously!
     final heroHeight =
-        (_filterOpen ? (isWide ? 140.0 : 120.0) : (isWide ? 245.0 : 210.0)) +
+        (_filterOpen ? (isWide ? 116.0 : 100.0) : (isWide ? 245.0 : 210.0)) +
             topInset;
 
     return CustomScrollView(
@@ -716,15 +805,15 @@ class BrowsePageState extends State<BrowsePage> {
             ),
           ),
 
-        // Multi-dimensional collapsible filter drawer (排序 / 类型 / 地区 / 年份)
+        // Multi-dimensional collapsible filter drawer (频道 / 排序 / 类型 / 地区 / 年份)
         // Uses non-lazy SingleChildScrollView + Row so every FocusNode stays
         // mounted and 2D DPAD transitions never jump over or trap focus!
         if (categories.isNotEmpty && _filterOpen)
           SliverToBoxAdapter(
             key: const ValueKey('browse_filter_drawer'),
             child: Container(
-              margin: EdgeInsets.fromLTRB(leftPad, 2, rightPad, 8),
-              padding: const EdgeInsets.fromLTRB(12, 8, 12, 8),
+              margin: EdgeInsets.fromLTRB(leftPad, 2, rightPad, 6),
+              padding: const EdgeInsets.fromLTRB(12, 6, 12, 6),
               decoration: BoxDecoration(
                 color: CupoColors.surface,
                 borderRadius: BorderRadius.circular(14),
@@ -740,7 +829,7 @@ class BrowsePageState extends State<BrowsePage> {
                         final group = _filterGroups[r];
                         final rowNodes = _filterRowNodes[group.key] ?? const [];
                         return SizedBox(
-                          height: 44,
+                          height: 38,
                           child: Row(
                             crossAxisAlignment: CrossAxisAlignment.center,
                             children: [
@@ -762,7 +851,7 @@ class BrowsePageState extends State<BrowsePage> {
                                 child: SingleChildScrollView(
                                   scrollDirection: Axis.horizontal,
                                   padding:
-                                      const EdgeInsets.fromLTRB(4, 4, 8, 4),
+                                      const EdgeInsets.fromLTRB(4, 3, 8, 3),
                                   child: Row(
                                     children: [
                                       for (var i = 0;
@@ -778,7 +867,7 @@ class BrowsePageState extends State<BrowsePage> {
                                               : null,
                                           label: group.options[i].label,
                                           selected:
-                                              _filters.valueForKey(group.key) ==
+                                              _selectedValueForGroup(group.key) ==
                                                   group.options[i].value,
                                           showSelectedCheck: true,
                                           autoSelectOnFocus: false,
@@ -786,7 +875,7 @@ class BrowsePageState extends State<BrowsePage> {
                                           borderRadius: 10,
                                           padding: const EdgeInsets.symmetric(
                                             horizontal: 12,
-                                            vertical: 5,
+                                            vertical: 4,
                                           ),
                                           onKeyEvent: (_, event) =>
                                               _handleFilterPillKeyEvent(
@@ -809,9 +898,9 @@ class BrowsePageState extends State<BrowsePage> {
                         );
                       },
                     ),
-                    if (r + 1 < _filterGroups.length) const SizedBox(height: 2),
+                    if (r + 1 < _filterGroups.length) const SizedBox(height: 1),
                   ],
-                  const SizedBox(height: 6),
+                  const SizedBox(height: 4),
                   Row(
                     children: [
                       Expanded(
