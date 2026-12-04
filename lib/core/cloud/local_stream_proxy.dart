@@ -14,6 +14,7 @@ class ProxyStreamStats {
     required this.bufferedBytes,
     required this.totalBytes,
     this.strippedPrefixBytes = 0,
+    this.doviProfile,
   });
 
   final double bytesPerSecond;
@@ -21,6 +22,7 @@ class ProxyStreamStats {
   final int bufferedBytes;
   final int totalBytes;
   final int strippedPrefixBytes;
+  final int? doviProfile;
 
   static const ProxyStreamStats empty = ProxyStreamStats(
     bytesPerSecond: 0,
@@ -336,6 +338,83 @@ class LocalStreamProxy {
     return null;
   }
 
+  /// Scans an MP4 / MOV (`dvcC` / `dvvC` / `dvh1` / `dvhe`) or Matroska
+  /// (`BlockAddIDExtraData` `0x41 0xED`) header chunk for Dolby Vision
+  /// configuration records (`dv_version_major == 1 && dv_version_minor == 0`)
+  /// and returns the detected Dolby Vision profile (e.g. `5`, `7`, `8`).
+  static int? detectDoviProfileFromBytes(Uint8List bytes) {
+    if (bytes.length < 16) return null;
+
+    int? codecEntryFallback;
+
+    // 1. Scan ISO BMFF `dvcC` / `dvvC` boxes and `dvh1` / `dvhe` sample entries.
+    final boxLimit = bytes.length - 12;
+    for (var i = 0; i <= boxLimit; i++) {
+      final b4 = bytes[i + 4];
+      final b5 = bytes[i + 5];
+      final b6 = bytes[i + 6];
+      final b7 = bytes[i + 7];
+
+      // `dvcC` (0x64 76 63 43) or `dvvC` (0x64 76 76 43)
+      if (b4 == 0x64 &&
+          b5 == 0x76 &&
+          (b6 == 0x63 || b6 == 0x76) &&
+          b7 == 0x43) {
+        final boxSize = (bytes[i] << 24) |
+            (bytes[i + 1] << 16) |
+            (bytes[i + 2] << 8) |
+            bytes[i + 3];
+        final payload = i + 8;
+        if (boxSize >= 12 &&
+            boxSize <= 64 &&
+            payload + 4 <= bytes.length &&
+            bytes[payload] == 1 &&
+            bytes[payload + 1] == 0) {
+          final profile = (bytes[payload + 2] >> 1) & 0x7F;
+          if (profile >= 4 && profile <= 20) {
+            return profile;
+          }
+        }
+      }
+
+      // `dvh1` (0x64 76 68 31) or `dvhe` (0x64 76 68 65) sample entry fallback
+      if (codecEntryFallback == null &&
+          b4 == 0x64 &&
+          b5 == 0x76 &&
+          b6 == 0x68 &&
+          (b7 == 0x31 || b7 == 0x65)) {
+        final boxSize = (bytes[i] << 24) |
+            (bytes[i + 1] << 16) |
+            (bytes[i + 2] << 8) |
+            bytes[i + 3];
+        if (boxSize >= 86 && boxSize <= 2048) {
+          codecEntryFallback = 5;
+        }
+      }
+
+      // 2. Matroska BlockAddIDExtraData (`0x41 0xED`) holding DOVIDecoderConfigurationRecord
+      if (bytes[i] == 0x41 && bytes[i + 1] == 0xED && i + 8 <= bytes.length) {
+        final vint = bytes[i + 2];
+        if ((vint & 0x80) != 0) {
+          final len = vint & 0x7F;
+          final rec = i + 3;
+          if (len >= 5 &&
+              len <= 36 &&
+              rec + 4 <= bytes.length &&
+              bytes[rec] == 1 &&
+              bytes[rec + 1] == 0) {
+            final profile = (bytes[rec + 2] >> 1) & 0x7F;
+            if (profile >= 4 && profile <= 20) {
+              return profile;
+            }
+          }
+        }
+      }
+    }
+
+    return codecEntryFallback;
+  }
+
   static String? _matchEbmlDocType(Uint8List bytes, int start) {
     final scanEnd = min(bytes.length, start + 80);
     if (scanEnd - start < 12) return null;
@@ -463,6 +542,7 @@ class LocalStreamProxy {
       bufferedBytes: buffered,
       totalBytes: entry.meta?.virtualContentLength ?? 0,
       strippedPrefixBytes: entry.meta?.headerOffset ?? 0,
+      doviProfile: entry.doviProfile ?? entry.meta?.doviProfile,
     );
   }
 
@@ -706,11 +786,17 @@ class LocalStreamProxy {
             );
           }
 
+          final detectedDovi = detectDoviProfileFromBytes(sampleBytes);
+          if (detectedDovi != null) {
+            entry.doviProfile ??= detectedDovi;
+          }
+
           return _UpstreamMeta(
             supportsRange: true,
             upstreamContentLength: total,
             headerOffset: safeOffset,
             contentType: effectiveCt,
+            doviProfile: detectedDovi,
           );
         }
 
@@ -1224,6 +1310,7 @@ class _UpstreamMeta {
     required this.headerOffset,
     required this.contentType,
     this.probeErrorStatus,
+    this.doviProfile,
   });
 
   final bool supportsRange;
@@ -1231,6 +1318,7 @@ class _UpstreamMeta {
   final int headerOffset;
   final String contentType;
   final int? probeErrorStatus;
+  final int? doviProfile;
 
   int? get virtualContentLength {
     final total = upstreamContentLength;
@@ -1332,6 +1420,7 @@ class _RegisteredStream {
   final Set<void Function()> passthroughCancels = {};
 
   int effectiveConcurrency;
+  int? doviProfile;
   String _cookie = '';
   Uri? resolvedUrl;
   Uint8List? headCache;
@@ -1549,6 +1638,13 @@ class _RangeSession {
       _inFlightBytes = max(0, _inFlightBytes - expectedLen);
 
       if (_cancelToken.isCancelled || entry.disposed) return;
+
+      if (entry.doviProfile == null) {
+        final found = LocalStreamProxy.detectDoviProfileFromBytes(data);
+        if (found != null) {
+          entry.doviProfile = found;
+        }
+      }
 
       _completedChunks[index] = data;
       cachedBytes += data.length;

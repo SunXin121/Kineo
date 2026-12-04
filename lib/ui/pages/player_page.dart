@@ -1,5 +1,5 @@
 import 'dart:async';
-import 'dart:io' show Platform;
+import 'dart:io' show File, Platform;
 
 import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/services.dart';
@@ -12,6 +12,7 @@ import '../../core/cloud/pan_resolver.dart';
 import '../../core/models/live_models.dart';
 import '../../core/models/playback_models.dart' hide SubtitleTrack;
 import '../../core/models/vod_item.dart';
+import '../../core/player/dovi_p5_shader.dart';
 import '../../core/sources/source_manager.dart';
 import '../../core/utils/title_cleaner.dart';
 import '../theme/cupo_theme.dart';
@@ -129,6 +130,20 @@ class _PlayerPageState extends State<PlayerPage> {
   bool _showOsd = true;
   String _centerHudHint = '';
 
+  // Dolby Vision Profile 5 (IPT-PQ-c2) runtime color remapping state
+  DoviCorrectionMode _doviMode = DoviCorrectionMode.auto;
+  bool _doviActive = false;
+  int? _doviContainerProfile;
+  String? _mpvColorMatrix;
+  String? _mpvColorLevels;
+  String? _mpvPrimaries;
+  String? _mpvGamma;
+  String? _mpvPixelFormat;
+  String? _mpvHwPixelFormat;
+  String? _appliedDoviShaderKey;
+  File? _tempDoviShaderFile;
+  Future<void> _doviSyncQueue = Future<void>.value();
+
   bool get _isDesktop =>
       !kIsWeb && (Platform.isMacOS || Platform.isWindows || Platform.isLinux);
   bool get _isMobile => !kIsWeb && (Platform.isIOS || Platform.isAndroid);
@@ -222,6 +237,10 @@ class _PlayerPageState extends State<PlayerPage> {
       return;
     }
     final stats = widget.sourceManager.panResolver.getProxyStats(token);
+    if (stats.doviProfile != null && stats.doviProfile != _doviContainerProfile) {
+      _doviContainerProfile = stats.doviProfile;
+      _scheduleDoviSync();
+    }
     final nextSpeed = stats.bytesPerSecond;
     final shouldRefreshUi = _isBuffering || _showOsd;
     if (shouldRefreshUi && (nextSpeed - _proxySpeedBps).abs() >= 1024) {
@@ -236,6 +255,7 @@ class _PlayerPageState extends State<PlayerPage> {
     _activeProxyToken = null;
     _isProxyAccelerated = false;
     _proxySpeedBps = 0;
+    _doviContainerProfile = null;
     if (token != null && token.isNotEmpty) {
       await widget.sourceManager.panResolver.releaseProxyStream(token);
     }
@@ -315,6 +335,18 @@ class _PlayerPageState extends State<PlayerPage> {
       }),
     );
     _subs.add(
+      _player.stream.videoParams.listen((vp) {
+        if (!mounted) return;
+        _mpvColorMatrix = vp.colormatrix;
+        _mpvColorLevels = vp.colorlevels;
+        _mpvPrimaries = vp.primaries;
+        _mpvGamma = vp.gamma;
+        _mpvPixelFormat = vp.pixelformat;
+        _mpvHwPixelFormat = vp.hwPixelformat;
+        _scheduleDoviSync();
+      }),
+    );
+    _subs.add(
       _player.stream.error.listen((err) {
         if (!mounted || err.trim().isEmpty) return;
         if (_tryAutoFallbackOnError(err)) {
@@ -327,6 +359,121 @@ class _PlayerPageState extends State<PlayerPage> {
       }),
     );
   }
+
+  void _scheduleDoviSync() {
+    _doviSyncQueue = _doviSyncQueue.then((_) => _syncDoviCorrection()).catchError((_) {});
+  }
+
+  Future<void> _syncDoviCorrection() async {
+    if (!mounted) return;
+    final platform = _player.platform;
+    if (platform is! NativePlayer) return;
+
+    final ep = _currentEpisode;
+    final variant = (_selectedVariantIndex >= 0 && _selectedVariantIndex < _variants.length)
+        ? _variants[_selectedVariantIndex]
+        : null;
+
+    final shouldEnable = !widget.isLiveMode &&
+        DoviP5Shader.shouldApplyCorrection(
+          DoviDetectionInput(
+            title: widget.vod?.title ?? '',
+            episodeName: ep?.name ?? '',
+            fileName: ep?.panFileName ?? '',
+            qualityLabel: variant?.label ?? _qualityLabel,
+            streamUrl: variant?.url ?? '',
+            containerDoviProfile: _doviContainerProfile,
+            colormatrix: _mpvColorMatrix,
+            colorlevels: _mpvColorLevels,
+            primaries: _mpvPrimaries,
+            gamma: _mpvGamma,
+            pixelformat: _mpvPixelFormat,
+            hwPixelformat: _mpvHwPixelFormat,
+          ),
+          mode: _doviMode,
+        );
+
+    final matrixKey = DoviP5Shader.normalizeColorMatrix(_mpvColorMatrix);
+    final levelsKey = DoviP5Shader.normalizeColorLevels(_mpvColorLevels);
+    final nextKey = shouldEnable ? '$matrixKey/$levelsKey' : 'off';
+    if (nextKey == _appliedDoviShaderKey) {
+      if (mounted && _doviActive != shouldEnable) {
+        setState(() => _doviActive = shouldEnable);
+      }
+      return;
+    }
+
+    _appliedDoviShaderKey = nextKey;
+    final storage = widget.sourceManager.storage;
+
+    if (shouldEnable) {
+      final file = await DoviP5Shader.writeTempShaderFile(
+        colormatrix: _mpvColorMatrix,
+        colorlevels: _mpvColorLevels,
+      );
+      if (!mounted) {
+        try {
+          if (file.existsSync()) file.deleteSync();
+        } catch (_) {}
+        return;
+      }
+      final prevFile = _tempDoviShaderFile;
+      _tempDoviShaderFile = file;
+      if (prevFile != null && prevFile.path != file.path) {
+        try {
+          if (prevFile.existsSync()) prevFile.deleteSync();
+        } catch (_) {}
+      }
+
+      if (!kIsWeb && Platform.isAndroid && storage.hardwareDecode) {
+        try {
+          await platform.setProperty('hwdec', 'mediacodec-copy');
+        } catch (_) {}
+      }
+      try {
+        await platform.setProperty('glsl-shaders', file.path);
+      } catch (_) {}
+    } else {
+      try {
+        await platform.setProperty('glsl-shaders', '');
+      } catch (_) {}
+      if (!kIsWeb && Platform.isAndroid) {
+        try {
+          await platform.setProperty(
+            'hwdec',
+            storage.hardwareDecode ? 'auto-safe' : 'no',
+          );
+        } catch (_) {}
+      }
+    }
+
+    if (mounted) {
+      setState(() => _doviActive = shouldEnable);
+    }
+  }
+
+  void _cycleDoviMode() {
+    final next = switch (_doviMode) {
+      DoviCorrectionMode.auto => DoviCorrectionMode.on,
+      DoviCorrectionMode.on => DoviCorrectionMode.off,
+      DoviCorrectionMode.off => DoviCorrectionMode.auto,
+    };
+    setState(() => _doviMode = next);
+    _scheduleDoviSync();
+    final label = switch (next) {
+      DoviCorrectionMode.auto => '杜比 P5 校色：自动探测',
+      DoviCorrectionMode.on => '杜比 P5 校色：已强制开启',
+      DoviCorrectionMode.off => '杜比 P5 校色：已关闭',
+    };
+    _showHudHint(label);
+    _wakeOsd();
+  }
+
+  String get _doviPillLabel => switch (_doviMode) {
+        DoviCorrectionMode.on => '杜比校色·开',
+        DoviCorrectionMode.off => '杜比校色·关',
+        DoviCorrectionMode.auto => _doviActive ? '杜比校色·自动(开)' : '杜比校色',
+      };
 
   /// Automatic resilience on startup / format errors:
   /// 1. If currently routed through [LocalStreamProxy], silently retry the same
@@ -436,6 +583,13 @@ class _PlayerPageState extends State<PlayerPage> {
     _subs.clear();
     _keyboardFocusNode.dispose();
     _restoreMobileOrientation();
+    final shaderFile = _tempDoviShaderFile;
+    _tempDoviShaderFile = null;
+    if (shaderFile != null) {
+      try {
+        if (shaderFile.existsSync()) shaderFile.deleteSync();
+      } catch (_) {}
+    }
     if (_isDesktop && _enteredDesktopFullscreen) {
       try {
         final win = WindowManager.instance.getCurrent();
@@ -593,6 +747,13 @@ class _PlayerPageState extends State<PlayerPage> {
       _autoFallbackStep = 0;
     }
     _hasReceivedValidPlayback = false;
+    _mpvColorMatrix = null;
+    _mpvColorLevels = null;
+    _mpvPrimaries = null;
+    _mpvGamma = null;
+    _mpvPixelFormat = null;
+    _mpvHwPixelFormat = null;
+    _appliedDoviShaderKey = null;
 
     if (preservePosition && _position.inMilliseconds > 2000) {
       _pendingSeekMs = _position.inMilliseconds;
@@ -655,6 +816,7 @@ class _PlayerPageState extends State<PlayerPage> {
       ),
     );
     if (!mounted || activeSeq != _loadSeq) return;
+    _scheduleDoviSync();
     await _player.setRate(_speed);
     if (!mounted || activeSeq != _loadSeq) return;
     if (preservePosition) {
@@ -1941,6 +2103,12 @@ class _PlayerPageState extends State<PlayerPage> {
                                 onTap: _showSpeedSheet,
                               ),
                               const SizedBox(width: 8),
+                              _OsdPillButton(
+                                label: _doviPillLabel,
+                                highlighted: _doviActive,
+                                onTap: _cycleDoviMode,
+                              ),
+                              const SizedBox(width: 8),
                             ],
                             _OsdPillButton(
                               label: '音轨/字幕',
@@ -2002,10 +2170,15 @@ class _PlayerPageState extends State<PlayerPage> {
 }
 
 class _OsdPillButton extends StatelessWidget {
-  const _OsdPillButton({required this.label, required this.onTap});
+  const _OsdPillButton({
+    required this.label,
+    required this.onTap,
+    this.highlighted = false,
+  });
 
   final String label;
   final VoidCallback onTap;
+  final bool highlighted;
 
   @override
   Widget build(BuildContext context) {
@@ -2015,9 +2188,13 @@ class _OsdPillButton extends StatelessWidget {
       child: Container(
         padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
         decoration: BoxDecoration(
-          color: Colors.white.withValues(alpha: 0.12),
+          color: highlighted
+              ? CupoColors.red.withValues(alpha: 0.78)
+              : Colors.white.withValues(alpha: 0.12),
           borderRadius: BorderRadius.circular(8),
-          border: Border.all(color: CupoColors.hairline),
+          border: Border.all(
+            color: highlighted ? CupoColors.red : CupoColors.hairline,
+          ),
         ),
         child: Text(
           label,

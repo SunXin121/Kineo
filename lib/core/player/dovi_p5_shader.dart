@@ -1,0 +1,270 @@
+import 'dart:io';
+
+/// User-selectable Dolby Vision Profile 5 (`IPT-PQ-c2`) correction mode.
+enum DoviCorrectionMode {
+  auto,
+  on,
+  off,
+}
+
+/// Runtime metadata used to decide whether Dolby Vision Profile 5 color
+/// remapping should be applied without affecting SDR, HDR10, HLG, or P8.
+class DoviDetectionInput {
+  const DoviDetectionInput({
+    this.title = '',
+    this.episodeName = '',
+    this.fileName = '',
+    this.qualityLabel = '',
+    this.streamUrl = '',
+    this.containerDoviProfile,
+    this.colormatrix,
+    this.colorlevels,
+    this.primaries,
+    this.gamma,
+    this.pixelformat,
+    this.hwPixelformat,
+  });
+
+  final String title;
+  final String episodeName;
+  final String fileName;
+  final String qualityLabel;
+  final String streamUrl;
+  final int? containerDoviProfile;
+  final String? colormatrix;
+  final String? colorlevels;
+  final String? primaries;
+  final String? gamma;
+  final String? pixelformat;
+  final String? hwPixelformat;
+
+  /// Cloud-transcoded playback variants (e.g. `4K 流畅`, `2K`, `超清`, `.m3u8`)
+  /// are re-encoded by Quark/UC servers into standard SDR/BT.709.
+  bool get isCloudTranscoded {
+    final q = qualityLabel.trim().toLowerCase();
+    final u = streamUrl.trim().toLowerCase();
+    if (u.contains('.m3u8')) return true;
+    if (q.isEmpty || q == '直链') return false;
+    if (q.contains('原画') || q.contains('raw') || q.contains('杜比')) {
+      return false;
+    }
+    if (q.contains('流畅') ||
+        q.contains('超清') ||
+        q.contains('高清') ||
+        q.contains('标清') ||
+        q.contains('2k') ||
+        q.contains('1080') ||
+        q.contains('720')) {
+      return true;
+    }
+    return false;
+  }
+}
+
+/// Cross-platform OpenGL / GLES / ANGLE `//!HOOK MAIN` shader generator and
+/// Profile 5 (`dvhe.05` / `IPT-PQ-c2`) detector for `libmpv` (`vo=libmpv`/`gpu`).
+///
+/// Why this is needed: `media_kit` builds `mpv 0.36.0` across all 5 platforms
+/// with `-Dlibplacebo=disabled`, so `vo=libmpv` and `vo=gpu` have zero built-in
+/// Dolby Vision `IPT-PQ-c2` reshaping regardless of `hwdec` (`auto-safe`,
+/// `auto-copy`, or software decode). A single GPU `//!HOOK MAIN` pass reverses
+/// `mpv`'s fallback YUV->RGB conversion and remaps `IPT-PQ-c2 -> LMS -> BT.709`
+/// with smooth highlight tone mapping while preserving hardware acceleration.
+abstract final class DoviP5Shader {
+  static final RegExp _doviTitleRegex = RegExp(
+    r'(?:^|[^a-z0-9])(dv|dovi|dolby[\s._-]*vision|dvh1|dvhe(?:\.?0?5)?)(?:$|[^a-z0-9])|杜比视界|杜比',
+    caseSensitive: false,
+  );
+
+  static final RegExp _hdrCompatGamma = RegExp(r'^(pq|st2084|hlg|arib-std-b67)$');
+
+  /// Returns true when [text] contains a Dolby Vision indicator while safely
+  /// ignoring unrelated tokens such as `DVD`.
+  static bool hasDoviTitleSignal(String text) {
+    final clean = text.trim();
+    if (clean.isEmpty) return false;
+    return _doviTitleRegex.hasMatch(clean);
+  }
+
+  /// Decides whether Dolby Vision Profile 5 correction should be active.
+  static bool shouldApplyCorrection(
+    DoviDetectionInput input, {
+    DoviCorrectionMode mode = DoviCorrectionMode.auto,
+  }) {
+    if (mode == DoviCorrectionMode.on) return true;
+    if (mode == DoviCorrectionMode.off) return false;
+
+    final prim = (input.primaries ?? '').trim().toLowerCase();
+    final gamma = (input.gamma ?? '').trim().toLowerCase();
+    // Guardrail 1: Backward-compatible HDR10 / HLG / DoVi Profile 8 streams
+    // already carry bt.2020 or pq/hlg VUI and must NEVER be re-mapped as P5.
+    if (prim == 'bt.2020' || _hdrCompatGamma.hasMatch(gamma)) {
+      return false;
+    }
+
+    // Guardrail 2: Container explicitly identifies backward-compatible P7 / P8.
+    final cProf = input.containerDoviProfile;
+    if (cProf != null && cProf != 5) {
+      return false;
+    }
+
+    // Guardrail 3: Cloud-transcoded streams are already converted to SDR.
+    if (input.isCloudTranscoded) {
+      return false;
+    }
+
+    // Trigger A: Binary container `dvcC` / `dvh1` confirmed Profile 5.
+    if (cProf == 5) {
+      return true;
+    }
+
+    // Guardrail 4: Explicit 8-bit SDR pixel formats without `dvcC=5`.
+    final pf = (input.pixelformat ?? '').trim().toLowerCase();
+    final hwpf = (input.hwPixelformat ?? '').trim().toLowerCase();
+    if (_isExplicit8Bit(pf) || _isExplicit8Bit(hwpf)) {
+      return false;
+    }
+
+    // Trigger B: Filename / title / episode / route indicates Dolby Vision.
+    final combined = [
+      input.fileName,
+      input.episodeName,
+      input.title,
+      input.qualityLabel,
+    ].where((s) => s.trim().isNotEmpty).join(' ');
+    return hasDoviTitleSignal(combined);
+  }
+
+  static bool _isExplicit8Bit(String fmt) {
+    if (fmt.isEmpty) return false;
+    return fmt == 'yuv420p' ||
+        fmt == 'yuvj420p' ||
+        fmt == 'nv12' ||
+        fmt == 'nv21';
+  }
+
+  /// Normalizes `mpv`'s `video-params/colormatrix` into one of `bt.709`,
+  /// `bt.601`, or `bt.2020-ncl`.
+  static String normalizeColorMatrix(String? colormatrix) {
+    final cm = (colormatrix ?? '').trim().toLowerCase();
+    if (cm.contains('2020')) return 'bt.2020-ncl';
+    if (cm.contains('601') || cm.contains('smpte')) return 'bt.601';
+    return 'bt.709';
+  }
+
+  /// Normalizes `mpv`'s `video-params/colorlevels` into `full` or `limited`.
+  static String normalizeColorLevels(String? colorlevels) {
+    final cl = (colorlevels ?? '').trim().toLowerCase();
+    if (cl == 'full' || cl == 'pc') return 'full';
+    return 'limited';
+  }
+
+  /// Returns the forward RGB->YCbCr coefficients `(Kr, Kb)` matching `mpv`'s
+  /// fallback YUV->RGB conversion so `HOOK MAIN` can invert it exactly.
+  static ({double kr, double kg, double kb}) lumaCoefficients(String matrixKey) {
+    return switch (matrixKey) {
+      'bt.601' => (kr: 0.2990, kg: 0.5870, kb: 0.1140),
+      'bt.2020-ncl' => (kr: 0.2627, kg: 0.6780, kb: 0.0593),
+      _ => (kr: 0.2126, kg: 0.7152, kb: 0.0722),
+    };
+  }
+
+  /// Generates a portable GLSL `//!HOOK MAIN` shader compatible with OpenGL 3.2,
+  /// OpenGL ES 2.0/3.0 (iOS/Android), and ANGLE D3D11 (Windows).
+  static String buildHookShader({
+    String? colormatrix,
+    String? colorlevels,
+  }) {
+    final matrixKey = normalizeColorMatrix(colormatrix);
+    final levelsKey = normalizeColorLevels(colorlevels);
+    final coef = lumaCoefficients(matrixKey);
+
+    final kr = coef.kr;
+    final kg = coef.kg;
+    final kb = coef.kb;
+
+    final cbR = -kr / (2.0 * (1.0 - kb));
+    final cbG = -kg / (2.0 * (1.0 - kb));
+    final crG = -kg / (2.0 * (1.0 - kr));
+    final crB = -kb / (2.0 * (1.0 - kr));
+
+    String f(double v) => v.toStringAsFixed(6);
+
+    final rangeBlock = levelsKey == 'full'
+        ? '''
+    float I = clamp(Y, 0.0, 1.0);
+    float P = clamp(Cb, -0.5, 0.5);
+    float T = clamp(Cr, -0.5, 0.5);'''
+        : '''
+    float I = clamp((Y * 255.0 - 16.0) / 219.0, 0.0, 1.0);
+    float P = clamp(Cb * 255.0 / 224.0, -0.5, 0.5);
+    float T = clamp(Cr * 255.0 / 224.0, -0.5, 0.5);''';
+
+    return '''//!HOOK MAIN
+//!DESC CupO-X Dolby Vision Profile 5 (IPT-PQ-c2 -> BT.709) [$matrixKey/$levelsKey]
+//!BIND HOOKED
+
+float pq_eotf(float v) {
+    float p = pow(clamp(v, 0.0, 1.0), 1.0 / 78.84375);
+    float num = max(p - 0.8359375, 0.0);
+    float den = 18.8515625 - 18.6875 * p;
+    return pow(num / max(den, 0.000001), 1.0 / 0.1593017578125);
+}
+
+vec4 hook() {
+    vec4 col = HOOKED_tex(HOOKED_pos);
+
+    float Y  = dot(col.rgb, vec3(${f(kr)}, ${f(kg)}, ${f(kb)}));
+    float Cb = dot(col.rgb, vec3(${f(cbR)}, ${f(cbG)}, 0.500000));
+    float Cr = dot(col.rgb, vec3(0.500000, ${f(crG)}, ${f(crB)}));
+
+$rangeBlock
+
+    // Profile 5 IPT-PQ-c2 -> LMS'
+    float Lp = 1.000000 * I + 0.095600 * P + 0.286900 * T;
+    float Mp = 1.000000 * I - 0.107400 * P + 0.151100 * T;
+    float Sp = 1.000000 * I + 0.044500 * P - 0.822600 * T;
+
+    // ST.2084 PQ EOTF -> linear LMS (nits, 10000 peak)
+    float L = pq_eotf(Lp) * 10000.0;
+    float M = pq_eotf(Mp) * 10000.0;
+    float S = pq_eotf(Sp) * 10000.0;
+
+    // LMS -> linear BT.2020
+    float R20 =  3.078500 * L - 2.345500 * M + 0.267000 * S;
+    float G20 = -0.684500 * L + 1.842400 * M - 0.157900 * S;
+    float B20 = -0.025800 * L - 0.082500 * M + 1.108300 * S;
+
+    // Linear BT.2020 -> linear BT.709
+    float R709 =  1.660500 * R20 - 0.587600 * G20 - 0.072800 * B20;
+    float G709 = -0.124600 * R20 + 1.132900 * G20 - 0.008300 * B20;
+    float B709 = -0.018200 * R20 - 0.100600 * G20 + 1.118700 * B20;
+
+    // Highlight roll-off tone mapping (200 nits SDR ref) + BT.1886 gamma
+    vec3 rgb = max(vec3(R709, G709, B709), vec3(0.0)) / 200.0;
+    rgb = rgb / (vec3(1.0) + rgb * 0.25);
+    rgb = pow(clamp(rgb, 0.0, 1.0), vec3(1.0 / 2.2));
+    return vec4(rgb, col.a);
+}
+''';
+  }
+
+  /// Writes a temporary `.glsl` file for the specified matrix/levels and returns
+  /// its absolute path.
+  static Future<File> writeTempShaderFile({
+    String? colormatrix,
+    String? colorlevels,
+  }) async {
+    final matrixKey = normalizeColorMatrix(colormatrix).replaceAll('.', '_');
+    final levelsKey = normalizeColorLevels(colorlevels);
+    final file = File(
+      '${Directory.systemTemp.path}/cupox_dovi_p5_${matrixKey}_$levelsKey.glsl',
+    );
+    final source = buildHookShader(
+      colormatrix: colormatrix,
+      colorlevels: colorlevels,
+    );
+    await file.writeAsString(source, flush: true);
+    return file;
+  }
+}

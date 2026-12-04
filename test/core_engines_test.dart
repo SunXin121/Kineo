@@ -11,6 +11,7 @@ import 'package:cupo_x/core/models/media_meta.dart';
 import 'package:cupo_x/core/models/playback_models.dart';
 import 'package:cupo_x/core/models/site_config.dart';
 import 'package:cupo_x/core/models/vod_item.dart';
+import 'package:cupo_x/core/player/dovi_p5_shader.dart';
 import 'package:cupo_x/core/sources/cms_source_engine.dart';
 import 'package:cupo_x/core/sources/default_subscription_bootstrap.dart';
 import 'package:cupo_x/core/sources/douban_discovery_engine.dart';
@@ -2263,6 +2264,176 @@ CCTV-1,https://live.example.net/c1_a.m3u8
       expect(res.statusCode, HttpStatus.ok);
       expect(res.headers.contentType?.mimeType, 'image/png');
       expect(bytes, fakePng);
+    });
+  });
+
+  group('DoviP5Shader & LocalStreamProxy Dolby Vision container detection', () {
+    test('detects MP4 dvcC Profile 5 / Profile 8, dvh1 fallback, and MKV 0x41 0xED records', () {
+      // MP4 dvcC Profile 5: size=32, 'dvcC', major=1, minor=0, (5<<1)=0x0A
+      final mp4P5 = Uint8List.fromList([
+        0, 0, 0, 32,
+        0x64, 0x76, 0x63, 0x43, // dvcC
+        1, 0, 0x0A, 0x35, 0, 0,
+        ...List<int>.filled(18, 0),
+      ]);
+      expect(LocalStreamProxy.detectDoviProfileFromBytes(mp4P5), 5);
+
+      // MP4 dvvC Profile 8: (8<<1)=0x10
+      final mp4P8 = Uint8List.fromList([
+        0, 0, 0, 32,
+        0x64, 0x76, 0x76, 0x43, // dvvC
+        1, 0, 0x10, 0x05, 0, 0,
+        ...List<int>.filled(18, 0),
+      ]);
+      expect(LocalStreamProxy.detectDoviProfileFromBytes(mp4P8), 8);
+
+      // MP4 dvh1 sample entry fallback when moov dvcC is beyond probe window
+      final mp4Dvh1 = Uint8List.fromList([
+        0, 0, 0, 120,
+        0x64, 0x76, 0x68, 0x31, // dvh1
+        ...List<int>.filled(16, 0),
+      ]);
+      expect(LocalStreamProxy.detectDoviProfileFromBytes(mp4Dvh1), 5);
+
+      // MKV BlockAddIDExtraData (0x41 0xED) length=24 (0x98) Profile 5
+      final mkvP5 = Uint8List.fromList([
+        0x41, 0xED, 0x98,
+        1, 0, 0x0A, 0x35,
+        ...List<int>.filled(20, 0),
+      ]);
+      expect(LocalStreamProxy.detectDoviProfileFromBytes(mkvP5), 5);
+
+      // MKV Profile 8
+      final mkvP8 = Uint8List.fromList([
+        0x41, 0xED, 0x98,
+        1, 0, 0x10, 0x05,
+        ...List<int>.filled(20, 0),
+      ]);
+      expect(LocalStreamProxy.detectDoviProfileFromBytes(mkvP8), 8);
+    });
+
+    test('accurately enables Profile 5 correction without false positives on HDR10/HLG/P8/SDR/transcodes', () {
+      // 1. Container dvcC=5 enables even without DV in title
+      expect(
+        DoviP5Shader.shouldApplyCorrection(
+          const DoviDetectionInput(
+            title: '普通电影',
+            qualityLabel: '4K 原画',
+            containerDoviProfile: 5,
+            colormatrix: 'bt.709',
+            primaries: 'bt.709',
+            gamma: 'bt.1886',
+          ),
+        ),
+        isTrue,
+      );
+
+      // 2. Title DV / 杜比视界 enables on raw non-HDR 10-bit stream
+      expect(
+        DoviP5Shader.shouldApplyCorrection(
+          const DoviDetectionInput(
+            fileName: 'Movie.2026.2160p.DV.HEVC.mkv',
+            qualityLabel: '原画',
+            colormatrix: 'bt.709',
+            primaries: 'bt.709',
+            gamma: 'bt.1886',
+            pixelformat: 'p010',
+          ),
+        ),
+        isTrue,
+      );
+
+      // 3. Guardrail: Never trigger on DVD
+      expect(
+        DoviP5Shader.shouldApplyCorrection(
+          const DoviDetectionInput(
+            fileName: 'Classic.Movie.DVD.Rip.mp4',
+            qualityLabel: '原画',
+          ),
+        ),
+        isFalse,
+      );
+
+      // 4. Guardrail: Never trigger on HDR10 / HLG / DoVi Profile 8 (bt.2020 / pq / hlg)
+      expect(
+        DoviP5Shader.shouldApplyCorrection(
+          const DoviDetectionInput(
+            fileName: 'Movie.2160p.DV.HDR10.mkv',
+            qualityLabel: '4K 原画',
+            containerDoviProfile: 8,
+            colormatrix: 'bt.2020-ncl',
+            primaries: 'bt.2020',
+            gamma: 'pq',
+          ),
+        ),
+        isFalse,
+      );
+      expect(
+        DoviP5Shader.shouldApplyCorrection(
+          const DoviDetectionInput(
+            fileName: 'Movie.2160p.DV.HLG.mov',
+            primaries: 'bt.2020',
+            gamma: 'hlg',
+          ),
+        ),
+        isFalse,
+      );
+
+      // 5. Guardrail: Never trigger on cloud-transcoded variants or 8-bit SDR
+      expect(
+        DoviP5Shader.shouldApplyCorrection(
+          const DoviDetectionInput(
+            fileName: 'Movie.2160p.DV.mkv',
+            qualityLabel: '4K 流畅',
+            streamUrl: 'https://cdn.example.com/hls/playlist.m3u8',
+            containerDoviProfile: 5,
+          ),
+        ),
+        isFalse,
+      );
+      expect(
+        DoviP5Shader.shouldApplyCorrection(
+          const DoviDetectionInput(
+            fileName: 'Movie.DV.mp4',
+            qualityLabel: '直链',
+            pixelformat: 'yuv420p',
+          ),
+        ),
+        isFalse,
+      );
+
+      // 6. Manual OSD overrides always win
+      expect(
+        DoviP5Shader.shouldApplyCorrection(
+          const DoviDetectionInput(primaries: 'bt.2020', gamma: 'pq'),
+          mode: DoviCorrectionMode.on,
+        ),
+        isTrue,
+      );
+      expect(
+        DoviP5Shader.shouldApplyCorrection(
+          const DoviDetectionInput(containerDoviProfile: 5),
+          mode: DoviCorrectionMode.off,
+        ),
+        isFalse,
+      );
+    });
+
+    test('generates GLES-safe //!HOOK MAIN shader for bt.709, bt.601, and bt.2020-ncl across limited/full ranges', () {
+      for (final cm in ['bt.709', 'bt.601', 'bt.2020-ncl']) {
+        final limited = DoviP5Shader.buildHookShader(colormatrix: cm, colorlevels: 'limited');
+        expect(limited, contains('//!HOOK MAIN'));
+        expect(limited, contains('//!BIND HOOKED'));
+        expect(limited, contains('[$cm/limited]'));
+        expect(limited, contains('219.0'));
+
+        final full = DoviP5Shader.buildHookShader(colormatrix: cm, colorlevels: 'full');
+        expect(full, contains('[$cm/full]'));
+        expect(full, isNot(contains('219.0')));
+      }
+      expect(DoviP5Shader.buildHookShader(colormatrix: 'bt.709'), contains('0.212600'));
+      expect(DoviP5Shader.buildHookShader(colormatrix: 'bt.601'), contains('0.299000'));
+      expect(DoviP5Shader.buildHookShader(colormatrix: 'bt.2020-ncl'), contains('0.262700'));
     });
   });
 }
