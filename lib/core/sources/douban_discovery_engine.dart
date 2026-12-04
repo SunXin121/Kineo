@@ -1,3 +1,5 @@
+import 'dart:convert';
+
 import '../models/site_config.dart';
 import '../models/vod_item.dart';
 import '../utils/http_client.dart';
@@ -6,7 +8,8 @@ import '../utils/title_cleaner.dart';
 /// 100% open-source, keyless Douban Rexxar cinema discovery engine.
 /// Supplies curated trending movie/TV/variety/anime/top-rated posters and
 /// ratings directly from official `m.douban.com` subject collections so CupO-X
-/// renders a cinema-grade frontpage out of the box even before importing sites.
+/// renders a cinema-grade frontpage out of the box even before importing sites,
+/// and queries live Rexxar `movie/recommend` / `tv/recommend` when filtered.
 class DoubanDiscoveryEngine {
   DoubanDiscoveryEngine({HttpClient? httpClient})
       : _http = httpClient ?? HttpClient();
@@ -36,9 +39,95 @@ class DoubanDiscoveryEngine {
     VodCategory(typeId: 'tv_global_best_weekly', typeName: '全球口碑'),
   ];
 
+  static const List<String> _moviePoolIds = [
+    'movie_hot_gaia',
+    'movie_top250',
+    'movie_showing',
+  ];
+
+  static const List<String> _tvPoolIds = [
+    'tv_hot',
+    'tv_chinese_best_weekly',
+    'tv_global_best_weekly',
+  ];
+
   final HttpClient _http;
 
   static bool isDoubanSiteKey(String key) => key.trim() == siteKey;
+
+  static bool isMovieCollection(String collectionId) {
+    final id = collectionId.trim();
+    return id.isEmpty || id.startsWith('movie');
+  }
+
+  /// Maps category + multi-dimensional filters to Douban Rexxar `/recommend`
+  /// query URL (`kind` = `movie` | `tv`, `selected_categories`, `tags`, `sort`).
+  static String buildRecommendUrl(
+    String collectionId, {
+    int page = 1,
+    int pageSize = 20,
+    required BrowseFilterSelection filters,
+  }) {
+    final safeId = collectionId.trim().isEmpty
+        ? defaultCategories.first.typeId
+        : collectionId.trim();
+    final isMovie = isMovieCollection(safeId);
+    final kind = isMovie ? 'movie' : 'tv';
+    final safePage = page < 1 ? 1 : page;
+    final start = (safePage - 1) * pageSize;
+
+    final selectedCategories = <String, String>{};
+    final tags = <String>[];
+
+    if (safeId == 'tv_variety_show') {
+      selectedCategories['形式'] = '综艺';
+      tags.add('综艺');
+    } else if (safeId == 'tv_animation') {
+      selectedCategories['形式'] = '动画';
+      tags.add('动画');
+    }
+
+    if (filters.genreClass.isNotEmpty) {
+      selectedCategories['类型'] = filters.genreClass;
+      if (!tags.contains(filters.genreClass)) tags.add(filters.genreClass);
+    }
+
+    var effectiveArea = filters.area;
+    if (effectiveArea.isEmpty && safeId == 'tv_chinese_best_weekly') {
+      effectiveArea = '华语';
+    }
+    if (effectiveArea.isNotEmpty) {
+      selectedCategories['地区'] = effectiveArea;
+      if (!tags.contains(effectiveArea)) tags.add(effectiveArea);
+    }
+
+    if (filters.year.isNotEmpty) {
+      tags.add(filters.year);
+    }
+
+    final sortCode = switch (filters.sortBy) {
+      'time' => 'R',
+      'hits' => 'U',
+      'score' => 'S',
+      _ => 'T',
+    };
+
+    final query = <String, String>{
+      'refresh': '0',
+      'start': '$start',
+      'count': '$pageSize',
+      'selected_categories': jsonEncode(selectedCategories),
+      'uncollect': 'false',
+      'tags': tags.join(','),
+      if (sortCode != 'T') 'sort': sortCode,
+    };
+
+    return Uri.https(
+      'm.douban.com',
+      '/rexxar/api/v2/$kind/recommend',
+      query,
+    ).toString();
+  }
 
   /// Fetches the discovery homepage by interleaving hot movies and hot TV shows
   /// alongside the full curated category strip.
@@ -71,8 +160,10 @@ class DoubanDiscoveryEngine {
     );
   }
 
-  /// Fetches a paginated Douban Rexxar subject collection, applying optional
-  /// client-side multi-dimensional [filters] across up to 3 pages on `page == 1`.
+  /// Fetches a paginated Douban Rexxar subject collection. When [filters] are
+  /// active, prioritizes live Rexxar `movie/recommend` / `tv/recommend` for rich
+  /// 200-500+ title pools, falling back seamlessly to concurrent multi-collection
+  /// pool aggregation if the recommend endpoint is unreachable or empty.
   Future<List<VodItem>> fetchCategory(
     String collectionId, {
     int page = 1,
@@ -88,49 +179,123 @@ class DoubanDiscoveryEngine {
             .firstOrNull ??
         '';
 
-    Future<List<VodItem>> fetchSinglePage(int p) async {
+    Future<List<VodItem>> fetchCollectionPage(String cid, int p) async {
       final safePage = p < 1 ? 1 : p;
       final start = (safePage - 1) * pageSize;
       final url =
           'https://m.douban.com/rexxar/api/v2/subject_collection/'
-          '${Uri.encodeComponent(safeId)}/items?start=$start&count=$pageSize';
+          '${Uri.encodeComponent(cid)}/items?start=$start&count=$pageSize';
       final decoded = await _http.getJson(
         url,
         headers: const {'Referer': 'https://m.douban.com/'},
         mobileUa: true,
         receiveTimeout: const Duration(seconds: 10),
       );
-      return parseCollectionItems(decoded, categoryName: categoryName);
+      final label = defaultCategories
+              .where((c) => c.typeId == cid)
+              .map((c) => c.typeName)
+              .firstOrNull ??
+          categoryName;
+      return parseCollectionItems(decoded, categoryName: label);
     }
 
-    final firstItems = await fetchSinglePage(page);
     if (filters == null || filters.isEmpty) {
-      return firstItems;
+      return fetchCollectionPage(safeId, page);
     }
 
-    var filtered = firstItems.where(filters.matchesVod).toList();
-    if (page == 1 && filtered.length < 10 && firstItems.isNotEmpty) {
-      final seen = filtered.map((e) => e.id).toSet();
-      for (var extraPage = 2; extraPage <= 3; extraPage++) {
+    // 1. Primary: live Douban Rexxar native multi-dimensional recommend API.
+    try {
+      final recUrl = buildRecommendUrl(
+        safeId,
+        page: page,
+        pageSize: pageSize,
+        filters: filters,
+      );
+      final decoded = await _http.getJson(
+        recUrl,
+        headers: const {'Referer': 'https://movie.douban.com/explore'},
+        mobileUa: false,
+        receiveTimeout: const Duration(seconds: 10),
+      );
+      final recItems =
+          parseRecommendItems(decoded, categoryName: categoryName);
+      if (recItems.isNotEmpty) {
+        if (filters.sortBy.isNotEmpty && filters.sortBy == 'score') {
+          recItems.sort(
+            (a, b) => BrowseFilterSelection.compareForSort(a, b, 'score'),
+          );
+        }
+        return recItems;
+      }
+    } catch (_) {}
+
+    // 2. Fallback: aggregate concurrently across same-bucket collection pool on page 1.
+    if (page > 1) return const [];
+    final poolIds = <String>[
+      safeId,
+      for (final cid
+          in (isMovieCollection(safeId) ? _moviePoolIds : _tvPoolIds))
+        if (cid != safeId) cid,
+    ];
+
+    final batches = await Future.wait<List<VodItem>>(
+      poolIds.map(
+        (cid) => fetchCollectionPage(cid, 1)
+            .catchError((_) => const <VodItem>[]),
+      ),
+    );
+    final merged = <VodItem>[];
+    final seen = <String>{};
+    for (final batch in batches) {
+      for (final item in batch) {
+        if (seen.add(item.id) && filters.matchesVod(item)) {
+          merged.add(item);
+        }
+      }
+    }
+    if (merged.length < 10) {
+      for (final extraPage in [2, 3]) {
         try {
-          final more = await fetchSinglePage(extraPage);
+          final more = await fetchCollectionPage(safeId, extraPage);
           if (more.isEmpty) break;
-          for (final item in more.where(filters.matchesVod)) {
-            if (seen.add(item.id)) filtered.add(item);
+          for (final item in more) {
+            if (seen.add(item.id) && filters.matchesVod(item)) {
+              merged.add(item);
+            }
           }
-          if (filtered.length >= 12) break;
+          if (merged.length >= 12) break;
         } catch (_) {
           break;
         }
       }
     }
-
     if (filters.sortBy.isNotEmpty) {
-      filtered.sort(
+      merged.sort(
         (a, b) => BrowseFilterSelection.compareForSort(a, b, filters.sortBy),
       );
     }
-    return filtered;
+    return merged;
+  }
+
+  /// Pure offline parser for Douban Rexxar `/rexxar/api/v2/{movie|tv}/recommend` payloads.
+  /// Filters out embedded `subject_collection` banners and retains real `movie`/`tv` entries.
+  static List<VodItem> parseRecommendItems(
+    dynamic decoded, {
+    String categoryName = '',
+  }) {
+    if (decoded is! Map) return const [];
+    final rawItems = decoded['items'];
+    if (rawItems is! List || rawItems.isEmpty) return const [];
+    final realOnly = rawItems.where((raw) {
+      if (raw is! Map) return false;
+      final type = (raw['type'] ?? '').toString().trim();
+      final card = (raw['card'] ?? '').toString().trim();
+      if (type == 'subject_collection' || card == 'subject_collection') {
+        return false;
+      }
+      return raw['pic'] is Map;
+    }).toList();
+    return _parseRawEntries(realOnly, categoryName: categoryName);
   }
 
   /// Pure offline parser for Douban Rexxar `subject_collection` JSON payloads.
@@ -141,7 +306,13 @@ class DoubanDiscoveryEngine {
     if (decoded is! Map) return const [];
     final rawItems = decoded['subject_collection_items'];
     if (rawItems is! List || rawItems.isEmpty) return const [];
+    return _parseRawEntries(rawItems, categoryName: categoryName);
+  }
 
+  static List<VodItem> _parseRawEntries(
+    List<dynamic> rawItems, {
+    String categoryName = '',
+  }) {
     final items = <VodItem>[];
     final seen = <String>{};
 
@@ -156,7 +327,8 @@ class DoubanDiscoveryEngine {
       final cardSubtitle = (raw['card_subtitle'] ?? '').toString().trim();
       final metaParts = _parseCardSubtitle(cardSubtitle);
 
-      final explicitYear = TitleCleaner.extractYear((raw['year'] ?? '').toString());
+      final explicitYear =
+          TitleCleaner.extractYear((raw['year'] ?? '').toString());
       final year = explicitYear.isNotEmpty ? explicitYear : metaParts.year;
 
       final epInfo = TitleCleaner.cleanRemarks(

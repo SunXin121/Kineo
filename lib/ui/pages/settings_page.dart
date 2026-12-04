@@ -872,7 +872,7 @@ class _SettingsPageState extends State<SettingsPage> {
                         SizedBox(width: 12),
                         Expanded(
                           child: Text(
-                            'CupO-X v1.0.14 · 跨平台原生 4K 影院',
+                            'CupO-X v1.0.15 · 跨平台原生 4K 影院',
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
                             textAlign: TextAlign.end,

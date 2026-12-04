@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -42,7 +44,11 @@ class BrowsePageState extends State<BrowsePage> {
   final Map<String, List<FocusNode>> _filterRowNodes = {};
 
   String _selectedTypeId = '';
+  String _settledTypeId = '';
   String _lastSiteKey = '';
+  Timer? _settleTimer;
+  Timer? _transientWindowTimer;
+  bool _recentTransientSwitch = false;
   int _requestSeq = 0;
   int _filterSeq = 0;
   int _page = 1;
@@ -71,6 +77,8 @@ class BrowsePageState extends State<BrowsePage> {
 
   @override
   void dispose() {
+    _settleTimer?.cancel();
+    _transientWindowTimer?.cancel();
     widget.sourceManager.removeListener(_onManagerChanged);
     _scrollController.removeListener(_onScroll);
     if (_ownsScrollController) {
@@ -155,7 +163,30 @@ class BrowsePageState extends State<BrowsePage> {
     }
   }
 
+  void _markCurrentCategorySettled() {
+    _settleTimer?.cancel();
+    _transientWindowTimer?.cancel();
+    _recentTransientSwitch = false;
+    if (_selectedTypeId.isNotEmpty) {
+      _settledTypeId = _selectedTypeId;
+    }
+  }
+
+  void _guardSettledCategoryBeforeFilter() {
+    _settleTimer?.cancel();
+    if (_settledTypeId.isNotEmpty &&
+        _selectedTypeId != _settledTypeId &&
+        _recentTransientSwitch) {
+      _recentTransientSwitch = false;
+      _transientWindowTimer?.cancel();
+      _selectCategory(_settledTypeId, settledImmediately: true);
+    } else {
+      _markCurrentCategorySettled();
+    }
+  }
+
   void _openFilterDrawer({bool focusFirst = true, int focusRow = 0}) {
+    _guardSettledCategoryBeforeFilter();
     setState(() => _filterOpen = true);
     if (focusFirst) {
       CupoFocusNavigationTracker.markDirectionalNavigation();
@@ -200,6 +231,9 @@ class BrowsePageState extends State<BrowsePage> {
   KeyEventResult _handleTopBarKeyEvent(FocusNode node, KeyEvent event) {
     if (event is! KeyDownEvent) return KeyEventResult.ignored;
     if (event.logicalKey == LogicalKeyboardKey.arrowDown) {
+      if (node != _filterToggleNode) {
+        _markCurrentCategorySettled();
+      }
       CupoFocusNavigationTracker.markDirectionalNavigation();
       if (_filterOpen && _filterGroups.isNotEmpty) {
         _focusFilterRow(0);
@@ -302,13 +336,18 @@ class BrowsePageState extends State<BrowsePage> {
     _previewCategoryId = '';
     _previewMeta = null;
     _lastMetaKey = '';
+    _settleTimer?.cancel();
+    _transientWindowTimer?.cancel();
+    _recentTransientSwitch = false;
     final categories = widget.sourceManager.homeData.categories;
     if (categories.isNotEmpty) {
-      _selectCategory(categories.first.typeId);
+      _settledTypeId = categories.first.typeId;
+      _selectCategory(categories.first.typeId, settledImmediately: true);
     } else {
       _requestSeq++;
       setState(() {
         _selectedTypeId = '';
+        _settledTypeId = '';
         _isLoading = false;
         _hasMore = false;
         _items
@@ -319,12 +358,34 @@ class BrowsePageState extends State<BrowsePage> {
     }
   }
 
-  Future<void> _selectCategory(String typeId) async {
+  Future<void> _selectCategory(
+    String typeId, {
+    bool settledImmediately = false,
+  }) async {
     _requestSeq++;
+    _settleTimer?.cancel();
+    _transientWindowTimer?.cancel();
     final matchedCat = widget.sourceManager.homeData.categories
         .where((c) => c.typeId == typeId)
         .firstOrNull;
     final openByDefault = matchedCat?.typeName.contains('筛选') ?? false;
+    if (settledImmediately || _settledTypeId.isEmpty) {
+      _settledTypeId = typeId;
+      _recentTransientSwitch = false;
+    } else {
+      _recentTransientSwitch = true;
+      _settleTimer = Timer(const Duration(milliseconds: 900), () {
+        if (!mounted ||
+            _selectedTypeId != typeId ||
+            _filterToggleNode.hasFocus) {
+          return;
+        }
+        _settledTypeId = typeId;
+      });
+      _transientWindowTimer = Timer(const Duration(milliseconds: 1200), () {
+        if (mounted) _recentTransientSwitch = false;
+      });
+    }
     setState(() {
       _selectedTypeId = typeId;
       _page = 1;
@@ -455,8 +516,13 @@ class BrowsePageState extends State<BrowsePage> {
   }
 
   String _buildFilterSummary() {
+    final catName = widget.sourceManager.homeData.categories
+            .where((c) => c.typeId == _selectedTypeId)
+            .map((c) => c.typeName)
+            .firstOrNull ??
+        '片库';
     if (_filters.isEmpty) {
-      return '当前条件：全部（再次确认已选项或按「完成筛选」去选片）';
+      return '当前范围：$catName · 条件：全部（再次确认已选项或按「完成筛选」去选片）';
     }
     final labels = <String>[];
     for (final g in _filterGroups) {
@@ -465,7 +531,7 @@ class BrowsePageState extends State<BrowsePage> {
       final opt = g.options.where((o) => o.value == val).firstOrNull;
       labels.add(opt?.label ?? val);
     }
-    return '已选 ${_filters.activeCount} 项：${labels.join(' · ')}';
+    return '当前范围：$catName · 已选 ${_filters.activeCount} 项：${labels.join(' · ')}';
   }
 
   @override
@@ -558,7 +624,7 @@ class BrowsePageState extends State<BrowsePage> {
                 ),
         ),
 
-        // Category pills (120ms debounced focus-to-switch on TV D-Pad) + Filter toggle
+        // Category pills (280ms debounced focus-to-switch on TV D-Pad) + Filter toggle
         if (categories.isNotEmpty)
           SliverToBoxAdapter(
             key: const ValueKey('browse_category_strip'),
@@ -583,12 +649,24 @@ class BrowsePageState extends State<BrowsePage> {
                             label: cat.typeName,
                             selected: selected,
                             autoSelectOnFocus: true,
+                            autoSelectDelay: const Duration(milliseconds: 280),
                             onKeyEvent: _handleTopBarKeyEvent,
                             padding: const EdgeInsets.symmetric(
                               horizontal: 15,
                               vertical: 8,
                             ),
-                            onSelect: () => _selectCategory(cat.typeId),
+                            onSelect: () {
+                              if (cat.typeId == _selectedTypeId) {
+                                _markCurrentCategorySettled();
+                                if (_filterOpen) {
+                                  _focusFilterRow(0);
+                                } else {
+                                  _openFilterDrawer(focusFirst: true);
+                                }
+                              } else {
+                                _selectCategory(cat.typeId);
+                              }
+                            },
                           );
                         },
                       ),
@@ -603,6 +681,11 @@ class BrowsePageState extends State<BrowsePage> {
                             : '筛选 · ${_filters.activeCount}',
                         selected: _filterOpen || !_filters.isEmpty,
                         autoSelectOnFocus: false,
+                        onFocusChange: (focused) {
+                          if (focused) {
+                            _guardSettledCategoryBeforeFilter();
+                          }
+                        },
                         onKeyEvent: _handleTopBarKeyEvent,
                         leading: Icon(
                           _filterOpen
@@ -618,6 +701,7 @@ class BrowsePageState extends State<BrowsePage> {
                           vertical: 8,
                         ),
                         onSelect: () {
+                          _guardSettledCategoryBeforeFilter();
                           if (_filterOpen) {
                             setState(() => _filterOpen = false);
                           } else {

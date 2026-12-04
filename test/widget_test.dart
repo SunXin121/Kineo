@@ -152,7 +152,7 @@ void main() {
     expect(find.text('TV / 快捷操作'), findsOneWidget);
     expect(find.text('站源与订阅'), findsOneWidget);
     expect(find.text('夸克 / UC 4K 原画绑定'), findsOneWidget);
-    expect(find.text('CupO-X v1.0.14 · 跨平台原生 4K 影院'), findsOneWidget);
+    expect(find.text('CupO-X v1.0.15 · 跨平台原生 4K 影院'), findsOneWidget);
   });
 
   testWidgets('CupoXApp renders mobile bottom bar on narrow screen',
@@ -338,14 +338,14 @@ void main() {
     await tester.pump(const Duration(milliseconds: 280));
     expect(_railWidth(tester), closeTo(72.0, 1.0));
 
-    // Verify BrowsePage category pills auto-switch on D-Pad right after 120ms.
+    // Verify BrowsePage category pills auto-switch on D-Pad right after 280ms.
     final moviePill = tester.widget<CupoFocusPill>(
       find.byKey(const ValueKey('browse_cat_movie')),
     );
     expect(moviePill.selected, isTrue);
 
     await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
-    await tester.pump(const Duration(milliseconds: 160));
+    await tester.pump(const Duration(milliseconds: 320));
     final tvPill = tester.widget<CupoFocusPill>(
       find.byKey(const ValueKey('browse_cat_tv')),
     );
@@ -355,7 +355,7 @@ void main() {
     // Focus must stay on the active category pill after async load so pressing
     // arrowLeft returns to 热播电影 WITHOUT accidentally popping the left rail.
     await tester.sendKeyEvent(LogicalKeyboardKey.arrowLeft);
-    await tester.pump(const Duration(milliseconds: 160));
+    await tester.pump(const Duration(milliseconds: 320));
     final moviePillAgain = tester.widget<CupoFocusPill>(
       find.byKey(const ValueKey('browse_cat_movie')),
     );
@@ -880,7 +880,7 @@ void main() {
     await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
     cat2FocusFresh.requestFocus();
     await tester.pump();
-    await tester.pump(const Duration(milliseconds: 160));
+    await tester.pump(const Duration(milliseconds: 320));
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 200));
     expect(find.text('cat2-片0'), findsWidgets);
@@ -1140,6 +1140,127 @@ void main() {
     expect(tester.widget<IndexedStack>(find.byType(IndexedStack)).index, 1);
     expect(tester.takeException(), isNull);
   });
+
+  testWidgets(
+      'BrowsePage rapid right-arrow traversal past 全球口碑 to Filter preserves settled 热播电影',
+      (WidgetTester tester) async {
+    SharedPreferences.setMockInitialValues({});
+    final tempDir = Directory.systemTemp.createTempSync('cupox_browse_guard_');
+    addTearDown(() => tempDir.deleteSync(recursive: true));
+
+    final manager = (await tester.runAsync(() async {
+      final storage = StorageService(supportDirectory: tempDir);
+      await storage.init();
+      await storage.saveSites([
+        const SiteConfig(
+          key: 'douban_sim',
+          name: '豆瓣模拟',
+          type: SiteType.cmsJson,
+          apiUrl: 'https://douban.example.com/api.php/provide/vod/',
+        ),
+      ]);
+      final m = SourceManager(
+        storage: storage,
+        cmsEngine: _MockDoubanMultiCatBrowseEngine(),
+      );
+      await m.init();
+      await m.setActiveSite('douban_sim', refreshHome: true);
+      return m;
+    }))!;
+
+    tester.view.physicalSize = const Size(1280, 720);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: CupoTheme.build(),
+        home: Scaffold(
+          body: BrowsePage(
+            sourceManager: manager,
+            onOpenDetail: (_) {},
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 200));
+
+    // Focus starts / rests on 热播电影 (movie_hot_gaia), which is already settled.
+    final hotMoviePill = find.byKey(const ValueKey('browse_cat_movie_hot_gaia'));
+    expect(
+      tester.widget<CupoFocusPill>(hotMoviePill).selected,
+      isTrue,
+    );
+    Focus.of(
+      tester.element(find.descendant(of: hotMoviePill, matching: find.byType(MouseRegion))),
+    ).requestFocus();
+    await tester.pump();
+
+    // Quickly traverse ArrowRight across tv_hot & tv_global_best_weekly (even if
+    // the last transient pill crossed 280ms, it did NOT settle for 900ms), then
+    // land on browse_filter_toggle and press Enter.
+    final tvGlobalPill = find.byKey(const ValueKey('browse_cat_tv_global_best_weekly'));
+    Focus.of(
+      tester.element(find.descendant(of: tvGlobalPill, matching: find.byType(MouseRegion))),
+    );
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
+    await tester.pump(const Duration(milliseconds: 120));
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
+    await tester.pump(const Duration(milliseconds: 300));
+    // Even if 全球口碑 triggered its 280ms preview, user keeps moving right onto 筛选:
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
+    await tester.pump();
+    await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 120));
+
+    // Guard MUST restore settled category back to 热播电影 & display scope!
+    expect(
+      tester.widget<CupoFocusPill>(hotMoviePill).selected,
+      isTrue,
+    );
+    expect(
+      tester.widget<CupoFocusPill>(tvGlobalPill).selected,
+      isFalse,
+    );
+    expect(find.textContaining('当前范围：热播电影'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+}
+
+class _MockDoubanMultiCatBrowseEngine extends CmsSourceEngine {
+  _MockDoubanMultiCatBrowseEngine() : super(httpClient: HttpClient());
+
+  @override
+  Future<HomePageData> fetchHome(SiteConfig site) async {
+    return const HomePageData(
+      categories: [
+        VodCategory(typeId: 'movie_hot_gaia', typeName: '热播电影'),
+        VodCategory(typeId: 'tv_hot', typeName: '热播剧集'),
+        VodCategory(typeId: 'tv_global_best_weekly', typeName: '全球口碑'),
+      ],
+      items: [],
+    );
+  }
+
+  @override
+  Future<List<VodItem>> fetchCategory(
+    SiteConfig site,
+    String typeId, {
+    int page = 1,
+    BrowseFilterSelection? filters,
+  }) async {
+    return [
+      VodItem(
+        id: '${typeId}_1',
+        siteKey: site.key,
+        siteName: site.name,
+        title: '$typeId-片0',
+      ),
+    ];
+  }
 }
 
 class _MockPagedBrowseCmsEngine extends CmsSourceEngine {

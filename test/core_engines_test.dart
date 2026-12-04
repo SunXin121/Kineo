@@ -2893,6 +2893,150 @@ CCTV-1,https://live.example.net/c1_a.m3u8
       );
       expect(cmsFiltered.map((e) => e.title).toList(), ['沙丘2']);
     });
+
+    test(
+        'DoubanDiscoveryEngine filtered fetchCategory queries Rexxar recommend & falls back across multi-collection pool',
+        () async {
+      final urls = <String>[];
+      final recDio = Dio()
+        ..httpClientAdapter = _MockDohAdapter((options) async {
+          final u = options.uri.toString();
+          urls.add(u);
+          if (u.contains('/rexxar/api/v2/movie/recommend')) {
+            return ResponseBody.fromString(
+              jsonEncode({
+                'total': 227,
+                'items': [
+                  {
+                    'id': 'col_banner',
+                    'type': 'subject_collection',
+                    'card': 'subject_collection',
+                    'title': '高分科幻片榜',
+                  },
+                  {
+                    'id': '36328001',
+                    'type': 'movie',
+                    'title': '铁血战士：杀戮之王',
+                    'year': '2025',
+                    'card_subtitle': '2025 / 美国 / 动作 科幻 / 丹 / 迈克尔',
+                    'rating': {'value': 7.7},
+                    'pic': {'large': 'https://img9.doubanio.com/a.jpg'},
+                  },
+                  {
+                    'id': '36328002',
+                    'type': 'movie',
+                    'title': '阿凡达：火与烬',
+                    'year': '2025',
+                    'card_subtitle': '2025 / 美国 / 科幻 / 卡梅隆 / 萨姆',
+                    'rating': {'value': 7.5},
+                    'pic': {'large': 'https://img9.doubanio.com/b.jpg'},
+                  },
+                ],
+              }),
+              200,
+              headers: {
+                Headers.contentTypeHeader: ['application/json'],
+              },
+            );
+          }
+          return ResponseBody.fromString('{"subject_collection_items":[]}', 200);
+        });
+
+      final engine = DoubanDiscoveryEngine(
+        httpClient: cupo_http.HttpClient(dio: recDio),
+      );
+      final recResults = await engine.fetchCategory(
+        'movie_hot_gaia',
+        filters: const BrowseFilterSelection(
+          genreClass: '科幻',
+          area: '美国',
+          year: '2025',
+          sortBy: 'score',
+        ),
+      );
+      expect(urls.first, contains('/rexxar/api/v2/movie/recommend'));
+      expect(urls.first, contains('sort=S'));
+      expect(recResults.map((e) => e.title).toList(), [
+        '铁血战士：杀戮之王',
+        '阿凡达：火与烬',
+      ]);
+
+      // Fallback pool test: when /recommend returns 500, aggregates multi-collection TV pool!
+      final poolUrls = <String>[];
+      final poolDio = Dio()
+        ..httpClientAdapter = _MockDohAdapter((options) async {
+          final u = options.uri.toString();
+          poolUrls.add(u);
+          if (u.contains('/recommend')) {
+            return ResponseBody.fromString('error', 500);
+          }
+          if (u.contains('tv_hot')) {
+            return ResponseBody.fromString(
+              jsonEncode({
+                'subject_collection_items': [
+                  {
+                    'id': 'tv1',
+                    'title': '喜剧剧1',
+                    'card_subtitle': '2025 / 美国 / 剧情 喜剧',
+                    'rating': {'value': 8.2},
+                    'pic': {'large': 'https://img9.doubanio.com/t1.jpg'},
+                  },
+                ],
+              }),
+              200,
+              headers: {
+                Headers.contentTypeHeader: ['application/json'],
+              },
+            );
+          }
+          if (u.contains('tv_chinese_best_weekly')) {
+            return ResponseBody.fromString(
+              jsonEncode({
+                'subject_collection_items': [
+                  {
+                    'id': 'tv2',
+                    'title': '喜剧剧2',
+                    'card_subtitle': '2025 / 中国大陆 / 喜剧',
+                    'rating': {'value': 8.9},
+                    'pic': {'large': 'https://img9.doubanio.com/t2.jpg'},
+                  },
+                ],
+              }),
+              200,
+              headers: {
+                Headers.contentTypeHeader: ['application/json'],
+              },
+            );
+          }
+          return ResponseBody.fromString(
+            '{"subject_collection_items":[]}',
+            200,
+            headers: {
+              Headers.contentTypeHeader: ['application/json'],
+            },
+          );
+        });
+
+      final fallbackEngine = DoubanDiscoveryEngine(
+        httpClient: cupo_http.HttpClient(dio: poolDio),
+      );
+      final poolResults = await fallbackEngine.fetchCategory(
+        'tv_global_best_weekly',
+        filters: const BrowseFilterSelection(
+          genreClass: '喜剧',
+          sortBy: 'score',
+        ),
+      );
+      expect(
+        poolUrls.any((u) => u.contains('tv_hot')),
+        isTrue,
+      );
+      expect(
+        poolUrls.any((u) => u.contains('tv_chinese_best_weekly')),
+        isTrue,
+      );
+      expect(poolResults.map((e) => e.title).toList(), ['喜剧剧2', '喜剧剧1']);
+    });
   });
 }
 
