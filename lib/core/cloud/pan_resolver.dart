@@ -328,6 +328,12 @@ class PanResolver {
 
   Future<void> releaseProxyStream(String? token) => streamProxy.unregister(token);
 
+  Future<ProxyStreamStats> probeProxyStats(String? token) =>
+      streamProxy.probeStream(token);
+
+  String? buildMp4ProxyUrl(String? token) =>
+      streamProxy.buildMp4StreamUrl(token);
+
   ProxyStreamStats getProxyStats(String? token) => streamProxy.getStats(token);
 
   /// Translates raw [DioException] or cloud exceptions into concise, readable

@@ -8,6 +8,7 @@ import 'package:media_kit/media_kit.dart';
 import 'package:media_kit_video/media_kit_video.dart';
 import 'package:window_manager/window_manager.dart';
 
+import '../../core/cloud/local_stream_proxy.dart';
 import '../../core/cloud/pan_resolver.dart';
 import '../../core/models/live_models.dart';
 import '../../core/models/playback_models.dart' hide SubtitleTrack;
@@ -130,10 +131,20 @@ class _PlayerPageState extends State<PlayerPage> {
   bool _showOsd = true;
   String _centerHudHint = '';
 
-  // Dolby Vision Profile 5 (IPT-PQ-c2) runtime color remapping state
-  DoviCorrectionMode _doviMode = DoviCorrectionMode.auto;
-  bool _doviActive = false;
+  // Dolby Vision dual-engine (Apple native AVPlayerLayer EDR + cross-platform GPU shader)
+  static const MethodChannel _nativeEdrChannel = MethodChannel(
+    'com.cupox.player/native_edr_channel',
+  );
+  static const String _nativeEdrViewType = 'com.cupox.player/native_edr_view';
+
+  DoviEnginePreference _doviPref = DoviEnginePreference.auto;
+  ActiveDoviEngine _activeDoviEngine = ActiveDoviEngine.none;
+  bool _isNativeEdrActive = false;
+  bool _nativeEdrFailed = false;
+  String? _doviContainer;
   int? _doviContainerProfile;
+  String? _activeStreamUrl;
+  Map<String, String> _activeStreamHeaders = const {};
   String? _mpvColorMatrix;
   String? _mpvColorLevels;
   String? _mpvPrimaries;
@@ -142,7 +153,10 @@ class _PlayerPageState extends State<PlayerPage> {
   String? _mpvHwPixelFormat;
   String? _appliedDoviShaderKey;
   File? _tempDoviShaderFile;
+  Timer? _nativeEdrTimeoutTimer;
   Future<void> _doviSyncQueue = Future<void>.value();
+
+  bool get _isApple => !kIsWeb && (Platform.isIOS || Platform.isMacOS);
 
   bool get _isDesktop =>
       !kIsWeb && (Platform.isMacOS || Platform.isWindows || Platform.isLinux);
@@ -177,6 +191,9 @@ class _PlayerPageState extends State<PlayerPage> {
     );
 
     _bindPlayerStreams();
+    if (_isApple) {
+      _nativeEdrChannel.setMethodCallHandler(_handleNativeEdrMethodCall);
+    }
     _enterImmersiveIfMobile();
     _syncDesktopFullscreenState();
 
@@ -237,8 +254,16 @@ class _PlayerPageState extends State<PlayerPage> {
       return;
     }
     final stats = widget.sourceManager.panResolver.getProxyStats(token);
+    var metadataChanged = false;
     if (stats.doviProfile != null && stats.doviProfile != _doviContainerProfile) {
       _doviContainerProfile = stats.doviProfile;
+      metadataChanged = true;
+    }
+    if (stats.container != null && stats.container != _doviContainer) {
+      _doviContainer = stats.container;
+      metadataChanged = true;
+    }
+    if (metadataChanged) {
       _scheduleDoviSync();
     }
     final nextSpeed = stats.bytesPerSecond;
@@ -255,6 +280,7 @@ class _PlayerPageState extends State<PlayerPage> {
     _activeProxyToken = null;
     _isProxyAccelerated = false;
     _proxySpeedBps = 0;
+    _doviContainer = null;
     _doviContainerProfile = null;
     if (token != null && token.isNotEmpty) {
       await widget.sourceManager.panResolver.releaseProxyStream(token);
@@ -264,19 +290,19 @@ class _PlayerPageState extends State<PlayerPage> {
   void _bindPlayerStreams() {
     _subs.add(
       _player.stream.playing.listen((playing) {
-        if (!mounted) return;
+        if (!mounted || _isNativeEdrActive) return;
         setState(() => _isPlaying = playing);
       }),
     );
     _subs.add(
       _player.stream.buffering.listen((buffering) {
-        if (!mounted) return;
+        if (!mounted || _isNativeEdrActive) return;
         setState(() => _isBuffering = buffering);
       }),
     );
     _subs.add(
       _player.stream.buffer.listen((buf) {
-        if (!mounted) return;
+        if (!mounted || _isNativeEdrActive) return;
         if ((buf.inSeconds - _bufferedPosition.inSeconds).abs() >= 1 ||
             buf == Duration.zero) {
           setState(() => _bufferedPosition = buf);
@@ -285,7 +311,7 @@ class _PlayerPageState extends State<PlayerPage> {
     );
     _subs.add(
       _player.stream.bufferingPercentage.listen((pct) {
-        if (!mounted) return;
+        if (!mounted || _isNativeEdrActive) return;
         if ((pct - _bufferingPercent).abs() >= 2 || pct >= 99) {
           setState(() => _bufferingPercent = pct);
         }
@@ -293,7 +319,7 @@ class _PlayerPageState extends State<PlayerPage> {
     );
     _subs.add(
       _player.stream.position.listen((pos) {
-        if (!mounted) return;
+        if (!mounted || _isNativeEdrActive) return;
         if (pos.inMilliseconds > 500) {
           _hasReceivedValidPlayback = true;
         }
@@ -304,7 +330,7 @@ class _PlayerPageState extends State<PlayerPage> {
     );
     _subs.add(
       _player.stream.duration.listen((dur) {
-        if (!mounted) return;
+        if (!mounted || _isNativeEdrActive) return;
         if (dur.inMilliseconds > 0) {
           _hasReceivedValidPlayback = true;
         }
@@ -322,13 +348,15 @@ class _PlayerPageState extends State<PlayerPage> {
     );
     _subs.add(
       _player.stream.volume.listen((vol) {
-        if (!mounted) return;
+        if (!mounted || _isNativeEdrActive) return;
         setState(() => _volume = vol);
       }),
     );
     _subs.add(
       _player.stream.completed.listen((completed) {
-        if (!mounted || !completed || widget.isLiveMode) return;
+        if (!mounted || _isNativeEdrActive || !completed || widget.isLiveMode) {
+          return;
+        }
         if (_hasNextEpisode) {
           _playEpisode(_episodeIndex + 1, seekMs: 0);
         }
@@ -364,116 +392,380 @@ class _PlayerPageState extends State<PlayerPage> {
     _doviSyncQueue = _doviSyncQueue.then((_) => _syncDoviCorrection()).catchError((_) {});
   }
 
-  Future<void> _syncDoviCorrection() async {
-    if (!mounted) return;
-    final platform = _player.platform;
-    if (platform is! NativePlayer) return;
-
+  DoviDetectionInput _buildDoviDetectionInput() {
     final ep = _currentEpisode;
     final variant = (_selectedVariantIndex >= 0 && _selectedVariantIndex < _variants.length)
         ? _variants[_selectedVariantIndex]
         : null;
+    return DoviDetectionInput(
+      title: widget.vod?.title ?? '',
+      episodeName: ep?.name ?? '',
+      fileName: ep?.panFileName ?? '',
+      qualityLabel: variant?.label ?? _qualityLabel,
+      streamUrl: _activeStreamUrl ?? variant?.url ?? '',
+      container: _doviContainer,
+      containerDoviProfile: _doviContainerProfile,
+      colormatrix: _mpvColorMatrix,
+      colorlevels: _mpvColorLevels,
+      primaries: _mpvPrimaries,
+      gamma: _mpvGamma,
+      pixelformat: _mpvPixelFormat,
+      hwPixelformat: _mpvHwPixelFormat,
+      nativeEdrFailed: _nativeEdrFailed,
+    );
+  }
 
-    final shouldEnable = !widget.isLiveMode &&
-        DoviP5Shader.shouldApplyCorrection(
-          DoviDetectionInput(
-            title: widget.vod?.title ?? '',
-            episodeName: ep?.name ?? '',
-            fileName: ep?.panFileName ?? '',
-            qualityLabel: variant?.label ?? _qualityLabel,
-            streamUrl: variant?.url ?? '',
-            containerDoviProfile: _doviContainerProfile,
-            colormatrix: _mpvColorMatrix,
-            colorlevels: _mpvColorLevels,
-            primaries: _mpvPrimaries,
-            gamma: _mpvGamma,
-            pixelformat: _mpvPixelFormat,
-            hwPixelformat: _mpvHwPixelFormat,
-          ),
-          mode: _doviMode,
-        );
+  Future<void> _handleNativeEdrMethodCall(MethodCall call) async {
+    if (!mounted || call.method != 'onState') return;
+    final args = call.arguments;
+    if (args is! Map) return;
+    if (!_isNativeEdrActive) return;
 
-    final matrixKey = DoviP5Shader.normalizeColorMatrix(_mpvColorMatrix);
-    final levelsKey = DoviP5Shader.normalizeColorLevels(_mpvColorLevels);
-    final nextKey = shouldEnable ? '$matrixKey/$levelsKey' : 'off';
-    if (nextKey == _appliedDoviShaderKey) {
-      if (mounted && _doviActive != shouldEnable) {
-        setState(() => _doviActive = shouldEnable);
+    final failed = args['failed'] == true;
+    final completed = args['completed'] == true;
+    final playing = args['isPlaying'] == true;
+    final buffering = args['isBuffering'] == true;
+    final posMs = (args['positionMs'] as num?)?.toInt() ?? 0;
+    final durMs = (args['durationMs'] as num?)?.toInt() ?? 0;
+
+    if (failed) {
+      await _fallbackFromNativeEdrToMpv(
+        reason: '原生 EDR 不兼容当前流，已无缝切换至 GPU 校色',
+      );
+      return;
+    }
+
+    if (durMs > 0 || posMs > 500) {
+      _hasReceivedValidPlayback = true;
+      _nativeEdrTimeoutTimer?.cancel();
+    }
+
+    setState(() {
+      _isPlaying = playing;
+      _isBuffering = buffering;
+      if (!_isDraggingSlider && posMs >= 0) {
+        _position = Duration(milliseconds: posMs);
+      }
+      if (durMs > 0) {
+        _duration = Duration(milliseconds: durMs);
+      }
+    });
+
+    if (completed && !widget.isLiveMode && _hasNextEpisode) {
+      _playEpisode(_episodeIndex + 1, seekMs: 0);
+    }
+  }
+
+  Future<void> _disposeNativeEdrPlayer() async {
+    _nativeEdrTimeoutTimer?.cancel();
+    _nativeEdrTimeoutTimer = null;
+    if (!_isApple) return;
+    try {
+      await _nativeEdrChannel.invokeMethod<void>('dispose');
+    } catch (_) {}
+    if (mounted && _isNativeEdrActive) {
+      setState(() => _isNativeEdrActive = false);
+    } else {
+      _isNativeEdrActive = false;
+    }
+  }
+
+  String _resolveNativeEdrStreamUrl() {
+    final token = _activeProxyToken;
+    if (token != null && token.isNotEmpty) {
+      final mp4Url = widget.sourceManager.panResolver.buildMp4ProxyUrl(token);
+      if (mp4Url != null && mp4Url.isNotEmpty) {
+        return mp4Url;
+      }
+    }
+    return _activeStreamUrl ?? '';
+  }
+
+  Future<void> _openInNativeAppleEdr({required int positionMs}) async {
+    if (!_isApple) return;
+    final streamUrl = _resolveNativeEdrStreamUrl();
+    if (streamUrl.isEmpty) return;
+
+    try {
+      await _player.pause();
+    } catch (_) {}
+
+    _hasReceivedValidPlayback = false;
+    _nativeEdrTimeoutTimer?.cancel();
+    setState(() {
+      _isNativeEdrActive = true;
+      _activeDoviEngine = ActiveDoviEngine.nativeAppleEdr;
+      _isBuffering = true;
+    });
+
+    final token = _activeProxyToken;
+    final headers = (token != null && token.isNotEmpty)
+        ? const <String, String>{}
+        : _activeStreamHeaders;
+
+    try {
+      await _nativeEdrChannel.invokeMethod<void>('setVideoGravity', {
+        'mode': _aspectMode == 'cover' ? 'cover' : 'fit',
+      });
+      await _nativeEdrChannel.invokeMethod<void>('open', {
+        'url': streamUrl,
+        'headers': headers,
+        'positionMs': positionMs,
+        'speed': _speed,
+        'volume': _volume,
+        'autoplay': true,
+      });
+      _nativeEdrTimeoutTimer = Timer(const Duration(seconds: 10), () {
+        if (mounted && _isNativeEdrActive && !_hasReceivedValidPlayback) {
+          unawaited(
+            _fallbackFromNativeEdrToMpv(
+              reason: '原生 EDR 缓冲超时，已切换至 GPU 校色',
+            ),
+          );
+        }
+      });
+    } catch (_) {
+      await _fallbackFromNativeEdrToMpv(
+        reason: '原生 EDR 启动失败，已切换至 GPU 校色',
+      );
+    }
+  }
+
+  Future<void> _fallbackFromNativeEdrToMpv({required String reason}) async {
+    final resumeMs = _position.inMilliseconds;
+    _nativeEdrFailed = true;
+    await _disposeNativeEdrPlayer();
+    if (!mounted) return;
+    _pendingSeekMs = resumeMs > 1500 ? resumeMs : 0;
+    final url = _activeStreamUrl;
+    if (url != null && url.isNotEmpty) {
+      await _mpvTuningFuture;
+      if (!mounted) return;
+      await _player.open(
+        Media(
+          url,
+          httpHeaders:
+              _activeStreamHeaders.isNotEmpty ? _activeStreamHeaders : null,
+        ),
+      );
+      if (!mounted) return;
+      await _player.setRate(_speed);
+      await _player.setVolume(_volume);
+    }
+    if (!mounted) return;
+    _showHudHint(reason);
+    _scheduleDoviSync();
+  }
+
+  Future<void> _syncDoviCorrection() async {
+    if (!mounted) return;
+    if (widget.isLiveMode) return;
+
+    final input = _buildDoviDetectionInput();
+    final targetEngine = DoviP5Shader.selectEngine(
+      input,
+      isApple: _isApple,
+      preference: _doviPref,
+    );
+
+    if (targetEngine == ActiveDoviEngine.nativeAppleEdr) {
+      if (!_isNativeEdrActive && (_activeStreamUrl?.isNotEmpty ?? false)) {
+        final resumeMs = _position.inMilliseconds > 1500
+            ? _position.inMilliseconds
+            : _pendingSeekMs;
+        await _openInNativeAppleEdr(positionMs: resumeMs);
+      } else if (mounted && _activeDoviEngine != ActiveDoviEngine.nativeAppleEdr) {
+        setState(() => _activeDoviEngine = ActiveDoviEngine.nativeAppleEdr);
       }
       return;
     }
 
-    _appliedDoviShaderKey = nextKey;
-    final storage = widget.sourceManager.storage;
+    if (_isNativeEdrActive) {
+      final resumeMs = _position.inMilliseconds;
+      await _disposeNativeEdrPlayer();
+      if (!mounted) return;
+      _pendingSeekMs = resumeMs > 1500 ? resumeMs : 0;
+      final url = _activeStreamUrl;
+      if (url != null && url.isNotEmpty) {
+        await _mpvTuningFuture;
+        if (!mounted) return;
+        await _player.open(
+          Media(
+            url,
+            httpHeaders:
+                _activeStreamHeaders.isNotEmpty ? _activeStreamHeaders : null,
+          ),
+        );
+        if (!mounted) return;
+        await _player.setRate(_speed);
+        await _player.setVolume(_volume);
+      }
+    }
 
-    if (shouldEnable) {
-      final file = await DoviP5Shader.writeTempShaderFile(
-        colormatrix: _mpvColorMatrix,
-        colorlevels: _mpvColorLevels,
-      );
-      if (!mounted) {
-        try {
-          if (file.existsSync()) file.deleteSync();
-        } catch (_) {}
-        return;
-      }
-      final prevFile = _tempDoviShaderFile;
-      _tempDoviShaderFile = file;
-      if (prevFile != null && prevFile.path != file.path) {
-        try {
-          if (prevFile.existsSync()) prevFile.deleteSync();
-        } catch (_) {}
-      }
+    final platform = _player.platform;
+    if (platform is! NativePlayer) return;
 
-      if (!kIsWeb && Platform.isAndroid && storage.hardwareDecode) {
+    final shouldEnableShader = targetEngine == ActiveDoviEngine.mpvGpuShader;
+    final matrixKey = DoviP5Shader.normalizeColorMatrix(_mpvColorMatrix);
+    final levelsKey = DoviP5Shader.normalizeColorLevels(_mpvColorLevels);
+    final nextKey = shouldEnableShader ? '$matrixKey/$levelsKey' : 'off';
+
+    if (nextKey != _appliedDoviShaderKey) {
+      _appliedDoviShaderKey = nextKey;
+      final storage = widget.sourceManager.storage;
+
+      if (shouldEnableShader) {
+        final file = await DoviP5Shader.writeTempShaderFile(
+          colormatrix: _mpvColorMatrix,
+          colorlevels: _mpvColorLevels,
+        );
+        if (!mounted) {
+          try {
+            if (file.existsSync()) file.deleteSync();
+          } catch (_) {}
+          return;
+        }
+        final prevFile = _tempDoviShaderFile;
+        _tempDoviShaderFile = file;
+        if (prevFile != null && prevFile.path != file.path) {
+          try {
+            if (prevFile.existsSync()) prevFile.deleteSync();
+          } catch (_) {}
+        }
+
+        if (!kIsWeb && Platform.isAndroid && storage.hardwareDecode) {
+          try {
+            await platform.setProperty('hwdec', 'mediacodec-copy');
+          } catch (_) {}
+        }
         try {
-          await platform.setProperty('hwdec', 'mediacodec-copy');
+          await platform.setProperty('glsl-shaders', file.path);
         } catch (_) {}
-      }
-      try {
-        await platform.setProperty('glsl-shaders', file.path);
-      } catch (_) {}
-    } else {
-      try {
-        await platform.setProperty('glsl-shaders', '');
-      } catch (_) {}
-      if (!kIsWeb && Platform.isAndroid) {
+      } else {
         try {
-          await platform.setProperty(
-            'hwdec',
-            storage.hardwareDecode ? 'auto-safe' : 'no',
-          );
+          await platform.setProperty('glsl-shaders', '');
         } catch (_) {}
+        if (!kIsWeb && Platform.isAndroid) {
+          try {
+            await platform.setProperty(
+              'hwdec',
+              storage.hardwareDecode ? 'auto-safe' : 'no',
+            );
+          } catch (_) {}
+        }
       }
     }
 
     if (mounted) {
-      setState(() => _doviActive = shouldEnable);
+      setState(() => _activeDoviEngine = targetEngine);
     }
   }
 
   void _cycleDoviMode() {
-    final next = switch (_doviMode) {
-      DoviCorrectionMode.auto => DoviCorrectionMode.on,
-      DoviCorrectionMode.on => DoviCorrectionMode.off,
-      DoviCorrectionMode.off => DoviCorrectionMode.auto,
-    };
-    setState(() => _doviMode = next);
+    final DoviEnginePreference next;
+    if (_isApple) {
+      next = switch (_doviPref) {
+        DoviEnginePreference.auto => DoviEnginePreference.nativeEdr,
+        DoviEnginePreference.nativeEdr => DoviEnginePreference.gpuShader,
+        DoviEnginePreference.gpuShader => DoviEnginePreference.off,
+        DoviEnginePreference.off => DoviEnginePreference.auto,
+      };
+    } else {
+      next = switch (_doviPref) {
+        DoviEnginePreference.auto => DoviEnginePreference.gpuShader,
+        DoviEnginePreference.gpuShader => DoviEnginePreference.off,
+        DoviEnginePreference.nativeEdr => DoviEnginePreference.off,
+        DoviEnginePreference.off => DoviEnginePreference.auto,
+      };
+    }
+    setState(() => _doviPref = next);
     _scheduleDoviSync();
-    final label = switch (next) {
-      DoviCorrectionMode.auto => '杜比 P5 校色：自动探测',
-      DoviCorrectionMode.on => '杜比 P5 校色：已强制开启',
-      DoviCorrectionMode.off => '杜比 P5 校色：已关闭',
+
+    final input = _buildDoviDetectionInput();
+    final hint = switch (next) {
+      DoviEnginePreference.auto => '杜比引擎：自动探测',
+      DoviEnginePreference.nativeEdr => (_isApple && !input.supportsAppleNativeEdr)
+          ? 'MKV 容器暂不支持苹果原生 EDR，已切回 GPU 校色'
+          : '杜比引擎：苹果原生 1600nit EDR',
+      DoviEnginePreference.gpuShader => '杜比引擎：GPU 着色器校色',
+      DoviEnginePreference.off => '杜比引擎：已关闭',
     };
-    _showHudHint(label);
+    _showHudHint(hint);
     _wakeOsd();
   }
 
-  String get _doviPillLabel => switch (_doviMode) {
-        DoviCorrectionMode.on => '杜比校色·开',
-        DoviCorrectionMode.off => '杜比校色·关',
-        DoviCorrectionMode.auto => _doviActive ? '杜比校色·自动(开)' : '杜比校色',
+  String get _doviPillLabel {
+    if (_isApple) {
+      return switch (_doviPref) {
+        DoviEnginePreference.nativeEdr =>
+          _activeDoviEngine == ActiveDoviEngine.nativeAppleEdr
+              ? '杜比·原生EDR'
+              : '杜比·GPU校色',
+        DoviEnginePreference.gpuShader => '杜比·GPU校色',
+        DoviEnginePreference.off => '杜比·关',
+        DoviEnginePreference.auto => switch (_activeDoviEngine) {
+            ActiveDoviEngine.nativeAppleEdr => '杜比·自动(EDR)',
+            ActiveDoviEngine.mpvGpuShader => '杜比·自动(GPU)',
+            ActiveDoviEngine.none => '杜比引擎',
+          },
       };
+    }
+    return switch (_doviPref) {
+      DoviEnginePreference.gpuShader => '杜比校色·开',
+      DoviEnginePreference.nativeEdr => '杜比校色·开',
+      DoviEnginePreference.off => '杜比校色·关',
+      DoviEnginePreference.auto =>
+        _activeDoviEngine == ActiveDoviEngine.mpvGpuShader
+            ? '杜比校色·自动(开)'
+            : '杜比校色',
+    };
+  }
+
+  Future<void> _togglePlayOrPause() async {
+    if (_isNativeEdrActive) {
+      try {
+        await _nativeEdrChannel.invokeMethod<void>(_isPlaying ? 'pause' : 'play');
+      } catch (_) {}
+      return;
+    }
+    await _player.playOrPause();
+  }
+
+  Future<void> _seekToPosition(Duration target) async {
+    if (_isNativeEdrActive) {
+      try {
+        await _nativeEdrChannel.invokeMethod<void>(
+          'seekTo',
+          {'positionMs': target.inMilliseconds},
+        );
+      } catch (_) {}
+      return;
+    }
+    await _player.seek(target);
+  }
+
+  Future<void> _setPlaybackRate(double rate) async {
+    setState(() => _speed = rate);
+    if (_isNativeEdrActive) {
+      try {
+        await _nativeEdrChannel.invokeMethod<void>('setSpeed', {'speed': rate});
+      } catch (_) {}
+      return;
+    }
+    await _player.setRate(rate);
+  }
+
+  Future<void> _setPlaybackVolume(double v) async {
+    final clamped = v.clamp(0.0, 100.0);
+    setState(() => _volume = clamped);
+    if (_isNativeEdrActive) {
+      try {
+        await _nativeEdrChannel.invokeMethod<void>('setVolume', {'volume': clamped});
+      } catch (_) {}
+      return;
+    }
+    await _player.setVolume(clamped);
+  }
 
   /// Automatic resilience on startup / format errors:
   /// 1. If currently routed through [LocalStreamProxy], silently retry the same
@@ -575,7 +867,12 @@ class _PlayerPageState extends State<PlayerPage> {
     _progressSaveTimer?.cancel();
     _hudHintTimer?.cancel();
     _statsTimer?.cancel();
+    _nativeEdrTimeoutTimer?.cancel();
     _persistWatchProgress();
+    if (_isApple) {
+      _nativeEdrChannel.setMethodCallHandler(null);
+      unawaited(_nativeEdrChannel.invokeMethod<void>('dispose').catchError((_) {}));
+    }
     unawaited(_releaseActiveProxy());
     for (final sub in _subs) {
       sub.cancel();
@@ -747,6 +1044,9 @@ class _PlayerPageState extends State<PlayerPage> {
       _autoFallbackStep = 0;
     }
     _hasReceivedValidPlayback = false;
+    _nativeEdrFailed = false;
+    _doviContainer = null;
+    _doviContainerProfile = null;
     _mpvColorMatrix = null;
     _mpvColorLevels = null;
     _mpvPrimaries = null;
@@ -754,6 +1054,7 @@ class _PlayerPageState extends State<PlayerPage> {
     _mpvPixelFormat = null;
     _mpvHwPixelFormat = null;
     _appliedDoviShaderKey = null;
+    await _disposeNativeEdrPlayer();
 
     if (preservePosition && _position.inMilliseconds > 2000) {
       _pendingSeekMs = _position.inMilliseconds;
@@ -767,6 +1068,7 @@ class _PlayerPageState extends State<PlayerPage> {
       _errorMessage = '';
       _bufferedPosition = Duration.zero;
       _bufferingPercent = 0;
+      _activeDoviEngine = ActiveDoviEngine.none;
       _resolvingHint = shouldUseProxy
           ? '正在启动 8 路并发缓冲 (${variant.label})...'
           : (isAutoFallback
@@ -799,12 +1101,42 @@ class _PlayerPageState extends State<PlayerPage> {
 
     _activeProxyToken = prepared.proxyToken;
     _isProxyAccelerated = prepared.isProxied;
+    _activeStreamUrl = prepared.url;
+    _activeStreamHeaders = prepared.headers;
+
+    if (_isApple && prepared.isProxied && prepared.proxyToken != null) {
+      final probeStats = await widget.sourceManager.panResolver
+          .probeProxyStats(prepared.proxyToken)
+          .timeout(
+            const Duration(seconds: 4),
+            onTimeout: () => ProxyStreamStats.empty,
+          );
+      if (!mounted || activeSeq != _loadSeq) return;
+      _doviContainer = probeStats.container;
+      _doviContainerProfile = probeStats.doviProfile;
+    }
 
     setState(() {
       _isResolving = false;
       _qualityLabel =
           prepared.qualityLabel.isNotEmpty ? prepared.qualityLabel : '直链';
     });
+
+    final initialEngine = DoviP5Shader.selectEngine(
+      _buildDoviDetectionInput(),
+      isApple: _isApple,
+      preference: _doviPref,
+    );
+    if (initialEngine == ActiveDoviEngine.nativeAppleEdr) {
+      await _openInNativeAppleEdr(positionMs: _pendingSeekMs);
+      if (!mounted || activeSeq != _loadSeq) return;
+      if (preservePosition) {
+        _showHudHint('已切换至 ${variant.label}');
+      }
+      _persistWatchProgress();
+      _scheduleOsdAutoHide();
+      return;
+    }
 
     await _mpvTuningFuture;
     if (!mounted || activeSeq != _loadSeq) return;
@@ -981,7 +1313,7 @@ class _PlayerPageState extends State<PlayerPage> {
     if (widget.isLiveMode || _duration.inMilliseconds <= 0) return;
     final nextMs = (_position.inMilliseconds + deltaSeconds * 1000)
         .clamp(0, _duration.inMilliseconds);
-    _player.seek(Duration(milliseconds: nextMs));
+    unawaited(_seekToPosition(Duration(milliseconds: nextMs)));
     _showHudHint(deltaSeconds > 0 ? '+${deltaSeconds}s' : '${deltaSeconds}s');
     _wakeOsd();
   }
@@ -989,7 +1321,7 @@ class _PlayerPageState extends State<PlayerPage> {
   void _adjustVolume(double delta) {
     final next = (_volume + delta).clamp(0.0, 100.0);
     if (next > 0) _lastNonZeroVolume = next;
-    _player.setVolume(next);
+    unawaited(_setPlaybackVolume(next));
     _showHudHint('音量 ${next.round()}%');
     _wakeOsd();
   }
@@ -997,11 +1329,11 @@ class _PlayerPageState extends State<PlayerPage> {
   void _toggleMute() {
     if (_volume > 0.5) {
       _lastNonZeroVolume = _volume;
-      _player.setVolume(0);
+      unawaited(_setPlaybackVolume(0));
       _showHudHint('已静音');
     } else {
       final restore = _lastNonZeroVolume > 5 ? _lastNonZeroVolume : 80.0;
-      _player.setVolume(restore);
+      unawaited(_setPlaybackVolume(restore));
       _showHudHint('音量 ${restore.round()}%');
     }
     _wakeOsd();
@@ -1030,7 +1362,7 @@ class _PlayerPageState extends State<PlayerPage> {
     if (key == LogicalKeyboardKey.space ||
         key == LogicalKeyboardKey.select ||
         key == LogicalKeyboardKey.mediaPlayPause) {
-      _player.playOrPause();
+      unawaited(_togglePlayOrPause());
       _showHudHint(_isPlaying ? '暂停' : '播放');
       _wakeOsd();
       return KeyEventResult.handled;
@@ -1239,8 +1571,7 @@ class _PlayerPageState extends State<PlayerPage> {
                       ),
                       onSelected: (_) {
                         if (!mounted) return;
-                        setState(() => _speed = rate);
-                        _player.setRate(rate);
+                        unawaited(_setPlaybackRate(rate));
                         _showHudHint('倍速 ${rate}x');
                         Navigator.of(ctx).pop();
                       },
@@ -1420,6 +1751,13 @@ class _PlayerPageState extends State<PlayerPage> {
     final idx = _aspectOptions.indexWhere((e) => e.id == _aspectMode);
     final next = _aspectOptions[(idx + 1) % _aspectOptions.length];
     setState(() => _aspectMode = next.id);
+    if (_isNativeEdrActive) {
+      unawaited(
+        _nativeEdrChannel.invokeMethod<void>('setVideoGravity', {
+          'mode': next.id == 'cover' ? 'cover' : 'fit',
+        }).catchError((_) {}),
+      );
+    }
     _showHudHint('画面：${next.label}');
     _wakeOsd();
   }
@@ -1656,26 +1994,28 @@ class _PlayerPageState extends State<PlayerPage> {
           child: Stack(
             fit: StackFit.expand,
             children: [
-              // Native libmpv 4K Video surface
+              // Native libmpv 4K Video surface or Apple AVPlayerLayer 1600-nit EDR view
               Center(
-                child: Video(
-                  controller: _videoController,
-                  controls: NoVideoControls,
-                  fit: _videoBoxFit,
-                  aspectRatio: _videoAspectRatio,
-                  fill: Colors.black,
-                  subtitleViewConfiguration: const SubtitleViewConfiguration(
-                    style: TextStyle(
-                      color: Colors.white,
-                      fontSize: 24,
-                      fontWeight: FontWeight.w600,
-                      shadows: [
-                        Shadow(color: Colors.black, blurRadius: 8),
-                      ],
-                    ),
-                    padding: EdgeInsets.only(bottom: 36),
-                  ),
-                ),
+                child: _isNativeEdrActive
+                    ? _buildNativeAppleEdrSurface()
+                    : Video(
+                        controller: _videoController,
+                        controls: NoVideoControls,
+                        fit: _videoBoxFit,
+                        aspectRatio: _videoAspectRatio,
+                        fill: Colors.black,
+                        subtitleViewConfiguration: const SubtitleViewConfiguration(
+                          style: TextStyle(
+                            color: Colors.white,
+                            fontSize: 24,
+                            fontWeight: FontWeight.w600,
+                            shadows: [
+                              Shadow(color: Colors.black, blurRadius: 8),
+                            ],
+                          ),
+                          padding: EdgeInsets.only(bottom: 36),
+                        ),
+                      ),
               ),
 
               // Gesture layer (tap to toggle OSD; double-tap left/center/right)
@@ -1690,7 +2030,7 @@ class _PlayerPageState extends State<PlayerPage> {
                     } else if (dx > screenW * 0.68) {
                       _seekRelative(10);
                     } else {
-                      _player.playOrPause();
+                      unawaited(_togglePlayOrPause());
                       _showHudHint(_isPlaying ? '暂停' : '播放');
                     }
                   },
@@ -2013,7 +2353,9 @@ class _PlayerPageState extends State<PlayerPage> {
                         },
                         onChangeEnd: (v) {
                           setState(() => _isDraggingSlider = false);
-                          _player.seek(Duration(milliseconds: v.round()));
+                          unawaited(
+                            _seekToPosition(Duration(milliseconds: v.round())),
+                          );
                           _scheduleOsdAutoHide();
                         },
                       ),
@@ -2033,7 +2375,7 @@ class _PlayerPageState extends State<PlayerPage> {
                 children: [
                   IconButton(
                     onPressed: () {
-                      _player.playOrPause();
+                      unawaited(_togglePlayOrPause());
                       _wakeOsd();
                     },
                     icon: Icon(
@@ -2074,7 +2416,7 @@ class _PlayerPageState extends State<PlayerPage> {
                         max: 100,
                         onChanged: (v) {
                           if (v > 0) _lastNonZeroVolume = v;
-                          _player.setVolume(v);
+                          unawaited(_setPlaybackVolume(v));
                           _wakeOsd();
                         },
                       ),
@@ -2105,7 +2447,8 @@ class _PlayerPageState extends State<PlayerPage> {
                               const SizedBox(width: 8),
                               _OsdPillButton(
                                 label: _doviPillLabel,
-                                highlighted: _doviActive,
+                                highlighted:
+                                    _activeDoviEngine != ActiveDoviEngine.none,
                                 onTap: _cycleDoviMode,
                               ),
                               const SizedBox(width: 8),
@@ -2150,6 +2493,30 @@ class _PlayerPageState extends State<PlayerPage> {
         ),
       ),
     );
+  }
+
+  Widget _buildNativeAppleEdrSurface() {
+    final Widget platformView;
+    if (!kIsWeb && Platform.isIOS) {
+      platformView = const IgnorePointer(
+        child: UiKitView(viewType: _nativeEdrViewType),
+      );
+    } else if (!kIsWeb && Platform.isMacOS) {
+      platformView = const IgnorePointer(
+        child: AppKitView(viewType: _nativeEdrViewType),
+      );
+    } else {
+      platformView = const SizedBox.shrink();
+    }
+
+    final ratio = _videoAspectRatio;
+    if (ratio != null) {
+      return AspectRatio(
+        aspectRatio: ratio,
+        child: platformView,
+      );
+    }
+    return SizedBox.expand(child: platformView);
   }
 
   String _formatAudioTrackLabel(AudioTrack track) {

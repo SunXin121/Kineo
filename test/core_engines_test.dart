@@ -2435,6 +2435,90 @@ CCTV-1,https://live.example.net/c1_a.m3u8
       expect(DoviP5Shader.buildHookShader(colormatrix: 'bt.601'), contains('0.299000'));
       expect(DoviP5Shader.buildHookShader(colormatrix: 'bt.2020-ncl'), contains('0.262700'));
     });
+
+    test('detects net container mp4/mkv, parses /stream.mp4?token=, and routes Apple native EDR vs GPU shader cleanly', () {
+      // MP4 ftyp vs MKV EBML after camouflage stripping
+      final mp4Head = Uint8List.fromList([0, 0, 0, 24, 0x66, 0x74, 0x79, 0x70, 0x69, 0x73, 0x6F, 0x6D, 0, 0, 0, 0]);
+      final mkvHead = Uint8List.fromList([0x1A, 0x45, 0xDF, 0xA3, 0x9F, 0x42, 0x86, 0x81, 0x01, 0, 0, 0, 0, 0, 0, 0]);
+      expect(LocalStreamProxy.detectContainerFromNetBytes(mp4Head), 'mp4');
+      expect(LocalStreamProxy.detectContainerFromNetBytes(mkvHead), 'mkv');
+      expect(
+        LocalStreamProxy.tokenFromUrl('http://127.0.0.1:51234/stream.mp4?token=abc123'),
+        'abc123',
+      );
+
+      // Apple MP4 DoVi -> Native AVPlayerLayer EDR
+      expect(
+        DoviP5Shader.selectEngine(
+          const DoviDetectionInput(
+            fileName: 'Movie.2160p.DV.mp4',
+            qualityLabel: '4K 原画',
+            container: 'mp4',
+            containerDoviProfile: 5,
+          ),
+          isApple: true,
+        ),
+        ActiveDoviEngine.nativeAppleEdr,
+      );
+
+      // Apple MKV DoVi Profile 5 -> cross-platform GPU shader (AVPlayer doesn't demux MKV)
+      expect(
+        DoviP5Shader.selectEngine(
+          const DoviDetectionInput(
+            fileName: 'Movie.2160p.DV.mkv',
+            qualityLabel: '4K 原画',
+            container: 'mkv',
+            containerDoviProfile: 5,
+          ),
+          isApple: true,
+        ),
+        ActiveDoviEngine.mpvGpuShader,
+      );
+
+      // Apple MP4 after native EDR failure -> seamless fallback to GPU shader
+      expect(
+        DoviP5Shader.selectEngine(
+          const DoviDetectionInput(
+            fileName: 'Movie.2160p.DV.mp4',
+            qualityLabel: '4K 原画',
+            container: 'mp4',
+            containerDoviProfile: 5,
+            nativeEdrFailed: true,
+          ),
+          isApple: true,
+        ),
+        ActiveDoviEngine.mpvGpuShader,
+      );
+
+      // Non-Apple (Android / Windows) MP4 DoVi Profile 5 -> GPU shader
+      expect(
+        DoviP5Shader.selectEngine(
+          const DoviDetectionInput(
+            fileName: 'Movie.2160p.DV.mp4',
+            qualityLabel: '4K 原画',
+            container: 'mp4',
+            containerDoviProfile: 5,
+          ),
+          isApple: false,
+        ),
+        ActiveDoviEngine.mpvGpuShader,
+      );
+
+      // Non-Apple HDR10 / P8 -> none (untouched)
+      expect(
+        DoviP5Shader.selectEngine(
+          const DoviDetectionInput(
+            fileName: 'Movie.2160p.DV.HDR10.mkv',
+            container: 'mkv',
+            containerDoviProfile: 8,
+            primaries: 'bt.2020',
+            gamma: 'pq',
+          ),
+          isApple: false,
+        ),
+        ActiveDoviEngine.none,
+      );
+    });
   });
 }
 

@@ -1,14 +1,30 @@
 import 'dart:io';
 
-/// User-selectable Dolby Vision Profile 5 (`IPT-PQ-c2`) correction mode.
+/// Legacy 3-state alias retained for compatibility with existing callers/tests.
 enum DoviCorrectionMode {
   auto,
   on,
   off,
 }
 
+/// Dual-engine routing preference exposed in the player OSD.
+enum DoviEnginePreference {
+  auto,
+  nativeEdr,
+  gpuShader,
+  off,
+}
+
+/// Resolved playback/color engine for the current stream.
+enum ActiveDoviEngine {
+  none,
+  nativeAppleEdr,
+  mpvGpuShader,
+}
+
 /// Runtime metadata used to decide whether Dolby Vision Profile 5 color
-/// remapping should be applied without affecting SDR, HDR10, HLG, or P8.
+/// remapping or Apple native `AVPlayerLayer` EDR passthrough should be active
+/// without affecting SDR, HDR10, HLG, or backward-compatible P7/P8 on `libmpv`.
 class DoviDetectionInput {
   const DoviDetectionInput({
     this.title = '',
@@ -16,6 +32,7 @@ class DoviDetectionInput {
     this.fileName = '',
     this.qualityLabel = '',
     this.streamUrl = '',
+    this.container,
     this.containerDoviProfile,
     this.colormatrix,
     this.colorlevels,
@@ -23,6 +40,7 @@ class DoviDetectionInput {
     this.gamma,
     this.pixelformat,
     this.hwPixelformat,
+    this.nativeEdrFailed = false,
   });
 
   final String title;
@@ -30,6 +48,7 @@ class DoviDetectionInput {
   final String fileName;
   final String qualityLabel;
   final String streamUrl;
+  final String? container;
   final int? containerDoviProfile;
   final String? colormatrix;
   final String? colorlevels;
@@ -37,6 +56,7 @@ class DoviDetectionInput {
   final String? gamma;
   final String? pixelformat;
   final String? hwPixelformat;
+  final bool nativeEdrFailed;
 
   /// Cloud-transcoded playback variants (e.g. `4K 流畅`, `2K`, `超清`, `.m3u8`)
   /// are re-encoded by Quark/UC servers into standard SDR/BT.709.
@@ -59,17 +79,43 @@ class DoviDetectionInput {
     }
     return false;
   }
+
+  /// Normalized container family (`'mp4'`, `'mkv'`, `'m3u8'`, or `null`).
+  String? get normalizedContainer {
+    final c = (container ?? '').trim().toLowerCase();
+    if (c == 'mp4' || c == 'mov' || c == 'm4v') return 'mp4';
+    if (c == 'mkv' || c == 'webm') return 'mkv';
+    if (c == 'm3u8' || c == 'hls') return 'm3u8';
+
+    for (final candidate in [fileName, streamUrl]) {
+      final clean = candidate.split('?').first.split('#').first.trim().toLowerCase();
+      if (clean.endsWith('.mp4') ||
+          clean.endsWith('.mov') ||
+          clean.endsWith('.m4v')) {
+        return 'mp4';
+      }
+      if (clean.endsWith('.mkv') || clean.endsWith('.webm')) {
+        return 'mkv';
+      }
+      if (clean.endsWith('.m3u8')) {
+        return 'm3u8';
+      }
+    }
+    return null;
+  }
+
+  /// Whether Apple's `AVPlayerLayer` can natively demux & render this container
+  /// with 1600-nit XDR/EDR passthrough (MP4 / MOV / HLS; never MKV).
+  bool get supportsAppleNativeEdr {
+    if (nativeEdrFailed) return false;
+    final nc = normalizedContainer;
+    return nc == 'mp4' || nc == 'm3u8';
+  }
 }
 
-/// Cross-platform OpenGL / GLES / ANGLE `//!HOOK MAIN` shader generator and
-/// Profile 5 (`dvhe.05` / `IPT-PQ-c2`) detector for `libmpv` (`vo=libmpv`/`gpu`).
-///
-/// Why this is needed: `media_kit` builds `mpv 0.36.0` across all 5 platforms
-/// with `-Dlibplacebo=disabled`, so `vo=libmpv` and `vo=gpu` have zero built-in
-/// Dolby Vision `IPT-PQ-c2` reshaping regardless of `hwdec` (`auto-safe`,
-/// `auto-copy`, or software decode). A single GPU `//!HOOK MAIN` pass reverses
-/// `mpv`'s fallback YUV->RGB conversion and remaps `IPT-PQ-c2 -> LMS -> BT.709`
-/// with smooth highlight tone mapping while preserving hardware acceleration.
+/// Cross-platform OpenGL / GLES / ANGLE `//!HOOK MAIN` shader generator,
+/// Profile 5 (`dvhe.05` / `IPT-PQ-c2`) detector, and Apple `AVPlayerLayer`
+/// dual-engine router.
 abstract final class DoviP5Shader {
   static final RegExp _doviTitleRegex = RegExp(
     r'(?:^|[^a-z0-9])(dv|dovi|dolby[\s._-]*vision|dvh1|dvhe(?:\.?0?5)?)(?:$|[^a-z0-9])|杜比视界|杜比',
@@ -86,7 +132,56 @@ abstract final class DoviP5Shader {
     return _doviTitleRegex.hasMatch(clean);
   }
 
-  /// Decides whether Dolby Vision Profile 5 correction should be active.
+  /// Decides the active playback/color engine for [input] given [isApple]
+  /// (`Platform.isIOS || Platform.isMacOS`) and user [preference].
+  static ActiveDoviEngine selectEngine(
+    DoviDetectionInput input, {
+    required bool isApple,
+    DoviEnginePreference preference = DoviEnginePreference.auto,
+  }) {
+    if (preference == DoviEnginePreference.off) {
+      return ActiveDoviEngine.none;
+    }
+    if (preference == DoviEnginePreference.gpuShader) {
+      return ActiveDoviEngine.mpvGpuShader;
+    }
+    if (preference == DoviEnginePreference.nativeEdr) {
+      if (isApple && input.supportsAppleNativeEdr) {
+        return ActiveDoviEngine.nativeAppleEdr;
+      }
+      return ActiveDoviEngine.mpvGpuShader;
+    }
+
+    // Auto mode:
+    final cProf = input.containerDoviProfile;
+    final isConfirmedDovi = cProf == 5 || cProf == 8 || cProf == 7;
+    final combinedNames = [
+      input.fileName,
+      input.episodeName,
+      input.title,
+      input.qualityLabel,
+    ].where((s) => s.trim().isNotEmpty).join(' ');
+    final pf = (input.pixelformat ?? '').trim().toLowerCase();
+    final hwpf = (input.hwPixelformat ?? '').trim().toLowerCase();
+    final isExplicit8Bit =
+        (_isExplicit8Bit(pf) || _isExplicit8Bit(hwpf)) && cProf != 5;
+    final hasTitleDovi =
+        hasDoviTitleSignal(combinedNames) && !input.isCloudTranscoded && !isExplicit8Bit;
+
+    if (isApple &&
+        !input.isCloudTranscoded &&
+        input.supportsAppleNativeEdr &&
+        (isConfirmedDovi || hasTitleDovi)) {
+      return ActiveDoviEngine.nativeAppleEdr;
+    }
+
+    if (shouldApplyCorrection(input, mode: DoviCorrectionMode.auto)) {
+      return ActiveDoviEngine.mpvGpuShader;
+    }
+    return ActiveDoviEngine.none;
+  }
+
+  /// Decides whether `libmpv` Profile 5 GPU color correction should be active.
   static bool shouldApplyCorrection(
     DoviDetectionInput input, {
     DoviCorrectionMode mode = DoviCorrectionMode.auto,
