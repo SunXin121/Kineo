@@ -152,7 +152,7 @@ void main() {
     expect(find.text('TV / 快捷操作'), findsOneWidget);
     expect(find.text('站源与订阅'), findsOneWidget);
     expect(find.text('夸克 / UC 4K 原画绑定'), findsOneWidget);
-    expect(find.text('CupO-X v1.0.13 · 跨平台原生 4K 影院'), findsOneWidget);
+    expect(find.text('CupO-X v1.0.14 · 跨平台原生 4K 影院'), findsOneWidget);
   });
 
   testWidgets('CupoXApp renders mobile bottom bar on narrow screen',
@@ -826,12 +826,12 @@ void main() {
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 120));
 
-    // Verify category 1 is selected and scroll down 220px (enough that
+    // Verify category 1 is selected and scroll down 160px (enough that
     // ensureVisible on top category pill would pull CustomScrollView back).
     expect(manager.homeData.categories.length, greaterThanOrEqualTo(2));
-    browseCtrl.jumpTo(220);
+    browseCtrl.jumpTo(160);
     await tester.pump();
-    expect(browseCtrl.offset, closeTo(220, 1.0));
+    expect(browseCtrl.offset, closeTo(160, 1.0));
     final offsetBeforeBackground = browseCtrl.offset;
 
     // 1. Simulate macOS window going background -> foreground + non-keyboard
@@ -867,9 +867,9 @@ void main() {
     await tester.pump(const Duration(milliseconds: 200));
     expect(browseCtrl.offset, closeTo(650, 1.0));
 
-    // 3. Jump back to 220px and simulate REAL directional arrowRight key onto
+    // 3. Jump back to 160px and simulate REAL directional arrowRight key onto
     // cat 2: ensureVisible + 120ms autoSelectOnFocus MUST engage & switch!
-    browseCtrl.jumpTo(220);
+    browseCtrl.jumpTo(160);
     await tester.pump();
     final cat2PillFresh = find.byKey(const ValueKey('browse_cat_2'));
     final cat2FocusFresh = Focus.of(
@@ -884,7 +884,7 @@ void main() {
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 200));
     expect(find.text('cat2-片0'), findsWidgets);
-    expect(browseCtrl.offset, lessThan(220));
+    expect(browseCtrl.offset, lessThan(160));
 
     // 3. Also verify HomePage background/foreground + manager refresh keeps offset > 500.
     CupoFocusNavigationTracker.reset();
@@ -1000,12 +1000,106 @@ void main() {
     expect(find.text('筛选 · 1'), findsOneWidget);
     expect(find.text('cat1-科幻-片0'), findsWidgets);
 
-    // Reset filter restores unfiltered list!
+    // Reset filter restores unfiltered list (wait past 300ms CinemaBackdrop fade)!
+    await tester.pump(const Duration(milliseconds: 350));
     await tester.tap(find.byKey(const ValueKey('browse_filter_reset')));
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 120));
     expect(find.text('筛选'), findsOneWidget);
     expect(find.text('cat1-片0'), findsWidgets);
+
+    // Verify full 2D D-Pad focus matrix across far-right Filter toggle, filter
+    // rows, action bar, Column 6 first-row poster ArrowUp, & Back-key closure!
+    final togglePill = find.byKey(const ValueKey('browse_filter_toggle'));
+    await tester.tap(togglePill); // currently open -> close first
+    await tester.pump();
+    expect(find.byKey(const ValueKey('browse_filter_drawer')), findsNothing);
+
+    await tester.tap(togglePill); // re-open -> auto-focuses row 0 ('by')
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 60));
+    expect(find.byKey(const ValueKey('browse_filter_drawer')), findsOneWidget);
+    final byDefaultFocus = Focus.of(
+      tester.element(
+        find.descendant(
+          of: find.byKey(const ValueKey('browse_filter_by_')),
+          matching: find.byType(MouseRegion),
+        ),
+      ),
+    );
+    expect(byDefaultFocus.hasFocus, isTrue);
+
+    // Even if focus is explicitly on far-right Filter toggle, pressing ArrowDown
+    // MUST enter row 0 instead of shooting past the drawer onto Column 6 poster!
+    final toggleFocus = Focus.of(
+      tester.element(
+        find.descendant(of: togglePill, matching: find.byType(MouseRegion)),
+      ),
+    );
+    toggleFocus.requestFocus();
+    await tester.pump();
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+    await tester.pump();
+    expect(byDefaultFocus.hasFocus, isTrue);
+
+    // Step down through all 4 filter rows (by -> class -> area -> year -> apply -> first poster)!
+    for (final key in ['class', 'area', 'year']) {
+      await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+      await tester.pump();
+      final rowFirst = Focus.of(
+        tester.element(
+          find.descendant(
+            of: find.byKey(ValueKey('browse_filter_${key}_')),
+            matching: find.byType(MouseRegion),
+          ),
+        ),
+      );
+      expect(rowFirst.hasFocus, isTrue, reason: 'Expected ArrowDown to enter $key');
+    }
+
+    // One more ArrowDown lands on '完成筛选 · 去选片' button!
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+    await tester.pump();
+    final applyBtnFocus = Focus.of(
+      tester.element(
+        find.descendant(
+          of: find.byKey(const ValueKey('browse_filter_apply')),
+          matching: find.byType(MouseRegion),
+        ),
+      ),
+    );
+    expect(applyBtnFocus.hasFocus, isTrue);
+
+    // ArrowDown from bottom action bar lands straight on first PosterCard!
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+    await tester.pump();
+    final poster1Focus = Focus.of(
+      tester.element(find.byType(PosterCard).first),
+    );
+    expect(poster1Focus.hasFocus, isTrue);
+
+    // Even from rightmost Column 6 first-row poster, ArrowUp while drawer is
+    // open MUST intercept back into filter drawer instead of skipping to top!
+    final poster6Focus = Focus.of(
+      tester.element(find.byType(PosterCard).at(5)),
+    );
+    poster6Focus.requestFocus();
+    await tester.pump();
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowUp);
+    await tester.pump();
+    expect(applyBtnFocus.hasFocus, isTrue);
+
+    // Re-activating an already selected non-empty option collapses drawer & focuses poster #1!
+    await tester.ensureVisible(find.byKey(const ValueKey('browse_filter_class_科幻')));
+    await tester.pump(const Duration(milliseconds: 350));
+    await tester.tap(find.byKey(const ValueKey('browse_filter_class_科幻')));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 120));
+    await tester.tap(find.byKey(const ValueKey('browse_filter_class_科幻')));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 60));
+    expect(find.byKey(const ValueKey('browse_filter_drawer')), findsNothing);
+    expect(Focus.of(tester.element(find.byType(PosterCard).first)).hasFocus, isTrue);
     expect(tester.takeException(), isNull);
   });
 }

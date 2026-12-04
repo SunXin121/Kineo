@@ -122,9 +122,12 @@ class CupoFocusPill extends StatefulWidget {
     required this.onSelect,
     this.autoSelectOnFocus = false,
     this.autoSelectDelay = const Duration(milliseconds: 120),
+    this.showSelectedCheck = false,
     this.leading,
     this.trailing,
     this.focusNode,
+    this.onFocusChange,
+    this.onKeyEvent,
     this.padding = const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
     this.borderRadius = 12,
     this.fontSize = 13,
@@ -137,9 +140,12 @@ class CupoFocusPill extends StatefulWidget {
   final VoidCallback onSelect;
   final bool autoSelectOnFocus;
   final Duration autoSelectDelay;
+  final bool showSelectedCheck;
   final Widget? leading;
   final Widget? trailing;
   final FocusNode? focusNode;
+  final ValueChanged<bool>? onFocusChange;
+  final KeyEventResult Function(FocusNode node, KeyEvent event)? onKeyEvent;
   final EdgeInsetsGeometry padding;
   final double borderRadius;
   final double fontSize;
@@ -176,6 +182,7 @@ class _CupoFocusPillState extends State<CupoFocusPill> {
     if (_focused != focused) {
       setState(() => _focused = focused);
     }
+    widget.onFocusChange?.call(focused);
     _autoSelectTimer?.cancel();
     if (!focused) return;
 
@@ -211,16 +218,22 @@ class _CupoFocusPillState extends State<CupoFocusPill> {
             : widget.backgroundColor);
 
     final borderColor = _focused
-        ? Colors.white.withValues(alpha: 0.96)
+        ? Colors.white.withValues(alpha: 0.98)
         : (widget.selected
             ? widget.selectedColor
             : (_hovered ? CupoColors.hairlineStrong : CupoColors.hairline));
 
     return Focus(
       focusNode: widget.focusNode,
+      canRequestFocus: true,
+      skipTraversal: false,
       onFocusChange: _handleFocusChange,
-      onKeyEvent: (_, event) {
+      onKeyEvent: (node, event) {
         CupoFocusNavigationTracker.recordKeyEvent(event);
+        final customResult = widget.onKeyEvent?.call(node, event);
+        if (customResult == KeyEventResult.handled) {
+          return KeyEventResult.handled;
+        }
         if (event is KeyDownEvent && isTvActivateKey(event.logicalKey)) {
           _activateNow();
           return KeyEventResult.handled;
@@ -251,12 +264,12 @@ class _CupoFocusPillState extends State<CupoFocusPill> {
                 borderRadius: BorderRadius.circular(widget.borderRadius),
                 border: Border.all(
                   color: borderColor,
-                  width: _focused ? 2.0 : 1.0,
+                  width: _focused ? (widget.selected ? 2.4 : 2.0) : 1.0,
                 ),
                 boxShadow: _focused
                     ? [
                         BoxShadow(
-                          color: Colors.white.withValues(alpha: 0.22),
+                          color: Colors.white.withValues(alpha: 0.28),
                           blurRadius: 10,
                           spreadRadius: 0.5,
                         ),
@@ -269,6 +282,13 @@ class _CupoFocusPillState extends State<CupoFocusPill> {
                   if (widget.leading != null) ...[
                     widget.leading!,
                     const SizedBox(width: 6),
+                  ] else if (widget.showSelectedCheck && widget.selected) ...[
+                    const Icon(
+                      Icons.check_rounded,
+                      size: 13,
+                      color: Colors.white,
+                    ),
+                    const SizedBox(width: 4),
                   ],
                   Text(
                     widget.label,

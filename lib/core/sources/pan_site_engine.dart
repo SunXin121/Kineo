@@ -180,14 +180,16 @@ class PanSiteEngine {
 
       for (final a in anchors) {
         final href = (a.attributes['href'] ?? '').trim();
-        final label = a.text.replaceAll(RegExp(r'\s+'), ' ').trim();
-        if (label.isEmpty || label.length > 14) continue;
-        if (label.startsWith('全部') || label.startsWith('字母')) continue;
+        final label = _cleanFilterLabel(a.text);
+        if (label.isEmpty || _isDirtyFilterLabel(label, inferredKey)) continue;
 
         final token = _extractFilterTokenFromHref(href, inferredKey);
-        if (token.isEmpty) continue;
+        if (token.isEmpty || _isDirtyFilterToken(token, inferredKey)) continue;
+        final normalizedLabel =
+            inferredKey == 'by' ? _normalizeSortLabel(token, label) : label;
         if (seen.add(token)) {
-          opts.add(BrowseFilterOption(label: label, value: token));
+          opts.add(BrowseFilterOption(label: normalizedLabel, value: token));
+          if (opts.length >= 21) break;
         }
       }
     }
@@ -207,6 +209,62 @@ class PanSiteEngine {
       }
     }
     return (groups: groups, usesSlashShow: usesSlashShow);
+  }
+
+  static String _cleanFilterLabel(String raw) {
+    return raw
+        .replaceAll('\u00A0', ' ')
+        .replaceAll(RegExp(r'\s+'), ' ')
+        .trim()
+        .replaceAll(RegExp(r'[:：]+$'), '')
+        .trim();
+  }
+
+  static bool _isDirtyFilterLabel(String label, String key) {
+    if (label.isEmpty || label.length > 10) return true;
+    if (label.contains('\uFFFD') ||
+        RegExp(r'[<>{}\[\]=/\\|]').hasMatch(label)) {
+      return true;
+    }
+    if (label.startsWith('全部') ||
+        label.startsWith('字母') ||
+        label.contains('首页') ||
+        label.contains('片库') ||
+        label.contains('筛选') ||
+        label.contains('重置') ||
+        label.contains('登录') ||
+        label.contains('注册') ||
+        label.contains('专题') ||
+        label.contains('http')) {
+      return true;
+    }
+    if (RegExp(r'^[A-Za-z]$').hasMatch(label)) return true;
+    if (key == 'year' &&
+        !RegExp(r'^(?:19|20)\d{2}(?:-(?:19|20)\d{2})?$').hasMatch(label)) {
+      return true;
+    }
+    return false;
+  }
+
+  static bool _isDirtyFilterToken(String token, String key) {
+    if (token.isEmpty || token.length > 16) return true;
+    if (token.contains('\uFFFD') || RegExp(r'[<>{}\s]').hasMatch(token)) {
+      return true;
+    }
+    if (key == 'year' &&
+        !RegExp(r'^(?:19|20)\d{2}(?:-(?:19|20)\d{2})?$').hasMatch(token)) {
+      return true;
+    }
+    return false;
+  }
+
+  static String _normalizeSortLabel(String token, String fallback) {
+    return switch (token.toLowerCase()) {
+      'time' => '最新',
+      'hits' => '最热',
+      'score' => '评分',
+      _ => fallback,
+    };
   }
 
   static String _extractFilterTokenFromHref(String href, String key) {

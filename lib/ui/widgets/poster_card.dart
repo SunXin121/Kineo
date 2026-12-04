@@ -71,6 +71,8 @@ class _PosterCardState extends State<PosterCard> {
 
     return Focus(
       focusNode: widget.focusNode,
+      canRequestFocus: true,
+      skipTraversal: false,
       onFocusChange: _setFocused,
       onKeyEvent: (_, event) {
         if (event is KeyDownEvent &&

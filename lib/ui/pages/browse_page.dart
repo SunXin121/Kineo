@@ -1,3 +1,4 @@
+import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../core/models/media_meta.dart';
@@ -10,8 +11,8 @@ import '../widgets/poster_card.dart';
 import '../widgets/tv_focusable.dart';
 
 /// Browse Cinema Wall: compact `CinemaBackdrop` synced to hovered/focused card,
-/// category pill strip, adaptive multi-column poster grid (3 cols mobile, 5-6
-/// cols desktop/TV), and automatic infinite scroll pagination.
+/// category pill strip, deterministic 2D D-Pad multi-dimensional filter drawer,
+/// adaptive multi-column poster grid, and automatic infinite scroll pagination.
 class BrowsePage extends StatefulWidget {
   const BrowsePage({
     super.key,
@@ -25,12 +26,20 @@ class BrowsePage extends StatefulWidget {
   final ScrollController? scrollController;
 
   @override
-  State<BrowsePage> createState() => _BrowsePageState();
+  State<BrowsePage> createState() => BrowsePageState();
 }
 
-class _BrowsePageState extends State<BrowsePage> {
+class BrowsePageState extends State<BrowsePage> {
   late final ScrollController _scrollController;
   late final bool _ownsScrollController;
+
+  final FocusNode _filterToggleNode =
+      FocusNode(debugLabel: 'BrowseFilterToggle');
+  final FocusNode _filterResetNode = FocusNode(debugLabel: 'BrowseFilterReset');
+  final FocusNode _filterApplyNode = FocusNode(debugLabel: 'BrowseFilterApply');
+  final FocusNode _firstPosterNode = FocusNode(debugLabel: 'BrowseFirstPoster');
+  final Map<String, FocusNode> _catNodes = {};
+  final Map<String, List<FocusNode>> _filterRowNodes = {};
 
   String _selectedTypeId = '';
   String _lastSiteKey = '';
@@ -56,6 +65,7 @@ class _BrowsePageState extends State<BrowsePage> {
     _scrollController = widget.scrollController ?? ScrollController();
     widget.sourceManager.addListener(_onManagerChanged);
     _scrollController.addListener(_onScroll);
+    _syncFilterRowNodes(_filterGroups);
     _syncSiteAndLoad();
   }
 
@@ -66,7 +76,213 @@ class _BrowsePageState extends State<BrowsePage> {
     if (_ownsScrollController) {
       _scrollController.dispose();
     }
+    _filterToggleNode.dispose();
+    _filterResetNode.dispose();
+    _filterApplyNode.dispose();
+    _firstPosterNode.dispose();
+    for (final n in _catNodes.values) {
+      n.dispose();
+    }
+    _catNodes.clear();
+    for (final list in _filterRowNodes.values) {
+      for (final n in list) {
+        n.dispose();
+      }
+    }
+    _filterRowNodes.clear();
     super.dispose();
+  }
+
+  FocusNode _nodeForCategory(String typeId) {
+    return _catNodes.putIfAbsent(
+      typeId,
+      () => FocusNode(debugLabel: 'BrowseCat_$typeId'),
+    );
+  }
+
+  void _syncFilterRowNodes(List<BrowseFilterGroup> groups) {
+    final activeKeys = groups.map((g) => g.key).toSet();
+    final staleKeys =
+        _filterRowNodes.keys.where((k) => !activeKeys.contains(k)).toList();
+    for (final k in staleKeys) {
+      for (final n in _filterRowNodes.remove(k) ?? const <FocusNode>[]) {
+        n.dispose();
+      }
+    }
+    for (final g in groups) {
+      final list = _filterRowNodes.putIfAbsent(g.key, () => []);
+      while (list.length < g.options.length) {
+        final idx = list.length;
+        list.add(FocusNode(debugLabel: 'BrowseFilter_${g.key}_$idx'));
+      }
+      while (list.length > g.options.length) {
+        list.removeLast().dispose();
+      }
+    }
+  }
+
+  bool get _isCurrentFilterCategory {
+    final cat = widget.sourceManager.homeData.categories
+        .where((c) => c.typeId == _selectedTypeId)
+        .firstOrNull;
+    return cat?.typeName.contains('筛选') ?? false;
+  }
+
+  /// Called by `CupoShell._handleBackAction` so pressing Android TV Back while
+  /// the filter drawer is open closes the drawer and drops focus straight onto
+  /// the 1st poster card instead of popping to Home or the side rail.
+  bool handleBackPressed() {
+    if (!mounted || !_filterOpen) return false;
+    _closeFilterAndFocusPoster();
+    return true;
+  }
+
+  void _closeFilterAndFocusPoster() {
+    setState(() => _filterOpen = false);
+    if (_items.isNotEmpty) {
+      CupoFocusNavigationTracker.markDirectionalNavigation();
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && _items.isNotEmpty) {
+          _firstPosterNode.requestFocus();
+        }
+      });
+    } else {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) {
+          (_catNodes[_selectedTypeId] ?? _filterToggleNode).requestFocus();
+        }
+      });
+    }
+  }
+
+  void _openFilterDrawer({bool focusFirst = true, int focusRow = 0}) {
+    setState(() => _filterOpen = true);
+    if (focusFirst) {
+      CupoFocusNavigationTracker.markDirectionalNavigation();
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && _filterOpen) {
+          _focusFilterRow(focusRow);
+        }
+      });
+    }
+  }
+
+  void _focusFilterRow(int rowIndex, {int preferredColumn = -1}) {
+    if (_filterGroups.isEmpty) return;
+    final clampedRow = rowIndex.clamp(0, _filterGroups.length - 1);
+    final group = _filterGroups[clampedRow];
+    final nodes = _filterRowNodes[group.key];
+    if (nodes == null || nodes.isEmpty) return;
+
+    final selectedVal = _filters.valueForKey(group.key);
+    final selectedIdx = group.options.indexWhere((o) => o.value == selectedVal);
+    var targetIdx = selectedIdx >= 0 ? selectedIdx : 0;
+    if (selectedIdx <= 0 && preferredColumn >= 0) {
+      targetIdx = preferredColumn.clamp(0, nodes.length - 1);
+    }
+    targetIdx = targetIdx.clamp(0, nodes.length - 1);
+    CupoFocusNavigationTracker.markDirectionalNavigation();
+    nodes[targetIdx].requestFocus();
+  }
+
+  void _focusTopCategoryBar() {
+    CupoFocusNavigationTracker.markDirectionalNavigation();
+    final target = _catNodes[_selectedTypeId] ?? _filterToggleNode;
+    target.requestFocus();
+  }
+
+  void _focusFirstPoster() {
+    if (_items.isEmpty) return;
+    CupoFocusNavigationTracker.markDirectionalNavigation();
+    _firstPosterNode.requestFocus();
+  }
+
+  KeyEventResult _handleTopBarKeyEvent(FocusNode node, KeyEvent event) {
+    if (event is! KeyDownEvent) return KeyEventResult.ignored;
+    if (event.logicalKey == LogicalKeyboardKey.arrowDown) {
+      CupoFocusNavigationTracker.markDirectionalNavigation();
+      if (_filterOpen && _filterGroups.isNotEmpty) {
+        _focusFilterRow(0);
+        return KeyEventResult.handled;
+      }
+      if (_items.isNotEmpty) {
+        _firstPosterNode.requestFocus();
+        return KeyEventResult.handled;
+      }
+    }
+    return KeyEventResult.ignored;
+  }
+
+  KeyEventResult _handleFilterPillKeyEvent(
+    int rowIndex,
+    int colIndex,
+    KeyEvent event,
+  ) {
+    if (event is! KeyDownEvent) return KeyEventResult.ignored;
+    final key = event.logicalKey;
+    if (key == LogicalKeyboardKey.arrowDown) {
+      CupoFocusNavigationTracker.markDirectionalNavigation();
+      if (rowIndex + 1 < _filterGroups.length) {
+        _focusFilterRow(rowIndex + 1, preferredColumn: colIndex);
+      } else {
+        _filterApplyNode.requestFocus();
+      }
+      return KeyEventResult.handled;
+    }
+    if (key == LogicalKeyboardKey.arrowUp) {
+      CupoFocusNavigationTracker.markDirectionalNavigation();
+      if (rowIndex > 0) {
+        _focusFilterRow(rowIndex - 1, preferredColumn: colIndex);
+      } else {
+        _focusTopCategoryBar();
+      }
+      return KeyEventResult.handled;
+    }
+    if (key == LogicalKeyboardKey.escape ||
+        key == LogicalKeyboardKey.browserBack ||
+        key == LogicalKeyboardKey.goBack) {
+      _closeFilterAndFocusPoster();
+      return KeyEventResult.handled;
+    }
+    return KeyEventResult.ignored;
+  }
+
+  KeyEventResult _handleActionBarKeyEvent(FocusNode node, KeyEvent event) {
+    if (event is! KeyDownEvent) return KeyEventResult.ignored;
+    final key = event.logicalKey;
+    if (key == LogicalKeyboardKey.arrowUp) {
+      if (_filterGroups.isNotEmpty) {
+        _focusFilterRow(_filterGroups.length - 1);
+      } else {
+        _focusTopCategoryBar();
+      }
+      return KeyEventResult.handled;
+    }
+    if (key == LogicalKeyboardKey.arrowDown) {
+      if (_items.isNotEmpty) {
+        _focusFirstPoster();
+      }
+      return KeyEventResult.handled;
+    }
+    if (key == LogicalKeyboardKey.arrowLeft &&
+        node == _filterApplyNode &&
+        !_filters.isEmpty) {
+      CupoFocusNavigationTracker.markDirectionalNavigation();
+      _filterResetNode.requestFocus();
+      return KeyEventResult.handled;
+    }
+    if (key == LogicalKeyboardKey.arrowRight && node == _filterResetNode) {
+      CupoFocusNavigationTracker.markDirectionalNavigation();
+      _filterApplyNode.requestFocus();
+      return KeyEventResult.handled;
+    }
+    if (key == LogicalKeyboardKey.escape ||
+        key == LogicalKeyboardKey.browserBack ||
+        key == LogicalKeyboardKey.goBack) {
+      _closeFilterAndFocusPoster();
+      return KeyEventResult.handled;
+    }
+    return KeyEventResult.ignored;
   }
 
   void _onManagerChanged() {
@@ -119,9 +335,6 @@ class _BrowsePageState extends State<BrowsePage> {
       _filters = const BrowseFilterSelection();
       _filterOpen = openByDefault;
       _items.clear();
-      // Keep the existing _previewItem mounted while the new category loads so
-      // the hero sliver never unmounts and the category pill FocusNode is never
-      // dropped during D-Pad left/right browsing.
     });
     if (matchedCat != null) {
       _loadFiltersForCategory(matchedCat);
@@ -136,26 +349,32 @@ class _BrowsePageState extends State<BrowsePage> {
       if (!mounted || seq != _filterSeq || _selectedTypeId != category.typeId) {
         return;
       }
+      final nextGroups =
+          groups.isNotEmpty ? groups : BrowseFilterSelection.defaultGroups;
       setState(() {
-        _filterGroups =
-            groups.isNotEmpty ? groups : BrowseFilterSelection.defaultGroups;
+        _filterGroups = nextGroups;
+        _syncFilterRowNodes(nextGroups);
       });
     } catch (_) {}
   }
 
   void _applyFilterValue(String key, String value) {
     final current = _filters.valueForKey(key);
-    final nextValue = (current == value && value.isNotEmpty) ? '' : value;
-    final nextFilters = _filters.withKeyValue(key, nextValue);
+    // Re-activating an already selected non-empty option confirms filters,
+    // collapses the drawer, and moves focus straight to the first poster!
+    if (value.isNotEmpty && current == value) {
+      _closeFilterAndFocusPoster();
+      return;
+    }
+    final nextFilters = _filters.withKeyValue(key, value);
     _requestSeq++;
     setState(() {
       _filters = nextFilters;
       _page = 1;
       _isLoading = false;
       _hasMore = true;
-      _items.clear();
     });
-    _loadNextPage();
+    _loadNextPage(replaceExisting: true);
   }
 
   void _resetFilters() {
@@ -166,13 +385,14 @@ class _BrowsePageState extends State<BrowsePage> {
       _page = 1;
       _isLoading = false;
       _hasMore = true;
-      _items.clear();
     });
-    _loadNextPage();
+    _loadNextPage(replaceExisting: true);
   }
 
-  Future<void> _loadNextPage() async {
-    if (_isLoading || !_hasMore || _selectedTypeId.isEmpty) return;
+  Future<void> _loadNextPage({bool replaceExisting = false}) async {
+    if ((_isLoading && !replaceExisting) || !_hasMore || _selectedTypeId.isEmpty) {
+      return;
+    }
     final seq = _requestSeq;
     setState(() => _isLoading = true);
     try {
@@ -183,6 +403,9 @@ class _BrowsePageState extends State<BrowsePage> {
       );
       if (!mounted || seq != _requestSeq) return;
       setState(() {
+        if (replaceExisting) {
+          _items.clear();
+        }
         if (fetched.isEmpty) {
           _hasMore = false;
         } else {
@@ -194,7 +417,8 @@ class _BrowsePageState extends State<BrowsePage> {
           }
           _page++;
           if (_items.isNotEmpty &&
-              (_previewItem == null ||
+              (replaceExisting ||
+                  _previewItem == null ||
                   _previewCategoryId != _selectedTypeId)) {
             _previewCategoryId = _selectedTypeId;
             _updatePreview(_items.first, notify: false);
@@ -232,6 +456,20 @@ class _BrowsePageState extends State<BrowsePage> {
     if (notify && mounted) setState(() {});
   }
 
+  String _buildFilterSummary() {
+    if (_filters.isEmpty) {
+      return '当前条件：全部（再次确认已选项或按「完成筛选」去选片）';
+    }
+    final labels = <String>[];
+    for (final g in _filterGroups) {
+      final val = _filters.valueForKey(g.key);
+      if (val.isEmpty) continue;
+      final opt = g.options.where((o) => o.value == val).firstOrNull;
+      labels.add(opt?.label ?? val);
+    }
+    return '已选 ${_filters.activeCount} 项：${labels.join(' · ')}';
+  }
+
   @override
   Widget build(BuildContext context) {
     final isWide = CupoBreakpoints.isWide(context);
@@ -247,6 +485,12 @@ class _BrowsePageState extends State<BrowsePage> {
         ? (MediaQuery.sizeOf(context).width >= 1240 ? 6 : 5)
         : 3;
 
+    // Tighten hero backdrop height when the filter drawer is open so at least
+    // an entire row of live-updated posters remains visible simultaneously!
+    final heroHeight =
+        (_filterOpen ? (isWide ? 140.0 : 120.0) : (isWide ? 245.0 : 210.0)) +
+            topInset;
+
     return CustomScrollView(
       key: const PageStorageKey('cupo_browse_scroll'),
       controller: _scrollController,
@@ -259,14 +503,14 @@ class _BrowsePageState extends State<BrowsePage> {
                   title: preview.title,
                   posterUrl: preview.posterUrl,
                   meta: _previewMeta,
-                  height: (isWide ? 245 : 210) + topInset,
+                  height: heroHeight,
                   compact: true,
                   overlay: Padding(
                     padding: EdgeInsets.fromLTRB(
                       leftPad,
-                      18 + topInset,
+                      (_filterOpen ? 10 : 18) + topInset,
                       rightPad,
-                      18,
+                      _filterOpen ? 12 : 18,
                     ),
                     child: Align(
                       alignment: Alignment.bottomLeft,
@@ -284,28 +528,30 @@ class _BrowsePageState extends State<BrowsePage> {
                               overflow: TextOverflow.ellipsis,
                               style: TextStyle(
                                 color: CupoColors.textPrimary,
-                                fontSize: isWide ? 24 : 20,
+                                fontSize: isWide ? (_filterOpen ? 20 : 24) : 18,
                                 fontWeight: FontWeight.w800,
                               ),
                             ),
-                            const SizedBox(height: 6),
-                            Text(
-                              (_previewMeta?.overview.isNotEmpty == true)
-                                  ? _previewMeta!.overview
-                                  : (TitleCleaner.cleanRemarks(preview.remarks)
-                                          .isNotEmpty
-                                      ? TitleCleaner.cleanRemarks(
-                                          preview.remarks,
-                                        )
-                                      : preview.siteName),
-                              maxLines: 2,
-                              overflow: TextOverflow.ellipsis,
-                              style: const TextStyle(
-                                color: CupoColors.textSecondary,
-                                fontSize: 13,
-                                height: 1.45,
+                            if (!_filterOpen) ...[
+                              const SizedBox(height: 6),
+                              Text(
+                                (_previewMeta?.overview.isNotEmpty == true)
+                                    ? _previewMeta!.overview
+                                    : (TitleCleaner.cleanRemarks(preview.remarks)
+                                            .isNotEmpty
+                                        ? TitleCleaner.cleanRemarks(
+                                            preview.remarks,
+                                          )
+                                        : preview.siteName),
+                                maxLines: 2,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(
+                                  color: CupoColors.textSecondary,
+                                  fontSize: 13,
+                                  height: 1.45,
+                                ),
                               ),
-                            ),
+                            ],
                           ],
                         ),
                       ),
@@ -335,9 +581,11 @@ class _BrowsePageState extends State<BrowsePage> {
                           final selected = cat.typeId == _selectedTypeId;
                           return CupoFocusPill(
                             key: ValueKey('browse_cat_${cat.typeId}'),
+                            focusNode: _nodeForCategory(cat.typeId),
                             label: cat.typeName,
                             selected: selected,
                             autoSelectOnFocus: true,
+                            onKeyEvent: _handleTopBarKeyEvent,
                             padding: const EdgeInsets.symmetric(
                               horizontal: 15,
                               vertical: 8,
@@ -351,11 +599,13 @@ class _BrowsePageState extends State<BrowsePage> {
                       padding: EdgeInsets.only(right: rightPad),
                       child: CupoFocusPill(
                         key: const ValueKey('browse_filter_toggle'),
+                        focusNode: _filterToggleNode,
                         label: _filters.isEmpty
                             ? '筛选'
                             : '筛选 · ${_filters.activeCount}',
                         selected: _filterOpen || !_filters.isEmpty,
                         autoSelectOnFocus: false,
+                        onKeyEvent: _handleTopBarKeyEvent,
                         leading: Icon(
                           _filterOpen
                               ? Icons.filter_alt_rounded
@@ -370,7 +620,11 @@ class _BrowsePageState extends State<BrowsePage> {
                           vertical: 8,
                         ),
                         onSelect: () {
-                          setState(() => _filterOpen = !_filterOpen);
+                          if (_filterOpen) {
+                            setState(() => _filterOpen = false);
+                          } else {
+                            _openFilterDrawer(focusFirst: true);
+                          }
                         },
                       ),
                     ),
@@ -381,12 +635,14 @@ class _BrowsePageState extends State<BrowsePage> {
           ),
 
         // Multi-dimensional collapsible filter drawer (排序 / 类型 / 地区 / 年份)
+        // Uses non-lazy SingleChildScrollView + Row so every FocusNode stays
+        // mounted and 2D DPAD transitions never jump over or trap focus!
         if (categories.isNotEmpty && _filterOpen)
           SliverToBoxAdapter(
             key: const ValueKey('browse_filter_drawer'),
             child: Container(
-              margin: EdgeInsets.fromLTRB(leftPad, 2, rightPad, 10),
-              padding: const EdgeInsets.fromLTRB(12, 10, 12, 10),
+              margin: EdgeInsets.fromLTRB(leftPad, 2, rightPad, 8),
+              padding: const EdgeInsets.fromLTRB(12, 8, 12, 8),
               decoration: BoxDecoration(
                 color: CupoColors.surface,
                 borderRadius: BorderRadius.circular(14),
@@ -396,79 +652,144 @@ class _BrowsePageState extends State<BrowsePage> {
                 mainAxisSize: MainAxisSize.min,
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  for (final group in _filterGroups) ...[
-                    SizedBox(
-                      height: 36,
-                      child: Row(
-                        children: [
-                          SizedBox(
-                            width: 44,
-                            child: Text(
-                              group.label,
-                              style: const TextStyle(
-                                color: CupoColors.textSecondary,
-                                fontSize: 12,
-                                fontWeight: FontWeight.w600,
+                  for (var r = 0; r < _filterGroups.length; r++) ...[
+                    Builder(
+                      builder: (_) {
+                        final group = _filterGroups[r];
+                        final rowNodes = _filterRowNodes[group.key] ?? const [];
+                        return SizedBox(
+                          height: 44,
+                          child: Row(
+                            crossAxisAlignment: CrossAxisAlignment.center,
+                            children: [
+                              SizedBox(
+                                width: 44,
+                                child: Align(
+                                  alignment: Alignment.centerLeft,
+                                  child: Text(
+                                    group.label,
+                                    style: const TextStyle(
+                                      color: CupoColors.textSecondary,
+                                      fontSize: 12,
+                                      fontWeight: FontWeight.w600,
+                                    ),
+                                  ),
+                                ),
                               ),
-                            ),
+                              Expanded(
+                                child: SingleChildScrollView(
+                                  scrollDirection: Axis.horizontal,
+                                  padding:
+                                      const EdgeInsets.symmetric(vertical: 4),
+                                  child: Row(
+                                    children: [
+                                      for (var i = 0;
+                                          i < group.options.length;
+                                          i++) ...[
+                                        if (i > 0) const SizedBox(width: 8),
+                                        CupoFocusPill(
+                                          key: ValueKey(
+                                            'browse_filter_${group.key}_${group.options[i].value}',
+                                          ),
+                                          focusNode: i < rowNodes.length
+                                              ? rowNodes[i]
+                                              : null,
+                                          label: group.options[i].label,
+                                          selected:
+                                              _filters.valueForKey(group.key) ==
+                                                  group.options[i].value,
+                                          showSelectedCheck: true,
+                                          autoSelectOnFocus: false,
+                                          fontSize: 12.5,
+                                          borderRadius: 10,
+                                          padding: const EdgeInsets.symmetric(
+                                            horizontal: 12,
+                                            vertical: 5,
+                                          ),
+                                          onKeyEvent: (_, event) =>
+                                              _handleFilterPillKeyEvent(
+                                            r,
+                                            i,
+                                            event,
+                                          ),
+                                          onSelect: () => _applyFilterValue(
+                                            group.key,
+                                            group.options[i].value,
+                                          ),
+                                        ),
+                                      ],
+                                    ],
+                                  ),
+                                ),
+                              ),
+                            ],
                           ),
-                          Expanded(
-                            child: ListView.separated(
-                              scrollDirection: Axis.horizontal,
-                              itemCount: group.options.length,
-                              separatorBuilder: (_, _) =>
-                                  const SizedBox(width: 8),
-                              itemBuilder: (_, i) {
-                                final opt = group.options[i];
-                                final isSelected =
-                                    _filters.valueForKey(group.key) ==
-                                        opt.value;
-                                return CupoFocusPill(
-                                  key: ValueKey(
-                                    'browse_filter_${group.key}_${opt.value}',
-                                  ),
-                                  label: opt.label,
-                                  selected: isSelected,
-                                  autoSelectOnFocus: false,
-                                  fontSize: 12,
-                                  borderRadius: 10,
-                                  padding: const EdgeInsets.symmetric(
-                                    horizontal: 12,
-                                    vertical: 5,
-                                  ),
-                                  onSelect: () => _applyFilterValue(
-                                    group.key,
-                                    opt.value,
-                                  ),
-                                );
-                              },
-                            ),
-                          ),
-                        ],
-                      ),
+                        );
+                      },
                     ),
-                    if (group != _filterGroups.last)
-                      const SizedBox(height: 6),
+                    if (r + 1 < _filterGroups.length) const SizedBox(height: 2),
                   ],
-                  if (!_filters.isEmpty) ...[
-                    const SizedBox(height: 8),
-                    Align(
-                      alignment: Alignment.centerRight,
-                      child: CupoFocusPill(
-                        key: const ValueKey('browse_filter_reset'),
-                        label: '重置筛选',
-                        selected: false,
-                        autoSelectOnFocus: false,
-                        fontSize: 11.5,
-                        borderRadius: 9,
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 11,
-                          vertical: 4,
+                  const SizedBox(height: 6),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: Text(
+                          _buildFilterSummary(),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                            color: CupoColors.textSecondary,
+                            fontSize: 11.5,
+                          ),
                         ),
-                        onSelect: _resetFilters,
                       ),
-                    ),
-                  ],
+                      if (_isLoading) ...[
+                        const SizedBox(width: 8),
+                        const SizedBox(
+                          width: 14,
+                          height: 14,
+                          child: CircularProgressIndicator(
+                            strokeWidth: 2,
+                            color: CupoColors.red,
+                          ),
+                        ),
+                      ],
+                      if (!_filters.isEmpty) ...[
+                        const SizedBox(width: 10),
+                        CupoFocusPill(
+                          key: const ValueKey('browse_filter_reset'),
+                          focusNode: _filterResetNode,
+                          label: '重置筛选',
+                          selected: false,
+                          autoSelectOnFocus: false,
+                          fontSize: 12,
+                          borderRadius: 10,
+                          onKeyEvent: _handleActionBarKeyEvent,
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 12,
+                            vertical: 5,
+                          ),
+                          onSelect: _resetFilters,
+                        ),
+                      ],
+                      const SizedBox(width: 8),
+                      CupoFocusPill(
+                        key: const ValueKey('browse_filter_apply'),
+                        focusNode: _filterApplyNode,
+                        label: '完成筛选 · 去选片',
+                        selected: true,
+                        autoSelectOnFocus: false,
+                        fontSize: 12,
+                        borderRadius: 10,
+                        onKeyEvent: _handleActionBarKeyEvent,
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 13,
+                          vertical: 5,
+                        ),
+                        onSelect: _closeFilterAndFocusPoster,
+                      ),
+                    ],
+                  ),
                 ],
               ),
             ),
@@ -479,7 +800,7 @@ class _BrowsePageState extends State<BrowsePage> {
             hasScrollBody: false,
             child: Center(
               child: Text(
-                '暂无分类影片，请先在设置中导入站源或切换分类',
+                '暂无匹配影片，可点「重置筛选」或切换分类试试',
                 style: TextStyle(color: CupoColors.textSecondary),
               ),
             ),
@@ -488,7 +809,7 @@ class _BrowsePageState extends State<BrowsePage> {
           SliverPadding(
             padding: EdgeInsets.fromLTRB(
               leftPad,
-              10,
+              8,
               rightPad,
               32 + bottomInset,
             ),
@@ -502,7 +823,8 @@ class _BrowsePageState extends State<BrowsePage> {
               delegate: SliverChildBuilderDelegate(
                 (_, idx) {
                   final item = _items[idx];
-                  return PosterCard(
+                  final card = PosterCard(
+                    focusNode: idx == 0 ? _firstPosterNode : null,
                     title: item.title,
                     posterUrl: item.posterUrl,
                     remarks: item.remarks,
@@ -510,6 +832,35 @@ class _BrowsePageState extends State<BrowsePage> {
                     onHighlight: () => _updatePreview(item),
                     onTap: () => widget.onOpenDetail(item),
                   );
+                  if (idx < columns) {
+                    return Focus(
+                      canRequestFocus: false,
+                      skipTraversal: true,
+                      onKeyEvent: (_, event) {
+                        if (event is KeyDownEvent &&
+                            event.logicalKey == LogicalKeyboardKey.arrowUp) {
+                          CupoFocusNavigationTracker
+                              .markDirectionalNavigation();
+                          if (_filterOpen) {
+                            _filterApplyNode.requestFocus();
+                            return KeyEventResult.handled;
+                          }
+                          if (_isCurrentFilterCategory || !_filters.isEmpty) {
+                            _openFilterDrawer(
+                              focusFirst: true,
+                              focusRow: _filterGroups.isNotEmpty
+                                  ? _filterGroups.length - 1
+                                  : 0,
+                            );
+                            return KeyEventResult.handled;
+                          }
+                        }
+                        return KeyEventResult.ignored;
+                      },
+                      child: card,
+                    );
+                  }
+                  return card;
                 },
                 childCount: _items.length,
               ),
@@ -519,7 +870,7 @@ class _BrowsePageState extends State<BrowsePage> {
         if (_isLoading)
           const SliverToBoxAdapter(
             child: Padding(
-              padding: EdgeInsets.symmetric(vertical: 20),
+              padding: EdgeInsets.symmetric(vertical: 16),
               child: Center(
                 child: CircularProgressIndicator(color: CupoColors.red),
               ),

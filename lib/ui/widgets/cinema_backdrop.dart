@@ -147,6 +147,11 @@ class CinemaBackdrop extends StatelessWidget {
               duration: const Duration(milliseconds: 300),
               switchInCurve: Curves.easeOut,
               switchOutCurve: Curves.easeIn,
+              transitionBuilder: (child, animation) => FadeTransition(
+                key: ObjectKey(animation),
+                opacity: animation,
+                child: child,
+              ),
               layoutBuilder: (currentChild, previousChildren) => Stack(
                 fit: StackFit.expand,
                 children: [
@@ -224,6 +229,11 @@ class CinemaBackdrop extends StatelessWidget {
           duration: const Duration(milliseconds: 300),
           switchInCurve: Curves.easeOut,
           switchOutCurve: Curves.easeIn,
+          transitionBuilder: (child, animation) => FadeTransition(
+            key: ObjectKey(animation),
+            opacity: animation,
+            child: child,
+          ),
           layoutBuilder: (currentChild, previousChildren) => Stack(
             fit: StackFit.expand,
             children: [

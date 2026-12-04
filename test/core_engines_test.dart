@@ -2745,15 +2745,31 @@ CCTV-1,https://live.example.net/c1_a.m3u8
         <div class="library-box">
           <a href="/index.php/vod/show/id/1.html">全部剧情</a>
           <a href="/index.php/vod/show/class/%E7%A7%91%E5%B9%BB/id/1.html">科幻</a>
+          <a href="/index.php/vod/show/class/bad/id/1.html">A</a>
+          <a href="/index.php/vod/show/class/dirty/id/1.html">点击登录筛选</a>
+          <a href="/index.php/vod/show/class/long/id/1.html">这是一个超长超过十个字的多余导航标签</a>
         </div>
         <div class="library-box">
           <a href="/index.php/vod/show/id/1.html">全部地区</a>
           <a href="/index.php/vod/show/area/%E7%BE%8E%E5%9B%BD/id/1.html">美国</a>
         </div>
+        <div class="library-box">
+          <a href="/index.php/vod/show/id/1.html">全部时间</a>
+          <a href="/index.php/vod/show/id/1/year/2025.html">2025</a>
+          <a href="/index.php/vod/show/id/1/year/bad.html">今年最新</a>
+        </div>
       </body></html>
       ''';
       final labiParsed = PanSiteEngine.parseFilterGroupsHtml(labiShowHtml);
       expect(labiParsed.usesSlashShow, isTrue);
+      expect(
+        labiParsed.groups.first.options.map((o) => o.label),
+        ['全部类型', '科幻'],
+      );
+      expect(
+        labiParsed.groups.last.options.map((o) => o.label),
+        ['全部年份', '2025'],
+      );
 
       const selection = BrowseFilterSelection(
         sortBy: 'score',
