@@ -35,9 +35,13 @@ class _BrowsePageState extends State<BrowsePage> {
   String _selectedTypeId = '';
   String _lastSiteKey = '';
   int _requestSeq = 0;
+  int _filterSeq = 0;
   int _page = 1;
   bool _isLoading = false;
   bool _hasMore = true;
+  bool _filterOpen = false;
+  BrowseFilterSelection _filters = const BrowseFilterSelection();
+  List<BrowseFilterGroup> _filterGroups = BrowseFilterSelection.defaultGroups;
   final List<VodItem> _items = [];
 
   VodItem? _previewItem;
@@ -103,17 +107,68 @@ class _BrowsePageState extends State<BrowsePage> {
 
   Future<void> _selectCategory(String typeId) async {
     _requestSeq++;
+    final matchedCat = widget.sourceManager.homeData.categories
+        .where((c) => c.typeId == typeId)
+        .firstOrNull;
+    final openByDefault = matchedCat?.typeName.contains('筛选') ?? false;
     setState(() {
       _selectedTypeId = typeId;
       _page = 1;
       _isLoading = false;
       _hasMore = true;
+      _filters = const BrowseFilterSelection();
+      _filterOpen = openByDefault;
       _items.clear();
       // Keep the existing _previewItem mounted while the new category loads so
       // the hero sliver never unmounts and the category pill FocusNode is never
       // dropped during D-Pad left/right browsing.
     });
+    if (matchedCat != null) {
+      _loadFiltersForCategory(matchedCat);
+    }
     await _loadNextPage();
+  }
+
+  Future<void> _loadFiltersForCategory(VodCategory category) async {
+    final seq = ++_filterSeq;
+    try {
+      final groups = await widget.sourceManager.loadCategoryFilters(category);
+      if (!mounted || seq != _filterSeq || _selectedTypeId != category.typeId) {
+        return;
+      }
+      setState(() {
+        _filterGroups =
+            groups.isNotEmpty ? groups : BrowseFilterSelection.defaultGroups;
+      });
+    } catch (_) {}
+  }
+
+  void _applyFilterValue(String key, String value) {
+    final current = _filters.valueForKey(key);
+    final nextValue = (current == value && value.isNotEmpty) ? '' : value;
+    final nextFilters = _filters.withKeyValue(key, nextValue);
+    _requestSeq++;
+    setState(() {
+      _filters = nextFilters;
+      _page = 1;
+      _isLoading = false;
+      _hasMore = true;
+      _items.clear();
+    });
+    _loadNextPage();
+  }
+
+  void _resetFilters() {
+    if (_filters.isEmpty) return;
+    _requestSeq++;
+    setState(() {
+      _filters = const BrowseFilterSelection();
+      _page = 1;
+      _isLoading = false;
+      _hasMore = true;
+      _items.clear();
+    });
+    _loadNextPage();
   }
 
   Future<void> _loadNextPage() async {
@@ -124,6 +179,7 @@ class _BrowsePageState extends State<BrowsePage> {
       final fetched = await widget.sourceManager.loadCategory(
         _selectedTypeId,
         page: _page,
+        filters: _filters.isEmpty ? null : _filters,
       );
       if (!mounted || seq != _requestSeq) return;
       setState(() {
@@ -258,7 +314,7 @@ class _BrowsePageState extends State<BrowsePage> {
                 ),
         ),
 
-        // Category pills (120ms debounced focus-to-switch on TV D-Pad)
+        // Category pills (120ms debounced focus-to-switch on TV D-Pad) + Filter toggle
         if (categories.isNotEmpty)
           SliverToBoxAdapter(
             key: const ValueKey('browse_category_strip'),
@@ -266,34 +322,156 @@ class _BrowsePageState extends State<BrowsePage> {
               padding: EdgeInsets.only(top: preview == null ? topInset : 0),
               child: SizedBox(
                 height: 56,
-                child: ListView.separated(
-                  scrollDirection: Axis.horizontal,
-                  padding: EdgeInsets.fromLTRB(
-                    leftPad,
-                    9,
-                    rightPad,
-                    9,
-                  ),
-                itemCount: categories.length,
-                separatorBuilder: (_, _) => const SizedBox(width: 10),
-                itemBuilder: (_, idx) {
-                  final cat = categories[idx];
-                  final selected = cat.typeId == _selectedTypeId;
-                  return CupoFocusPill(
-                    key: ValueKey('browse_cat_${cat.typeId}'),
-                    label: cat.typeName,
-                    selected: selected,
-                    autoSelectOnFocus: true,
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 15,
-                      vertical: 8,
+                child: Row(
+                  children: [
+                    Expanded(
+                      child: ListView.separated(
+                        scrollDirection: Axis.horizontal,
+                        padding: EdgeInsets.fromLTRB(leftPad, 9, 10, 9),
+                        itemCount: categories.length,
+                        separatorBuilder: (_, _) => const SizedBox(width: 10),
+                        itemBuilder: (_, idx) {
+                          final cat = categories[idx];
+                          final selected = cat.typeId == _selectedTypeId;
+                          return CupoFocusPill(
+                            key: ValueKey('browse_cat_${cat.typeId}'),
+                            label: cat.typeName,
+                            selected: selected,
+                            autoSelectOnFocus: true,
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 15,
+                              vertical: 8,
+                            ),
+                            onSelect: () => _selectCategory(cat.typeId),
+                          );
+                        },
+                      ),
                     ),
-                    onSelect: () => _selectCategory(cat.typeId),
-                  );
-                },
+                    Padding(
+                      padding: EdgeInsets.only(right: rightPad),
+                      child: CupoFocusPill(
+                        key: const ValueKey('browse_filter_toggle'),
+                        label: _filters.isEmpty
+                            ? '筛选'
+                            : '筛选 · ${_filters.activeCount}',
+                        selected: _filterOpen || !_filters.isEmpty,
+                        autoSelectOnFocus: false,
+                        leading: Icon(
+                          _filterOpen
+                              ? Icons.filter_alt_rounded
+                              : Icons.tune_rounded,
+                          size: 15,
+                          color: (_filterOpen || !_filters.isEmpty)
+                              ? Colors.white
+                              : CupoColors.textSecondary,
+                        ),
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 13,
+                          vertical: 8,
+                        ),
+                        onSelect: () {
+                          setState(() => _filterOpen = !_filterOpen);
+                        },
+                      ),
+                    ),
+                  ],
+                ),
               ),
             ),
           ),
+
+        // Multi-dimensional collapsible filter drawer (排序 / 类型 / 地区 / 年份)
+        if (categories.isNotEmpty && _filterOpen)
+          SliverToBoxAdapter(
+            key: const ValueKey('browse_filter_drawer'),
+            child: Container(
+              margin: EdgeInsets.fromLTRB(leftPad, 2, rightPad, 10),
+              padding: const EdgeInsets.fromLTRB(12, 10, 12, 10),
+              decoration: BoxDecoration(
+                color: CupoColors.surface,
+                borderRadius: BorderRadius.circular(14),
+                border: Border.all(color: CupoColors.hairline),
+              ),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  for (final group in _filterGroups) ...[
+                    SizedBox(
+                      height: 36,
+                      child: Row(
+                        children: [
+                          SizedBox(
+                            width: 44,
+                            child: Text(
+                              group.label,
+                              style: const TextStyle(
+                                color: CupoColors.textSecondary,
+                                fontSize: 12,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                          ),
+                          Expanded(
+                            child: ListView.separated(
+                              scrollDirection: Axis.horizontal,
+                              itemCount: group.options.length,
+                              separatorBuilder: (_, _) =>
+                                  const SizedBox(width: 8),
+                              itemBuilder: (_, i) {
+                                final opt = group.options[i];
+                                final isSelected =
+                                    _filters.valueForKey(group.key) ==
+                                        opt.value;
+                                return CupoFocusPill(
+                                  key: ValueKey(
+                                    'browse_filter_${group.key}_${opt.value}',
+                                  ),
+                                  label: opt.label,
+                                  selected: isSelected,
+                                  autoSelectOnFocus: false,
+                                  fontSize: 12,
+                                  borderRadius: 10,
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 12,
+                                    vertical: 5,
+                                  ),
+                                  onSelect: () => _applyFilterValue(
+                                    group.key,
+                                    opt.value,
+                                  ),
+                                );
+                              },
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                    if (group != _filterGroups.last)
+                      const SizedBox(height: 6),
+                  ],
+                  if (!_filters.isEmpty) ...[
+                    const SizedBox(height: 8),
+                    Align(
+                      alignment: Alignment.centerRight,
+                      child: CupoFocusPill(
+                        key: const ValueKey('browse_filter_reset'),
+                        label: '重置筛选',
+                        selected: false,
+                        autoSelectOnFocus: false,
+                        fontSize: 11.5,
+                        borderRadius: 9,
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 11,
+                          vertical: 4,
+                        ),
+                        onSelect: _resetFilters,
+                      ),
+                    ),
+                  ],
+                ],
+              ),
+            ),
           ),
 
         if (_items.isEmpty && !_isLoading)

@@ -242,26 +242,217 @@ class VodItem {
   }
 }
 
+class BrowseFilterOption {
+  const BrowseFilterOption({
+    required this.label,
+    required this.value,
+  });
+
+  final String label;
+  final String value;
+}
+
+class BrowseFilterGroup {
+  const BrowseFilterGroup({
+    required this.key,
+    required this.label,
+    required this.options,
+  });
+
+  final String key;
+  final String label;
+  final List<BrowseFilterOption> options;
+}
+
+class BrowseFilterSelection {
+  const BrowseFilterSelection({
+    this.sortBy = '',
+    this.genreClass = '',
+    this.area = '',
+    this.year = '',
+  });
+
+  final String sortBy;
+  final String genreClass;
+  final String area;
+  final String year;
+
+  bool get isEmpty =>
+      sortBy.isEmpty && genreClass.isEmpty && area.isEmpty && year.isEmpty;
+
+  int get activeCount =>
+      [sortBy, genreClass, area, year].where((e) => e.isNotEmpty).length;
+
+  String valueForKey(String key) => switch (key) {
+        'by' => sortBy,
+        'class' => genreClass,
+        'area' => area,
+        'year' => year,
+        _ => '',
+      };
+
+  BrowseFilterSelection withKeyValue(String key, String value) => switch (key) {
+        'by' => copyWith(sortBy: value),
+        'class' => copyWith(genreClass: value),
+        'area' => copyWith(area: value),
+        'year' => copyWith(year: value),
+        _ => this,
+      };
+
+  BrowseFilterSelection copyWith({
+    String? sortBy,
+    String? genreClass,
+    String? area,
+    String? year,
+  }) {
+    return BrowseFilterSelection(
+      sortBy: sortBy ?? this.sortBy,
+      genreClass: genreClass ?? this.genreClass,
+      area: area ?? this.area,
+      year: year ?? this.year,
+    );
+  }
+
+  static String _normalizeToken(String raw) {
+    final s = raw.trim().toLowerCase();
+    return switch (s) {
+      '中国大陆' || '内地' || '国产' => '大陆',
+      '中国香港' || '港剧' || '港产' => '香港',
+      '中国台湾' || '台剧' => '台湾',
+      '剧集' || '连续剧' || '电视剧' => '剧集',
+      _ => s,
+    };
+  }
+
+  bool matchesVod(VodItem item) {
+    if (year.isNotEmpty) {
+      final target = year.trim();
+      final hay = '${item.year} ${item.remarks} ${item.title}';
+      if (!hay.contains(target)) return false;
+    }
+    if (area.isNotEmpty) {
+      final target = _normalizeToken(area);
+      final rawArea = _normalizeToken(item.area);
+      final hay = '${item.area} ${item.remarks} ${item.typeName} ${item.content}';
+      if (!rawArea.contains(target) && !hay.toLowerCase().contains(target)) {
+        return false;
+      }
+    }
+    if (genreClass.isNotEmpty) {
+      final target = genreClass.trim().toLowerCase();
+      final hay =
+          '${item.typeName} ${item.remarks} ${item.content} ${item.title}'
+              .toLowerCase();
+      if (!hay.contains(target)) return false;
+    }
+    return true;
+  }
+
+  static int compareForSort(VodItem a, VodItem b, String sortBy) {
+    if (sortBy == 'score') {
+      final sa = double.tryParse(a.score.trim()) ?? 0.0;
+      final sb = double.tryParse(b.score.trim()) ?? 0.0;
+      final cmp = sb.compareTo(sa);
+      if (cmp != 0) return cmp;
+    } else if (sortBy == 'time') {
+      final ya = int.tryParse(a.year.trim()) ?? 0;
+      final yb = int.tryParse(b.year.trim()) ?? 0;
+      final cmp = yb.compareTo(ya);
+      if (cmp != 0) return cmp;
+    }
+    return 0;
+  }
+
+  static const List<BrowseFilterGroup> defaultGroups = [
+    BrowseFilterGroup(
+      key: 'by',
+      label: '排序',
+      options: [
+        BrowseFilterOption(label: '默认', value: ''),
+        BrowseFilterOption(label: '最新', value: 'time'),
+        BrowseFilterOption(label: '最热', value: 'hits'),
+        BrowseFilterOption(label: '评分', value: 'score'),
+      ],
+    ),
+    BrowseFilterGroup(
+      key: 'class',
+      label: '类型',
+      options: [
+        BrowseFilterOption(label: '全部类型', value: ''),
+        BrowseFilterOption(label: '剧情', value: '剧情'),
+        BrowseFilterOption(label: '喜剧', value: '喜剧'),
+        BrowseFilterOption(label: '动作', value: '动作'),
+        BrowseFilterOption(label: '爱情', value: '爱情'),
+        BrowseFilterOption(label: '科幻', value: '科幻'),
+        BrowseFilterOption(label: '恐怖', value: '恐怖'),
+        BrowseFilterOption(label: '悬疑', value: '悬疑'),
+        BrowseFilterOption(label: '战争', value: '战争'),
+        BrowseFilterOption(label: '动画', value: '动画'),
+        BrowseFilterOption(label: '犯罪', value: '犯罪'),
+        BrowseFilterOption(label: '奇幻', value: '奇幻'),
+        BrowseFilterOption(label: '冒险', value: '冒险'),
+      ],
+    ),
+    BrowseFilterGroup(
+      key: 'area',
+      label: '地区',
+      options: [
+        BrowseFilterOption(label: '全部地区', value: ''),
+        BrowseFilterOption(label: '中国大陆', value: '中国大陆'),
+        BrowseFilterOption(label: '中国香港', value: '中国香港'),
+        BrowseFilterOption(label: '中国台湾', value: '中国台湾'),
+        BrowseFilterOption(label: '美国', value: '美国'),
+        BrowseFilterOption(label: '日本', value: '日本'),
+        BrowseFilterOption(label: '韩国', value: '韩国'),
+        BrowseFilterOption(label: '英国', value: '英国'),
+        BrowseFilterOption(label: '法国', value: '法国'),
+      ],
+    ),
+    BrowseFilterGroup(
+      key: 'year',
+      label: '年份',
+      options: [
+        BrowseFilterOption(label: '全部年份', value: ''),
+        BrowseFilterOption(label: '2026', value: '2026'),
+        BrowseFilterOption(label: '2025', value: '2025'),
+        BrowseFilterOption(label: '2024', value: '2024'),
+        BrowseFilterOption(label: '2023', value: '2023'),
+        BrowseFilterOption(label: '2022', value: '2022'),
+        BrowseFilterOption(label: '2021', value: '2021'),
+        BrowseFilterOption(label: '2020', value: '2020'),
+        BrowseFilterOption(label: '2019', value: '2019'),
+      ],
+    ),
+  ];
+}
+
 class VodCategory {
   const VodCategory({
     required this.typeId,
     required this.typeName,
     this.filters = const {},
+    this.showUrl = '',
   });
 
   final String typeId;
   final String typeName;
   final Map<String, List<Map<String, String>>> filters;
+  final String showUrl;
+
+  bool get isFilterCategory =>
+      typeName.contains('筛选') || showUrl.isNotEmpty;
 
   VodCategory copyWith({
     String? typeId,
     String? typeName,
     Map<String, List<Map<String, String>>>? filters,
+    String? showUrl,
   }) {
     return VodCategory(
       typeId: typeId ?? this.typeId,
       typeName: typeName ?? this.typeName,
       filters: filters ?? this.filters,
+      showUrl: showUrl ?? this.showUrl,
     );
   }
 
@@ -269,6 +460,7 @@ class VodCategory {
         'typeId': typeId,
         'typeName': typeName,
         'filters': filters,
+        if (showUrl.isNotEmpty) 'showUrl': showUrl,
       };
 
   factory VodCategory.fromJson(Map<String, dynamic> json) {
@@ -295,6 +487,7 @@ class VodCategory {
       typeId: (json['typeId'] ?? '').toString(),
       typeName: (json['typeName'] ?? '').toString(),
       filters: parsedFilters,
+      showUrl: (json['showUrl'] ?? '').toString(),
     );
   }
 }

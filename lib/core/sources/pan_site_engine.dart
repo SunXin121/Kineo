@@ -23,7 +23,7 @@ class PanSiteEngine {
   final LocalStreamProxy? imageProxy;
 
   static final RegExp _typeIdRegex = RegExp(
-    r'(?:/vodtype/|/type/|/vodshow/|/show/|/type/id/)(\d+)',
+    r'(?:/vodtype/|/type/|/vodshow/|/show/|/type/id/|/show/id/)(\d+)',
     caseSensitive: false,
   );
   static final RegExp _vodDetailIdRegex = RegExp(
@@ -37,6 +37,8 @@ class PanSiteEngine {
 
   final HttpClient _http;
   final Map<String, int> _preferredSearchRouteIndex = {};
+  final Map<String, ({List<BrowseFilterGroup> groups, bool usesSlashShow})>
+      _filterCache = {};
 
   Future<String> _fetchHtml(String url, SiteConfig site) async {
     final headers = <String, String>{
@@ -61,16 +63,297 @@ class PanSiteEngine {
     return HomePageData(categories: data.categories, items: proxied);
   }
 
+  /// Builds dash-style (`/vodshow/1-area-by-class-----pg---year.html`) and
+  /// slash-style (`/index.php/vod/show/area/.../id/1/...`) filter URLs.
+  static List<String> buildVodShowUrls({
+    required String base,
+    required String typeId,
+    required int page,
+    required BrowseFilterSelection filters,
+    required bool preferSlash,
+  }) {
+    final encArea = filters.area.isEmpty
+        ? ''
+        : Uri.encodeComponent(filters.area.trim());
+    final encBy = filters.sortBy.isEmpty
+        ? ''
+        : Uri.encodeComponent(filters.sortBy.trim());
+    final encClass = filters.genreClass.isEmpty
+        ? ''
+        : Uri.encodeComponent(filters.genreClass.trim());
+    final encYear = filters.year.isEmpty
+        ? ''
+        : Uri.encodeComponent(filters.year.trim());
+    final pageStr = page > 1 ? '$page' : '';
+
+    final dashUrl =
+        '$base/vodshow/$typeId-$encArea-$encBy-$encClass-----$pageStr---$encYear.html';
+
+    final slashBuf = StringBuffer('$base/index.php/vod/show');
+    if (encArea.isNotEmpty) slashBuf.write('/area/$encArea');
+    if (encBy.isNotEmpty) slashBuf.write('/by/$encBy');
+    if (encClass.isNotEmpty) slashBuf.write('/class/$encClass');
+    slashBuf.write('/id/$typeId');
+    if (page > 1) slashBuf.write('/page/$page');
+    if (encYear.isNotEmpty) slashBuf.write('/year/$encYear');
+    slashBuf.write('.html');
+    final slashUrl = slashBuf.toString();
+
+    return preferSlash ? [slashUrl, dashUrl] : [dashUrl, slashUrl];
+  }
+
+  /// Parses `.library-box` / `.module-blocklist` / `.stui-screen__list` /
+  /// `.myui-screen__list` filter blocks from a MacCMS `vodshow` HTML page.
+  static ({List<BrowseFilterGroup> groups, bool usesSlashShow})
+      parseFilterGroupsHtml(String html) {
+    final doc = html_parser.parse(html);
+    final blocks = doc.querySelectorAll(
+      '.library-box, .module-blocklist, .stui-screen__list, '
+      '.myui-screen__list, .hl-filter-list',
+    );
+    var usesSlashShow = html.contains('/index.php/vod/show');
+
+    final groupsByKey = <String, List<BrowseFilterOption>>{};
+    final labelsByKey = <String, String>{};
+    final seenValuesByKey = <String, Set<String>>{};
+
+    for (final block in blocks) {
+      final anchors = block.querySelectorAll('a');
+      if (anchors.length < 2) continue;
+
+      final firstText =
+          anchors.first.text.replaceAll(RegExp(r'\s+'), ' ').trim();
+      final blockText = block.text.replaceAll(RegExp(r'\s+'), ' ').trim();
+
+      String? inferredKey;
+      String? inferredLabel;
+      final sampleHrefs = anchors
+          .take(6)
+          .map((a) => (a.attributes['href'] ?? '').trim())
+          .toList();
+
+      for (final h in sampleHrefs) {
+        if (h.contains('/index.php/vod/show')) usesSlashShow = true;
+      }
+
+      if (sampleHrefs.any((h) => h.contains('/class/'))) {
+        inferredKey = 'class';
+        inferredLabel = '类型';
+      } else if (sampleHrefs.any((h) => h.contains('/area/'))) {
+        inferredKey = 'area';
+        inferredLabel = '地区';
+      } else if (sampleHrefs.any((h) => h.contains('/year/'))) {
+        inferredKey = 'year';
+        inferredLabel = '年份';
+      } else if (sampleHrefs.any((h) => h.contains('/by/'))) {
+        inferredKey = 'by';
+        inferredLabel = '排序';
+      } else if (firstText.contains('剧情') ||
+          firstText.contains('类型') && !sampleHrefs.any((h) => RegExp(r'/id/\d+\.html$').hasMatch(h))) {
+        inferredKey = 'class';
+        inferredLabel = '类型';
+      } else if (firstText.contains('地区') || blockText.startsWith('地区')) {
+        inferredKey = 'area';
+        inferredLabel = '地区';
+      } else if (firstText.contains('时间') ||
+          firstText.contains('年代') ||
+          firstText.contains('年份') ||
+          blockText.startsWith('年份')) {
+        inferredKey = 'year';
+        inferredLabel = '年份';
+      } else if (firstText.contains('排序') ||
+          anchors.any((a) => a.text.contains('按最新') || a.text.contains('按评分'))) {
+        inferredKey = 'by';
+        inferredLabel = '排序';
+      }
+
+      if (inferredKey == null) continue;
+
+      final opts = groupsByKey.putIfAbsent(
+        inferredKey,
+        () => <BrowseFilterOption>[
+          BrowseFilterOption(label: '全部$inferredLabel', value: ''),
+        ],
+      );
+      labelsByKey[inferredKey] = inferredLabel!;
+      final seen = seenValuesByKey.putIfAbsent(inferredKey, () => <String>{''});
+
+      for (final a in anchors) {
+        final href = (a.attributes['href'] ?? '').trim();
+        final label = a.text.replaceAll(RegExp(r'\s+'), ' ').trim();
+        if (label.isEmpty || label.length > 14) continue;
+        if (label.startsWith('全部') || label.startsWith('字母')) continue;
+
+        final token = _extractFilterTokenFromHref(href, inferredKey);
+        if (token.isEmpty) continue;
+        if (seen.add(token)) {
+          opts.add(BrowseFilterOption(label: label, value: token));
+        }
+      }
+    }
+
+    const orderedKeys = ['by', 'class', 'area', 'year'];
+    final groups = <BrowseFilterGroup>[];
+    for (final k in orderedKeys) {
+      final list = groupsByKey[k];
+      if (list != null && list.length > 1) {
+        groups.add(
+          BrowseFilterGroup(
+            key: k,
+            label: labelsByKey[k] ?? k,
+            options: list,
+          ),
+        );
+      }
+    }
+    return (groups: groups, usesSlashShow: usesSlashShow);
+  }
+
+  static String _extractFilterTokenFromHref(String href, String key) {
+    if (href.isEmpty) return '';
+    // Slash format: `/index.php/vod/show/class/%E5%96%9C%E5%89%A7/id/1.html`
+    final slashRe = RegExp('/$key/([^/.]+)', caseSensitive: false);
+    final sm = slashRe.firstMatch(href);
+    if (sm != null) {
+      try {
+        return Uri.decodeComponent(sm.group(1) ?? '').trim();
+      } catch (_) {
+        return (sm.group(1) ?? '').trim();
+      }
+    }
+    // Dash format: `/vodshow/{id}-{area}-{by}-{class}-----{pg}---{year}.html`
+    final dm = RegExp(r'/vodshow/([^.?/]+)\.html', caseSensitive: false)
+        .firstMatch(href);
+    if (dm != null) {
+      final parts = (dm.group(1) ?? '').split('-');
+      final idx = switch (key) {
+        'area' => 1,
+        'by' => 2,
+        'class' => 3,
+        'year' => 11,
+        _ => -1,
+      };
+      if (idx >= 0 && idx < parts.length) {
+        final raw = parts[idx].trim();
+        if (raw.isEmpty) return '';
+        try {
+          return Uri.decodeComponent(raw).trim();
+        } catch (_) {
+          return raw;
+        }
+      }
+    }
+    return '';
+  }
+
+  bool _isDefaultWoggLike(SiteConfig site) {
+    final k = site.key.toLowerCase();
+    final n = site.name.toLowerCase();
+    return k.contains('wogg') || n.contains('玩偶');
+  }
+
+  Future<List<BrowseFilterGroup>> fetchCategoryFilters(
+    SiteConfig site,
+    String typeId, {
+    String showUrl = '',
+  }) async {
+    final cacheKey = '${site.key}:$typeId';
+    final cached = _filterCache[cacheKey];
+    if (cached != null) return cached.groups;
+
+    final base = _normalizeOrigin(site.apiUrl);
+    final preferSlash = !_isDefaultWoggLike(site);
+    final candidates = <String>[
+      if (showUrl.trim().isNotEmpty)
+        (showUrl.startsWith('http')
+            ? showUrl
+            : '$base/${showUrl.replaceFirst(RegExp(r'^/+'), '')}'),
+      if (preferSlash) '$base/index.php/vod/show/id/$typeId.html',
+      '$base/vodshow/$typeId-----------.html',
+      if (!preferSlash) '$base/index.php/vod/show/id/$typeId.html',
+    ];
+
+    for (final u in candidates) {
+      try {
+        final html = await _fetchHtml(u, site);
+        final parsed = parseFilterGroupsHtml(html);
+        if (parsed.groups.isNotEmpty) {
+          // Ensure `by` sort row is always offered for user filtering.
+          final hasBy = parsed.groups.any((g) => g.key == 'by');
+          final groups = hasBy
+              ? parsed.groups
+              : [
+                  BrowseFilterSelection.defaultGroups.first,
+                  ...parsed.groups,
+                ];
+          _filterCache[cacheKey] = (
+            groups: groups,
+            usesSlashShow: parsed.usesSlashShow,
+          );
+          return groups;
+        }
+      } catch (_) {}
+    }
+
+    _filterCache[cacheKey] = (
+      groups: BrowseFilterSelection.defaultGroups,
+      usesSlashShow: preferSlash,
+    );
+    return BrowseFilterSelection.defaultGroups;
+  }
+
   Future<List<VodItem>> fetchCategory(
     SiteConfig site,
     String typeId, {
     int page = 1,
+    BrowseFilterSelection? filters,
   }) async {
     final base = _normalizeOrigin(site.apiUrl);
+    final hasFilters = filters != null && !filters.isEmpty;
+    if (hasFilters) {
+      final cached = _filterCache['${site.key}:$typeId'];
+      final preferSlash =
+          cached?.usesSlashShow ?? !_isDefaultWoggLike(site);
+      final showUrls = buildVodShowUrls(
+        base: base,
+        typeId: typeId,
+        page: page,
+        filters: filters,
+        preferSlash: preferSlash,
+      );
+      for (final url in showUrls) {
+        try {
+          final html = await _fetchHtml(url, site);
+          final lower = html.toLowerCase();
+          final looksValid = lower.contains('<html') ||
+              lower.contains('<body') ||
+              lower.contains('vod');
+          final items = parseCardListHtml(html, site);
+          if (items.isNotEmpty) {
+            return await _maybeProxyItems(items, site);
+          }
+          // Server explicitly returned 200 OK with 0 matches for strict filter.
+          if (looksValid) return const [];
+        } catch (_) {
+          // Try alternate vodshow URL pattern.
+        }
+      }
+      // Fallback: fetch unfiltered type page & filter locally if vodshow 404s.
+      final raw = await fetchCategory(site, typeId, page: page);
+      final matched = raw.where(filters.matchesVod).toList();
+      if (filters.sortBy.isNotEmpty) {
+        matched.sort((a, b) =>
+            BrowseFilterSelection.compareForSort(a, b, filters.sortBy));
+      }
+      return matched;
+    }
+
+    final preferSlash = !_isDefaultWoggLike(site);
     final candidates = <String>[
+      if (preferSlash) '$base/index.php/vod/type/id/$typeId/page/$page.html',
       if (page <= 1) '$base/vodtype/$typeId.html',
       '$base/vodshow/$typeId--------$page---.html',
-      '$base/index.php/vod/type/id/$typeId/page/$page.html',
+      if (!preferSlash) '$base/index.php/vod/type/id/$typeId/page/$page.html',
       '$base/vodtype/$typeId-$page.html',
     ];
 
@@ -362,7 +645,7 @@ class PanSiteEngine {
 
   List<VodCategory> _extractCategories(Document doc) {
     final categories = <VodCategory>[];
-    final seenIds = <String>{};
+    final indexById = <String, int>{};
 
     final anchors = doc.querySelectorAll(
       'nav a, header a, .nav a, .navbar a, .module-tab-items-box a, '
@@ -378,8 +661,24 @@ class PanSiteEngine {
       final match = _typeIdRegex.firstMatch(href);
       if (match == null) continue;
       final typeId = match.group(1) ?? '';
-      if (typeId.isNotEmpty && seenIds.add(typeId)) {
-        categories.add(VodCategory(typeId: typeId, typeName: name));
+      if (typeId.isEmpty) continue;
+      final isShowHref = href.contains('/vodshow/') ||
+          href.contains('/vod/show/') ||
+          href.contains('/show/');
+
+      final existingIdx = indexById[typeId];
+      if (existingIdx == null) {
+        indexById[typeId] = categories.length;
+        categories.add(
+          VodCategory(
+            typeId: typeId,
+            typeName: name,
+            showUrl: isShowHref ? href : '',
+          ),
+        );
+      } else if (isShowHref && categories[existingIdx].showUrl.isEmpty) {
+        categories[existingIdx] =
+            categories[existingIdx].copyWith(showUrl: href);
       }
     }
     return categories;

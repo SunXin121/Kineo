@@ -348,20 +348,52 @@ class SourceManager extends ChangeNotifier {
     }
   }
 
+  Future<List<BrowseFilterGroup>> loadCategoryFilters(
+    VodCategory category, {
+    SiteConfig? siteOverride,
+  }) async {
+    final site = siteOverride ?? activeSite;
+    if (site == null) return BrowseFilterSelection.defaultGroups;
+    if (site.type == SiteType.panHtml &&
+        !DoubanDiscoveryEngine.isDoubanSiteKey(site.key)) {
+      return _panSiteEngine.fetchCategoryFilters(
+        site,
+        category.typeId,
+        showUrl: category.showUrl,
+      );
+    }
+    return BrowseFilterSelection.defaultGroups;
+  }
+
   Future<List<VodItem>> loadCategory(
     String typeId, {
     int page = 1,
+    BrowseFilterSelection? filters,
     SiteConfig? siteOverride,
   }) async {
     final site = siteOverride ?? activeSite;
     if (site == null) return const [];
     if (DoubanDiscoveryEngine.isDoubanSiteKey(site.key)) {
-      return _doubanDiscovery.fetchCategory(typeId, page: page);
+      return _doubanDiscovery.fetchCategory(
+        typeId,
+        page: page,
+        filters: filters,
+      );
     }
     if (site.type == SiteType.panHtml) {
-      return _panSiteEngine.fetchCategory(site, typeId, page: page);
+      return _panSiteEngine.fetchCategory(
+        site,
+        typeId,
+        page: page,
+        filters: filters,
+      );
     }
-    return _cmsEngine.fetchCategory(site, typeId, page: page);
+    return _cmsEngine.fetchCategory(
+      site,
+      typeId,
+      page: page,
+      filters: filters,
+    );
   }
 
   /// Fetches complete detail info for [item]. When [expandPanShares] is true,

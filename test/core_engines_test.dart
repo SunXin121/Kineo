@@ -2710,6 +2710,174 @@ CCTV-1,https://live.example.net/c1_a.m3u8
       await tmpDir.delete(recursive: true);
     });
   });
+
+  group('BrowsePage vodshow filter parsing & server-side multi-dim filtering', () {
+    test('PanSiteEngine parses dash/slash vodshow filter blocks & builds real URLs', () async {
+      const woggShowHtml = '''
+      <html><body>
+        <div class="library-box">
+          <a href="/vodshow/1-----------.html">全部剧情</a>
+          <a href="/vodshow/1---%E5%96%9C%E5%89%A7--------.html">喜剧</a>
+          <a href="/vodshow/1---%E7%A7%91%E5%B9%BB--------.html">科幻</a>
+        </div>
+        <div class="library-box">
+          <a href="/vodshow/1-----------.html">全部地区</a>
+          <a href="/vodshow/1-%E7%BE%8E%E5%9B%BD----------.html">美国</a>
+          <a href="/vodshow/1-%E4%B8%AD%E5%9B%BD%E5%A4%A7%E9%99%86----------.html">中国大陆</a>
+        </div>
+        <div class="library-box">
+          <a href="/vodshow/1-----------.html">全部时间</a>
+          <a href="/vodshow/1-----------2025.html">2025</a>
+          <a href="/vodshow/1-----------2024.html">2024</a>
+        </div>
+      </body></html>
+      ''';
+      final woggParsed = PanSiteEngine.parseFilterGroupsHtml(woggShowHtml);
+      expect(woggParsed.usesSlashShow, isFalse);
+      expect(woggParsed.groups.map((g) => g.key), ['class', 'area', 'year']);
+      expect(
+        woggParsed.groups.first.options.map((o) => o.value),
+        containsAll(['', '喜剧', '科幻']),
+      );
+
+      const labiShowHtml = '''
+      <html><body>
+        <div class="library-box">
+          <a href="/index.php/vod/show/id/1.html">全部剧情</a>
+          <a href="/index.php/vod/show/class/%E7%A7%91%E5%B9%BB/id/1.html">科幻</a>
+        </div>
+        <div class="library-box">
+          <a href="/index.php/vod/show/id/1.html">全部地区</a>
+          <a href="/index.php/vod/show/area/%E7%BE%8E%E5%9B%BD/id/1.html">美国</a>
+        </div>
+      </body></html>
+      ''';
+      final labiParsed = PanSiteEngine.parseFilterGroupsHtml(labiShowHtml);
+      expect(labiParsed.usesSlashShow, isTrue);
+
+      const selection = BrowseFilterSelection(
+        sortBy: 'score',
+        genreClass: '科幻',
+        area: '美国',
+        year: '2025',
+      );
+      final dashFirst = PanSiteEngine.buildVodShowUrls(
+        base: 'https://pan.example.com',
+        typeId: '1',
+        page: 2,
+        filters: selection,
+        preferSlash: false,
+      );
+      expect(
+        dashFirst.first,
+        'https://pan.example.com/vodshow/1-%E7%BE%8E%E5%9B%BD-score-%E7%A7%91%E5%B9%BB-----2---2025.html',
+      );
+      final slashFirst = PanSiteEngine.buildVodShowUrls(
+        base: 'https://labi.example.com',
+        typeId: '1',
+        page: 1,
+        filters: selection,
+        preferSlash: true,
+      );
+      expect(
+        slashFirst.first,
+        'https://labi.example.com/index.php/vod/show/area/%E7%BE%8E%E5%9B%BD/by/score/class/%E7%A7%91%E5%B9%BB/id/1/year/2025.html',
+      );
+
+      // End-to-end PanSiteEngine.fetchCategory with filters hits vodshow URL!
+      final requested = <String>[];
+      final pad = '<!-- ${'x' * 220} -->';
+      final dio = Dio()
+        ..httpClientAdapter = _MockDohAdapter((options) async {
+          requested.add(options.uri.toString());
+          return ResponseBody.fromString(
+            '''
+            <html><body>$pad
+              <div class="module-item">
+                <a href="/voddetail/555.html" title="星际穿越2"></a>
+              </div>
+            </body></html>
+            ''',
+            200,
+            headers: {
+              Headers.contentTypeHeader: ['text/html'],
+            },
+          );
+        });
+      final resolver = DohResolver(
+        directDio: dio,
+        lookupHost: (_) async => [InternetAddress('1.2.3.4')],
+      );
+      final engine = PanSiteEngine(
+        httpClient: cupo_http.HttpClient(dio: dio, dohResolver: resolver),
+      );
+      const site = SiteConfig(
+        key: 'wogg_4k',
+        name: '玩偶哥哥 4K',
+        type: SiteType.panHtml,
+        apiUrl: 'http://pan-demo.example.com',
+      );
+      final filteredItems = await engine.fetchCategory(
+        site,
+        '1',
+        filters: const BrowseFilterSelection(genreClass: '科幻', year: '2025'),
+      );
+      expect(filteredItems, hasLength(1));
+      expect(filteredItems.first.title, '星际穿越2');
+      expect(requested.first, contains('/vodshow/1---%E7%A7%91%E5%B9%BB--------2025.html'));
+    });
+
+    test('CmsSourceEngine and DoubanDiscoveryEngine filter and sort category results accurately', () async {
+      final cmsDio = Dio()
+        ..httpClientAdapter = _MockDohAdapter((options) async {
+          return ResponseBody.fromString(
+            jsonEncode({
+              'code': 1,
+              'list': [
+                {
+                  'vod_id': 1,
+                  'vod_name': '沙丘2',
+                  'type_name': '科幻片',
+                  'vod_area': '美国',
+                  'vod_year': '2024',
+                  'vod_score': '8.3',
+                },
+                {
+                  'vod_id': 2,
+                  'vod_name': '抓娃娃',
+                  'type_name': '喜剧片',
+                  'vod_area': '中国大陆',
+                  'vod_year': '2024',
+                  'vod_score': '7.2',
+                },
+              ],
+            }),
+            200,
+            headers: {
+              Headers.contentTypeHeader: ['application/json'],
+            },
+          );
+        });
+      final cms = CmsSourceEngine(httpClient: cupo_http.HttpClient(dio: cmsDio));
+      const cmsSite = SiteConfig(
+        key: 'cms_demo',
+        name: 'CMS',
+        type: SiteType.cmsJson,
+        apiUrl: 'https://cms.example.com/api.php/provide/vod/',
+      );
+      final cmsFiltered = await cms.fetchCategory(
+        cmsSite,
+        '1',
+        filters: const BrowseFilterSelection(
+          genreClass: '科幻',
+          area: '美国',
+          year: '2024',
+          sortBy: 'score',
+        ),
+      );
+      expect(cmsFiltered.map((e) => e.title).toList(), ['沙丘2']);
+    });
+  });
 }
 
 class _FakeSuggestHttpClient extends cupo_http.HttpClient {

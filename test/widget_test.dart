@@ -35,6 +35,7 @@ class _OfflineDoubanEngine extends DoubanDiscoveryEngine {
     String collectionId, {
     int page = 1,
     int pageSize = 20,
+    BrowseFilterSelection? filters,
   }) async {
     if (page > 1) return const [];
     return items
@@ -151,7 +152,7 @@ void main() {
     expect(find.text('TV / 快捷操作'), findsOneWidget);
     expect(find.text('站源与订阅'), findsOneWidget);
     expect(find.text('夸克 / UC 4K 原画绑定'), findsOneWidget);
-    expect(find.text('CupO-X v1.0.12 · 跨平台原生 4K 影院'), findsOneWidget);
+    expect(find.text('CupO-X v1.0.13 · 跨平台原生 4K 影院'), findsOneWidget);
   });
 
   testWidgets('CupoXApp renders mobile bottom bar on narrow screen',
@@ -917,6 +918,96 @@ void main() {
     expect(homeCtrl.offset, greaterThan(500));
     expect(tester.takeException(), isNull);
   });
+
+  testWidgets('BrowsePage keeps left category pill visible when moving right & supports real multi-dim filter drawer',
+      (WidgetTester tester) async {
+    tester.view.physicalSize = const Size(1280, 800);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    CupoFocusNavigationTracker.reset();
+
+    SharedPreferences.setMockInitialValues({});
+    final tempDir = Directory.systemTemp.createTempSync('cupox_browse_filter_');
+    addTearDown(() => tempDir.deleteSync(recursive: true));
+
+    final manager = (await tester.runAsync(() async {
+      final storage = StorageService(supportDirectory: tempDir);
+      await storage.init();
+      await storage.saveSites([
+        const SiteConfig(
+          key: 'filter_demo',
+          name: '筛选测试站',
+          type: SiteType.cmsJson,
+          apiUrl: 'https://filter.example.com/api.php/provide/vod/',
+        ),
+      ]);
+      final m = SourceManager(
+        storage: storage,
+        cmsEngine: _MockPagedBrowseCmsEngine(),
+      );
+      await m.init();
+      await m.setActiveSite('filter_demo', refreshHome: true);
+      return m;
+    }))!;
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: CupoTheme.build(),
+        home: Scaffold(
+          body: BrowsePage(
+            sourceManager: manager,
+            onOpenDetail: (_) {},
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 120));
+
+    // Category 1 ('电影筛选') auto-opens the multi-dimensional filter drawer!
+    expect(find.byKey(const ValueKey('browse_filter_drawer')), findsOneWidget);
+    final cat1LeftBefore =
+        tester.getTopLeft(find.byKey(const ValueKey('browse_cat_1'))).dx;
+    expect(cat1LeftBefore, greaterThanOrEqualTo(0));
+
+    // Move directional focus right onto cat 3 & cat 4: left pill ('电影筛选')
+    // MUST stay visible in place (not shoved off left side by alignment=0.45)!
+    for (final id in ['3', '4']) {
+      final pill = find.byKey(ValueKey('browse_cat_$id'));
+      final focus = Focus.of(
+        tester.element(find.descendant(of: pill, matching: find.byType(MouseRegion))),
+      );
+      await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
+      focus.requestFocus();
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 180));
+      expect(
+        tester.getTopLeft(find.byKey(const ValueKey('browse_cat_1'))).dx,
+        closeTo(cat1LeftBefore, 1.0),
+      );
+    }
+
+    // Switch back to '电影筛选', click '科幻' filter pill, and verify filtered reload!
+    await tester.tap(find.byKey(const ValueKey('browse_cat_1')));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 120));
+    expect(find.byKey(const ValueKey('browse_filter_drawer')), findsOneWidget);
+
+    await tester.tap(find.byKey(const ValueKey('browse_filter_class_科幻')));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 120));
+    expect(find.text('筛选 · 1'), findsOneWidget);
+    expect(find.text('cat1-科幻-片0'), findsWidgets);
+
+    // Reset filter restores unfiltered list!
+    await tester.tap(find.byKey(const ValueKey('browse_filter_reset')));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 120));
+    expect(find.text('筛选'), findsOneWidget);
+    expect(find.text('cat1-片0'), findsWidgets);
+    expect(tester.takeException(), isNull);
+  });
 }
 
 class _MockPagedBrowseCmsEngine extends CmsSourceEngine {
@@ -926,8 +1017,10 @@ class _MockPagedBrowseCmsEngine extends CmsSourceEngine {
   Future<HomePageData> fetchHome(SiteConfig site) async {
     return HomePageData(
       categories: const [
-        VodCategory(typeId: '1', typeName: '电影'),
-        VodCategory(typeId: '2', typeName: '剧集'),
+        VodCategory(typeId: '1', typeName: '电影筛选'),
+        VodCategory(typeId: '2', typeName: '电视筛选'),
+        VodCategory(typeId: '3', typeName: '动漫'),
+        VodCategory(typeId: '4', typeName: '综艺'),
       ],
       items: List<VodItem>.generate(
         30,
@@ -946,8 +1039,22 @@ class _MockPagedBrowseCmsEngine extends CmsSourceEngine {
     SiteConfig site,
     String typeId, {
     int page = 1,
+    BrowseFilterSelection? filters,
   }) async {
     if (page > 1) return const [];
+    final genre = filters?.genreClass ?? '';
+    if (genre.isNotEmpty) {
+      return List<VodItem>.generate(
+        12,
+        (i) => VodItem(
+          id: '${typeId}_${genre}_$i',
+          siteKey: site.key,
+          siteName: site.name,
+          typeName: genre,
+          title: 'cat$typeId-$genre-片$i',
+        ),
+      );
+    }
     return List<VodItem>.generate(
       36,
       (i) => VodItem(

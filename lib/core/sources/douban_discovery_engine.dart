@@ -71,34 +71,66 @@ class DoubanDiscoveryEngine {
     );
   }
 
-  /// Fetches a paginated Douban Rexxar subject collection.
+  /// Fetches a paginated Douban Rexxar subject collection, applying optional
+  /// client-side multi-dimensional [filters] across up to 3 pages on `page == 1`.
   Future<List<VodItem>> fetchCategory(
     String collectionId, {
     int page = 1,
     int pageSize = 20,
+    BrowseFilterSelection? filters,
   }) async {
     final safeId = collectionId.trim().isEmpty
         ? defaultCategories.first.typeId
         : collectionId.trim();
-    final safePage = page < 1 ? 1 : page;
-    final start = (safePage - 1) * pageSize;
-
-    final url =
-        'https://m.douban.com/rexxar/api/v2/subject_collection/'
-        '${Uri.encodeComponent(safeId)}/items?start=$start&count=$pageSize';
-    final decoded = await _http.getJson(
-      url,
-      headers: const {'Referer': 'https://m.douban.com/'},
-      mobileUa: true,
-      receiveTimeout: const Duration(seconds: 10),
-    );
-
     final categoryName = defaultCategories
-        .where((c) => c.typeId == safeId)
-        .map((c) => c.typeName)
-        .firstOrNull ??
+            .where((c) => c.typeId == safeId)
+            .map((c) => c.typeName)
+            .firstOrNull ??
         '';
-    return parseCollectionItems(decoded, categoryName: categoryName);
+
+    Future<List<VodItem>> fetchSinglePage(int p) async {
+      final safePage = p < 1 ? 1 : p;
+      final start = (safePage - 1) * pageSize;
+      final url =
+          'https://m.douban.com/rexxar/api/v2/subject_collection/'
+          '${Uri.encodeComponent(safeId)}/items?start=$start&count=$pageSize';
+      final decoded = await _http.getJson(
+        url,
+        headers: const {'Referer': 'https://m.douban.com/'},
+        mobileUa: true,
+        receiveTimeout: const Duration(seconds: 10),
+      );
+      return parseCollectionItems(decoded, categoryName: categoryName);
+    }
+
+    final firstItems = await fetchSinglePage(page);
+    if (filters == null || filters.isEmpty) {
+      return firstItems;
+    }
+
+    var filtered = firstItems.where(filters.matchesVod).toList();
+    if (page == 1 && filtered.length < 10 && firstItems.isNotEmpty) {
+      final seen = filtered.map((e) => e.id).toSet();
+      for (var extraPage = 2; extraPage <= 3; extraPage++) {
+        try {
+          final more = await fetchSinglePage(extraPage);
+          if (more.isEmpty) break;
+          for (final item in more.where(filters.matchesVod)) {
+            if (seen.add(item.id)) filtered.add(item);
+          }
+          if (filtered.length >= 12) break;
+        } catch (_) {
+          break;
+        }
+      }
+    }
+
+    if (filters.sortBy.isNotEmpty) {
+      filtered.sort(
+        (a, b) => BrowseFilterSelection.compareForSort(a, b, filters.sortBy),
+      );
+    }
+    return filtered;
   }
 
   /// Pure offline parser for Douban Rexxar `subject_collection` JSON payloads.

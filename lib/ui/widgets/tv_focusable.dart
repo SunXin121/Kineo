@@ -61,6 +61,54 @@ abstract final class CupoFocusNavigationTracker {
     if (ts == null) return false;
     return DateTime.now().difference(ts) <= activeWindow;
   }
+
+  /// Ensures [context] is visible inside enclosing vertical and/or horizontal
+  /// scrollables without shoving already-visible horizontal items off to the
+  /// left when moving right along category/filter strips.
+  static void ensureTargetVisible(
+    BuildContext context, {
+    double verticalAlignment = 0.45,
+    Duration duration = const Duration(milliseconds: 140),
+  }) {
+    final targetRo = context.findRenderObject();
+    if (targetRo == null) return;
+
+    final hScroll = Scrollable.maybeOf(context, axis: Axis.horizontal);
+    if (hScroll != null && targetRo is RenderBox && targetRo.hasSize) {
+      final vpRo = hScroll.context.findRenderObject();
+      if (vpRo is RenderBox && vpRo.hasSize) {
+        final topLeft = targetRo.localToGlobal(Offset.zero, ancestor: vpRo);
+        final left = topLeft.dx;
+        final right = left + targetRo.size.width;
+        final vpWidth = vpRo.size.width;
+        if (left < 8.0) {
+          hScroll.position.ensureVisible(
+            targetRo,
+            alignmentPolicy: ScrollPositionAlignmentPolicy.keepVisibleAtStart,
+            duration: duration,
+            curve: Curves.easeOutCubic,
+          );
+        } else if (right > vpWidth - 8.0) {
+          hScroll.position.ensureVisible(
+            targetRo,
+            alignmentPolicy: ScrollPositionAlignmentPolicy.keepVisibleAtEnd,
+            duration: duration,
+            curve: Curves.easeOutCubic,
+          );
+        }
+      }
+    }
+
+    final vScroll = Scrollable.maybeOf(context, axis: Axis.vertical);
+    if (vScroll != null) {
+      vScroll.position.ensureVisible(
+        targetRo,
+        alignment: verticalAlignment,
+        duration: duration,
+        curve: Curves.easeOutCubic,
+      );
+    }
+  }
 }
 
 /// Unified TV/Desktop/Mobile focusable pill with crisp white D-Pad focus rim
@@ -139,14 +187,11 @@ class _CupoFocusPillState extends State<CupoFocusPill> {
 
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted || !_focused) return;
-      if (Scrollable.maybeOf(context) != null) {
-        Scrollable.ensureVisible(
-          context,
-          alignment: 0.45,
-          duration: const Duration(milliseconds: 140),
-          curve: Curves.easeOutCubic,
-        );
-      }
+      CupoFocusNavigationTracker.ensureTargetVisible(
+        context,
+        verticalAlignment: 0.45,
+        duration: const Duration(milliseconds: 140),
+      );
     });
 
     if (widget.autoSelectOnFocus && !widget.selected) {
@@ -308,14 +353,11 @@ class _CupoFocusableBoxState extends State<CupoFocusableBox> {
             CupoFocusNavigationTracker.isRecentDirectionalNavigation) {
           WidgetsBinding.instance.addPostFrameCallback((_) {
             if (!mounted || !_focused) return;
-            if (Scrollable.maybeOf(context) != null) {
-              Scrollable.ensureVisible(
-                context,
-                alignment: 0.35,
-                duration: const Duration(milliseconds: 160),
-                curve: Curves.easeOutCubic,
-              );
-            }
+            CupoFocusNavigationTracker.ensureTargetVisible(
+              context,
+              verticalAlignment: 0.35,
+              duration: const Duration(milliseconds: 160),
+            );
           });
         }
         widget.onFocusChange?.call(focused);
@@ -437,14 +479,11 @@ class _CupoTvTextFieldState extends State<CupoTvTextField> {
         if (focused && CupoFocusNavigationTracker.isRecentDirectionalNavigation) {
           WidgetsBinding.instance.addPostFrameCallback((_) {
             if (!mounted || !_outerFocused) return;
-            if (Scrollable.maybeOf(context) != null) {
-              Scrollable.ensureVisible(
-                context,
-                alignment: 0.35,
-                duration: const Duration(milliseconds: 160),
-                curve: Curves.easeOutCubic,
-              );
-            }
+            CupoFocusNavigationTracker.ensureTargetVisible(
+              context,
+              verticalAlignment: 0.35,
+              duration: const Duration(milliseconds: 160),
+            );
           });
         }
       },

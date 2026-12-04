@@ -72,26 +72,71 @@ class CmsSourceEngine {
     SiteConfig site,
     String typeId, {
     int page = 1,
+    BrowseFilterSelection? filters,
   }) async {
-    if (site.type == SiteType.cmsXml) {
-      final xml = await _http.getText(
+    Future<List<VodItem>> fetchSinglePage(int p) async {
+      final extraParams = <String, String>{
+        if (filters?.year.isNotEmpty == true) 'year': filters!.year,
+        if (filters?.area.isNotEmpty == true) 'area': filters!.area,
+        if (filters?.genreClass.isNotEmpty == true) 'class': filters!.genreClass,
+        if (filters?.sortBy.isNotEmpty == true) 'by': filters!.sortBy,
+      };
+      if (site.type == SiteType.cmsXml) {
+        final xml = await _http.getText(
+          _buildUrl(site.apiUrl, {
+            'ac': 'videolist',
+            't': typeId,
+            'pg': '$p',
+            ...extraParams,
+          }),
+        );
+        return parseXmlHome(xml, site).items;
+      }
+
+      final json = await _http.getJson(
         _buildUrl(site.apiUrl, {
-          'ac': 'videolist',
+          'ac': 'detail',
           't': typeId,
-          'pg': '$page',
+          'pg': '$p',
+          ...extraParams,
         }),
       );
-      return parseXmlHome(xml, site).items;
+      return parseJsonHome(json, site).items;
     }
 
-    final json = await _http.getJson(
-      _buildUrl(site.apiUrl, {
-        'ac': 'detail',
-        't': typeId,
-        'pg': '$page',
-      }),
-    );
-    return parseJsonHome(json, site).items;
+    final firstPageItems = await fetchSinglePage(page);
+    if (filters == null || filters.isEmpty) {
+      return firstPageItems;
+    }
+
+    var filtered = firstPageItems.where(filters.matchesVod).toList();
+    // Many MacCMS v10 JSON endpoints ignore `area`/`class`/`year` query params;
+    // when page 1 shrinks below 10 after local matching, scan up to 2 more pages
+    // so filtered results stay rich.
+    if (page == 1 && filtered.length < 10 && firstPageItems.isNotEmpty) {
+      final seenIds = filtered.map((e) => e.id).toSet();
+      for (var extraPage = 2; extraPage <= 3; extraPage++) {
+        try {
+          final more = await fetchSinglePage(extraPage);
+          if (more.isEmpty) break;
+          for (final item in more.where(filters.matchesVod)) {
+            if (seenIds.add(item.id)) {
+              filtered.add(item);
+            }
+          }
+          if (filtered.length >= 12) break;
+        } catch (_) {
+          break;
+        }
+      }
+    }
+
+    if (filters.sortBy.isNotEmpty) {
+      filtered.sort(
+        (a, b) => BrowseFilterSelection.compareForSort(a, b, filters.sortBy),
+      );
+    }
+    return filtered;
   }
 
   Future<List<VodItem>> search(
