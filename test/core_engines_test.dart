@@ -1,6 +1,9 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
+
+import 'package:flutter/services.dart';
 
 import 'package:cupo_x/core/cloud/local_stream_proxy.dart';
 import 'package:cupo_x/core/cloud/pan_resolver.dart';
@@ -2518,6 +2521,193 @@ CCTV-1,https://live.example.net/c1_a.m3u8
         ),
         ActiveDoviEngine.none,
       );
+    });
+  });
+
+  group('Search fast-path, 404 bypass guard, and Douban colon fallback', () {
+    test('DohResolver keeps cached profile on 404 sub-routes and skips DoH for raw IPv4 / un-hijacked HTTPS 404', () async {
+      var directCalls = 0;
+      var dohCalls = 0;
+      final directDio = Dio()
+        ..httpClientAdapter = _MockDohAdapter((options) async {
+          directCalls++;
+          return ResponseBody.fromString(
+            '<html>404 Not Found</html>',
+            404,
+            headers: {
+              Headers.contentTypeHeader: ['text/html'],
+            },
+          );
+        });
+      final dohDio = Dio()
+        ..httpClientAdapter = _MockDohAdapter((options) async {
+          dohCalls++;
+          return ResponseBody.fromString('{"Answer":[]}', 200);
+        });
+
+      final resolver = DohResolver(
+        directDio: directDio,
+        dohDio: dohDio,
+        lookupHost: (_) async => [InternetAddress('103.40.14.172')],
+      );
+
+      // Raw IP host 404 must abort in 1 call with 0 DoH probes.
+      await expectLater(
+        () => resolver.getTextWithBypass('http://103.40.14.172:16968/vodsearch/bad.html'),
+        throwsA(isA<DohRouteNotFoundException>()),
+      );
+      expect(directCalls, 1);
+      expect(dohCalls, 0);
+
+      // Un-hijacked HTTPS 404 must also abort in 1 call with 0 DoH probes.
+      await expectLater(
+        () => resolver.getTextWithBypass('https://pan-ssl.example.com/missing'),
+        throwsA(isA<DohRouteNotFoundException>()),
+      );
+      expect(directCalls, 2);
+      expect(dohCalls, 0);
+    });
+
+    test('TitleCleaner extracts colon/dash main title and PanSiteEngine falls back without retrying 404 routes', () async {
+      expect(TitleCleaner.extractMainTitleFallback('坠落2：死点'), '坠落2');
+      expect(TitleCleaner.extractMainTitleFallback('沙丘 (2021)'), '沙丘');
+      expect(TitleCleaner.extractMainTitleFallback('童话继姐妹'), isNull);
+
+      final padding = '<!-- ${'x' * 220} -->';
+      final hitUrls = <String>[];
+      final directDio = Dio()
+        ..httpClientAdapter = _MockDohAdapter((options) async {
+          final url = options.uri.toString();
+          hitUrls.add(url);
+          if (url.contains('wd=%E5%9D%A0%E8%90%BD2%EF%BC%9A%E6%AD%BB%E7%82%B9')) {
+            return ResponseBody.fromString(
+              '<html><body>$padding<div>没有找到相关影片</div></body></html>',
+              200,
+              headers: {
+                Headers.contentTypeHeader: ['text/html'],
+              },
+            );
+          }
+          if (url.contains('wd=%E5%9D%A0%E8%90%BD2')) {
+            return ResponseBody.fromString(
+              '''
+              <html><body>$padding
+                <div class="module-search-item">
+                  <div class="video-info-header">
+                    <h3><a href="/voddetail/199999.html">坠落2：死点</a></h3>
+                  </div>
+                </div>
+              </body></html>
+              ''',
+              200,
+              headers: {
+                Headers.contentTypeHeader: ['text/html'],
+              },
+            );
+          }
+          return ResponseBody.fromString('404', 404);
+        });
+
+      final resolver = DohResolver(
+        directDio: directDio,
+        lookupHost: (_) async => [InternetAddress('43.174.241.53')],
+      );
+      final engine = PanSiteEngine(
+        httpClient: cupo_http.HttpClient(dohResolver: resolver),
+      );
+      const wogg = SiteConfig(
+        key: 'wogg_4k',
+        name: '玩偶哥哥 4K',
+        type: SiteType.panHtml,
+        apiUrl: 'http://pan-demo.example.com',
+      );
+
+      final items = await engine.search(wogg, '坠落2：死点');
+      expect(items, hasLength(1));
+      expect(items.first.id, '/voddetail/199999.html');
+      // Only 2 HTTP calls total: primary route 200 empty -> colon fallback on SAME route!
+      expect(hitUrls, hasLength(2));
+      expect(hitUrls.first, contains('/vodsearch/-------------.html?wd='));
+      expect(hitUrls.last, contains('wd=%E5%9D%A0%E8%90%BD2'));
+    });
+
+    test('SourceManager.aggregateSearch runs CMS sites concurrently even when pan sites are slow', () async {
+      TestWidgetsFlutterBinding.ensureInitialized();
+      final prefs = <String, Object>{
+        'cupox.quark_cookie': 'user=bound',
+      };
+      SharedPreferences.setMockInitialValues(prefs);
+      final tmpDir = await Directory.systemTemp.createTemp('cupox_agg_test_');
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(
+        const MethodChannel('plugins.flutter.io/path_provider'),
+        (call) async => tmpDir.path,
+      );
+      final storage = StorageService();
+      await storage.init();
+
+      final panGate = Completer<void>();
+      final directDio = Dio()
+        ..httpClientAdapter = _MockDohAdapter((options) async {
+          final u = options.uri.toString();
+          if (u.contains('slow-pan.example.com')) {
+            await panGate.future.timeout(const Duration(seconds: 2), onTimeout: () {});
+            return ResponseBody.fromString('<html><body></body></html>', 200);
+          }
+          return ResponseBody.fromString(
+            jsonEncode({
+              'code': 1,
+              'list': [
+                {'vod_id': 88, 'vod_name': '坠落2：死点', 'vod_pic': ''},
+              ],
+            }),
+            200,
+            headers: {
+              Headers.contentTypeHeader: ['application/json'],
+            },
+          );
+        });
+
+      final resolver = DohResolver(
+        directDio: directDio,
+        lookupHost: (_) async => [InternetAddress('1.2.3.4')],
+      );
+      final sm = SourceManager(
+        storage: storage,
+        httpClient: cupo_http.HttpClient(dio: directDio, dohResolver: resolver),
+        panResolver: PanResolver(storage: storage),
+      );
+      final sites = [
+        const SiteConfig(
+          key: 'huajuan_4k',
+          name: '慢网盘',
+          type: SiteType.panHtml,
+          apiUrl: 'http://slow-pan.example.com',
+        ),
+        const SiteConfig(
+          key: 'jinying_hd',
+          name: '金鹰高清',
+          type: SiteType.cmsJson,
+          apiUrl: 'http://fast-cms.example.com/api.php/provide/vod/',
+        ),
+      ];
+
+      final firstHitCompleter = Completer<SearchChunk>();
+      final sub = sm.aggregateSearch('坠落2：死点', sitesOverride: sites).listen((chunk) {
+        if (chunk.items.isNotEmpty && !firstHitCompleter.isCompleted) {
+          firstHitCompleter.complete(chunk);
+        }
+      });
+
+      final fastChunk = await firstHitCompleter.future.timeout(
+        const Duration(milliseconds: 500),
+      );
+      expect(fastChunk.siteKey, 'jinying_hd');
+      expect(fastChunk.items.first.title, '坠落2：死点');
+
+      panGate.complete();
+      await sub.cancel();
+      await tmpDir.delete(recursive: true);
     });
   });
 }

@@ -36,6 +36,7 @@ class PanSiteEngine {
   );
 
   final HttpClient _http;
+  final Map<String, int> _preferredSearchRouteIndex = {};
 
   Future<String> _fetchHtml(String url, SiteConfig site) async {
     final headers = <String, String>{
@@ -92,27 +93,121 @@ class PanSiteEngine {
   }) async {
     final kw = keyword.trim();
     if (kw.isEmpty) return const [];
-    final encoded = Uri.encodeQueryComponent(kw);
     final base = _normalizeOrigin(site.apiUrl);
 
-    final candidates = <String>[
-      if (page <= 1) '$base/vodsearch/-------------.html?wd=$encoded',
-      '$base/vodsearch/$encoded----------$page---.html',
-      '$base/index.php/vod/search/page/$page/wd/$encoded.html',
-      '$base/index.php/vod/search.html?wd=$encoded&page=$page',
-      if (page > 1) '$base/vodsearch/-------------.html?wd=$encoded&page=$page',
+    final primary = await _searchWithKeyword(site, base, kw, page: page);
+    if (primary.items.isNotEmpty) {
+      return await _maybeProxyItems(primary.items, site);
+    }
+
+    if (page <= 1 && primary.validRouteIndex != null) {
+      final fallback = TitleCleaner.extractMainTitleFallback(kw);
+      if (fallback != null && fallback != kw) {
+        final fbRes = await _searchWithKeyword(
+          site,
+          base,
+          fallback,
+          page: page,
+          onlyRouteIndex: primary.validRouteIndex,
+        );
+        if (fbRes.items.isNotEmpty) {
+          return await _maybeProxyItems(fbRes.items, site);
+        }
+      }
+    }
+    return const [];
+  }
+
+  List<({int routeIndex, String url})> _buildSearchRouteCandidates(
+    SiteConfig site,
+    String base,
+    String encoded,
+    int page,
+  ) {
+    final lowerKey = site.key.toLowerCase();
+    final lowerName = site.name.toLowerCase();
+    final isWogg = lowerKey.contains('wogg') || lowerName.contains('玩偶');
+
+    final rawRoutes = <({int routeIndex, String url})>[
+      (
+        routeIndex: 0,
+        url: page <= 1
+            ? '$base/vodsearch/-------------.html?wd=$encoded'
+            : '$base/vodsearch/-------------.html?wd=$encoded&page=$page',
+      ),
+      (
+        routeIndex: 1,
+        url: '$base/index.php/vod/search.html?wd=$encoded&page=$page',
+      ),
+      (
+        routeIndex: 2,
+        url: '$base/vodsearch/$encoded----------$page---.html',
+      ),
+      (
+        routeIndex: 3,
+        url: '$base/index.php/vod/search/page/$page/wd/$encoded.html',
+      ),
     ];
 
-    for (final url in candidates) {
+    final learned = _preferredSearchRouteIndex[site.key];
+    if (learned != null) {
+      rawRoutes.sort((a, b) {
+        if (a.routeIndex == learned) return -1;
+        if (b.routeIndex == learned) return 1;
+        return 0;
+      });
+      return rawRoutes;
+    }
+
+    if (!isWogg) {
+      // Mainstream MacCMS pan themes (huajuan, labi, huban, kuaiying, etc.)
+      // declare `/index.php/vod/search.html` in their homepage `<form>`; try
+      // that first to skip guaranteed 404 probes on `/vodsearch/`.
+      return [rawRoutes[1], rawRoutes[0], rawRoutes[2], rawRoutes[3]];
+    }
+    return rawRoutes;
+  }
+
+  Future<({List<VodItem> items, int? validRouteIndex})> _searchWithKeyword(
+    SiteConfig site,
+    String base,
+    String kw, {
+    required int page,
+    int? onlyRouteIndex,
+  }) async {
+    final encoded = Uri.encodeQueryComponent(kw);
+    final candidates = _buildSearchRouteCandidates(site, base, encoded, page);
+
+    for (final candidate in candidates) {
+      if (onlyRouteIndex != null && candidate.routeIndex != onlyRouteIndex) {
+        continue;
+      }
       try {
-        final html = await _fetchHtml(url, site);
+        final html = await _fetchHtml(candidate.url, site);
         final items = parseSearchHtml(html, site);
-        if (items.isNotEmpty) return await _maybeProxyItems(items, site);
+        final lower = html.toLowerCase();
+        final looksValidHtml = lower.contains('<html') ||
+            lower.contains('<body') ||
+            lower.contains('vod');
+        if (items.isNotEmpty) {
+          _preferredSearchRouteIndex[site.key] = candidate.routeIndex;
+          return (items: items, validRouteIndex: candidate.routeIndex);
+        }
+        // A valid 200 OK search HTML page with 0 items means this site's search
+        // route works and genuinely has 0 hits for this keyword; stop trying
+        // fallback 404 route templates.
+        if (looksValidHtml) {
+          _preferredSearchRouteIndex[site.key] = candidate.routeIndex;
+          return (
+            items: const <VodItem>[],
+            validRouteIndex: candidate.routeIndex,
+          );
+        }
       } catch (_) {
         // Try next MacCMS search route.
       }
     }
-    return const [];
+    return (items: const <VodItem>[], validRouteIndex: null);
   }
 
   Future<VodItem?> fetchDetail(SiteConfig site, String vodIdOrPath) async {

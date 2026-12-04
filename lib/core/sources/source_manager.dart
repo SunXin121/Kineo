@@ -474,20 +474,25 @@ class SourceManager extends ChangeNotifier {
           .toList();
       final normalSites = candidates.where((s) => !isPanPrioritySite(s)).toList();
 
-      Future<void> runBatch(List<SiteConfig> batch, bool isPan) async {
+      Future<void> runBatch(
+        List<SiteConfig> batch,
+        bool isPan, {
+        int? batchConcurrency,
+      }) async {
         if (batch.isEmpty || cancelled) return;
+        final cap = batchConcurrency ?? concurrency;
         var nextIndex = 0;
-        final workerCount =
-            concurrency < batch.length ? concurrency : batch.length;
+        final workerCount = cap < batch.length ? cap : batch.length;
 
         Future<void> worker() async {
           while (!cancelled) {
             if (nextIndex >= batch.length) return;
             final site = batch[nextIndex++];
             try {
-              final items = site.type == SiteType.panHtml
-                  ? await _panSiteEngine.search(site, kw)
-                  : await _cmsEngine.search(site, kw);
+              final items = await (site.type == SiteType.panHtml
+                      ? _panSiteEngine.search(site, kw)
+                      : _cmsEngine.search(site, kw))
+                  .timeout(const Duration(seconds: 10));
               if (!cancelled && !controller.isClosed) {
                 controller.add(
                   SearchChunk(
@@ -519,16 +524,18 @@ class SourceManager extends ChangeNotifier {
         await Future.wait(List.generate(workerCount, (_) => worker()));
       }
 
-      if (preferPanFirst) {
-        await runBatch([...woggSites, ...otherPanSites], true);
-        await runBatch(normalSites, false);
-      } else {
-        await Future.wait([
-          runBatch(woggSites, true),
-          runBatch(normalSites, false),
-        ]);
-        await runBatch(otherPanSites, true);
-      }
+      // Run woggSites, otherPanSites, and normalSites concurrently so slow/dead
+      // pan mirrors NEVER starve fast CMS sites at "已聚合 0 条 · 0 站". The UI
+      // sorts emitted chunks via sortSearchChunks() to keep 玩偶哥哥 4K pinned #1.
+      await Future.wait([
+        runBatch(woggSites, true, batchConcurrency: woggSites.length),
+        runBatch(
+          otherPanSites,
+          true,
+          batchConcurrency: preferPanFirst ? 3 : 2,
+        ),
+        runBatch(normalSites, false, batchConcurrency: concurrency),
+      ]);
 
       if (!cancelled && !controller.isClosed) {
         controller.add(

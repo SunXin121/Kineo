@@ -277,4 +277,17 @@ abstract final class TitleCleaner {
     }
     return tokensA.length.compareTo(tokensB.length);
   }
+
+  /// Extracts a concise primary title when a Douban/source title contains a
+  /// colon/dash/parenthetical subtitle (e.g. `坠落2：死点` -> `坠落2`).
+  /// Returns `null` if no meaningful shorter main title can be derived.
+  static String? extractMainTitleFallback(String keyword) {
+    final trimmed = keyword.trim();
+    if (trimmed.isEmpty) return null;
+    final match = RegExp(r'[：:]|\s+[-—·]\s+|[（(]').firstMatch(trimmed);
+    if (match == null) return null;
+    final prefix = trimmed.substring(0, match.start).trim();
+    if (prefix.length < 2 || prefix == trimmed) return null;
+    return prefix;
+  }
 }

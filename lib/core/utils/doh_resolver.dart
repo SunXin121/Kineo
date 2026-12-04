@@ -321,7 +321,7 @@ class DohResolver {
 
   /// Detects any HTTP error/WAF status (`< 200` or `>= 400`, including
   /// `404`, `500`, `502`, `567`, `403`) as well as EdgeOne / `MCP_VCLOUD_LIVE`
-  /// challenge bodies so invalid responses are never cached or returned.
+  /// challenge bodies so drifted-DNS / WAF blocks are never cached.
   static bool isBlockedResponse({int? statusCode, String? body}) {
     if (statusCode == null || statusCode < 200 || statusCode >= 400) {
       return true;
@@ -539,6 +539,16 @@ class DohResolver {
           sourceAddress: cachedProfile.sourceAddress,
           receiveTimeout: receiveTimeout,
         );
+      } on DohRouteNotFoundException {
+        rethrow;
+      } on _DohBlockedException catch (e) {
+        // Cached profile already verified the host IP works; a 404/410 sub-route
+        // is a genuine route miss, not WAF blocking — keep the working profile.
+        if (e.statusCode == 404 || e.statusCode == 410) {
+          throw DohRouteNotFoundException(statusCode: e.statusCode, url: e.url);
+        }
+        _workingProfiles.remove(hostKey);
+        _advanceCursor(hostKey);
       } catch (_) {
         _workingProfiles.remove(hostKey);
         _advanceCursor(hostKey);
@@ -556,7 +566,15 @@ class DohResolver {
           headers: callerHeaders,
           receiveTimeout: receiveTimeout,
         );
+      } on DohRouteNotFoundException {
+        rethrow;
       } on _DohBlockedException catch (e) {
+        // Raw IP hosts cannot suffer DNS drift, and un-hijacked HTTPS sites
+        // that return 404/410 via TLS are genuine route misses.
+        if ((e.statusCode == 404 || e.statusCode == 410) &&
+            (isPublicIpv4(uri.host) || uri.scheme.toLowerCase() == 'https')) {
+          throw DohRouteNotFoundException(statusCode: e.statusCode, url: e.url);
+        }
         directError = e;
         final callerUa = (callerHeaders['User-Agent'] ?? '').trim();
         if (callerUa != compatUserAgent) {
@@ -570,6 +588,8 @@ class DohResolver {
               },
               receiveTimeout: receiveTimeout,
             );
+          } on DohRouteNotFoundException {
+            rethrow;
           } catch (e2) {
             directError = e2;
           }
@@ -577,6 +597,12 @@ class DohResolver {
       } catch (e) {
         directError = e;
       }
+    }
+
+    // Plain-HTTP direct-IP / Darwin IP_BOUND_IF fallback cannot negotiate TLS SNI
+    // when an un-hijacked HTTPS origin already failed TLS handshake directly.
+    if (uri.scheme.toLowerCase() == 'https' && !hijacked) {
+      if (directError != null) throw directError;
     }
 
     // 3. DoH IP resolution + Layer 2 (sourceAddress) + Layer 3 (Darwin IP_BOUND_IF).
@@ -631,6 +657,8 @@ class DohResolver {
               expiresAt: _clock().add(cacheTtl),
             );
             return res;
+          } on DohRouteNotFoundException {
+            rethrow;
           } catch (e) {
             lastError = e;
             // If sourceAddress socket bind itself failed, fall through to unbound try.
@@ -652,6 +680,8 @@ class DohResolver {
             expiresAt: _clock().add(cacheTtl),
           );
           return res;
+        } on DohRouteNotFoundException {
+          rethrow;
         } catch (e) {
           lastError = e;
           if (e is! _DohBlockedException) break;
@@ -660,14 +690,11 @@ class DohResolver {
       _advanceCursor(hostKey);
     }
 
-    // Layer 3 pass (Darwin iOS/macOS only): kernel-level IP_BOUND_IF = 25.
-    if (_darwinBoundFetch != null) {
-      final ifaceNames = <String>{
-        for (final p in physicalIfaces) p.name,
-        'en0',
-        'pdp_ip0',
-        'en1',
-      }.toList();
+    // Layer 3 pass (Darwin iOS/macOS HTTP only): kernel-level IP_BOUND_IF = 25.
+    if (_darwinBoundFetch != null && uri.scheme.toLowerCase() != 'https') {
+      final ifaceNames = physicalIfaces.isNotEmpty
+          ? <String>{for (final p in physicalIfaces) p.name}.toList()
+          : const <String>['en0'];
 
       for (final ifaceName in ifaceNames) {
         for (var i = 0; i < limit; i++) {
@@ -691,6 +718,8 @@ class DohResolver {
                 expiresAt: _clock().add(cacheTtl),
               );
               return res;
+            } on DohRouteNotFoundException {
+              rethrow;
             } catch (e) {
               lastError = e;
               if (e is! _DohBlockedException) break;
@@ -916,6 +945,16 @@ class DohResolver {
     final ct = resp.headers.value(HttpHeaders.contentTypeHeader) ?? '';
     return (data: data, contentType: ct, statusCode: code);
   }
+}
+
+class DohRouteNotFoundException implements Exception {
+  const DohRouteNotFoundException({required this.statusCode, required this.url});
+
+  final int statusCode;
+  final String url;
+
+  @override
+  String toString() => 'Route not found HTTP $statusCode at $url';
 }
 
 class _DohBlockedException implements Exception {
