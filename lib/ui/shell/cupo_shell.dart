@@ -99,6 +99,8 @@ class _CupoShellState extends State<CupoShell> {
   final FocusNode _siteSwitchNode =
       FocusNode(debugLabel: 'CupoRailSiteSwitch');
 
+  final GlobalKey<BrowsePageState> _browsePageKey =
+      GlobalKey<BrowsePageState>();
   int _selectedIndex = 0;
   int? _searchReturnTab;
   bool _railHovered = false;
@@ -473,6 +475,12 @@ class _CupoShellState extends State<CupoShell> {
       return;
     }
 
+    // Layer 1.5: In BrowsePage with filter drawer open, Back closes drawer & focuses poster #1.
+    if (_selectedIndex == 1 &&
+        (_browsePageKey.currentState?.handleBackPressed() ?? false)) {
+      return;
+    }
+
     // Layer 2: Douban-triggered SearchPage returns to its origin tab (Home/Browse).
     if (_selectedIndex == 2 && _searchReturnTab != null) {
       final targetTab = _searchReturnTab!;
@@ -771,6 +779,7 @@ class _CupoShellState extends State<CupoShell> {
         onGoSettings: () => _selectTab(5, closeRail: true, focusContent: true),
       ),
       BrowsePage(
+        key: _browsePageKey,
         sourceManager: widget.sourceManager,
         onOpenDetail: _openDetail,
       ),

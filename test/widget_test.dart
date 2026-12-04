@@ -1102,6 +1102,44 @@ void main() {
     expect(Focus.of(tester.element(find.byType(PosterCard).first)).hasFocus, isTrue);
     expect(tester.takeException(), isNull);
   });
+
+  testWidgets('CupoShell Android Back closes Browse filter drawer & stays on Browse',
+      (WidgetTester tester) async {
+    final env = await _createSeededTvEnv(tester);
+    addTearDown(() => env.tempDir.deleteSync(recursive: true));
+
+    tester.view.physicalSize = const Size(1280, 720);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    await tester.pumpWidget(CupoXApp(sourceManager: env.manager));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowLeft);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 260));
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 160));
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 260));
+    expect(tester.widget<IndexedStack>(find.byType(IndexedStack)).index, 1);
+
+    await tester.tap(find.byKey(const ValueKey('browse_filter_toggle')));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 60));
+    expect(find.byKey(const ValueKey('browse_filter_drawer')), findsOneWidget);
+
+    await tester.binding.handlePopRoute();
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 60));
+    expect(find.byKey(const ValueKey('browse_filter_drawer')), findsNothing);
+    expect(tester.widget<IndexedStack>(find.byType(IndexedStack)).index, 1);
+    expect(tester.takeException(), isNull);
+  });
 }
 
 class _MockPagedBrowseCmsEngine extends CmsSourceEngine {

@@ -239,8 +239,7 @@ class BrowsePageState extends State<BrowsePage> {
       return KeyEventResult.handled;
     }
     if (key == LogicalKeyboardKey.escape ||
-        key == LogicalKeyboardKey.browserBack ||
-        key == LogicalKeyboardKey.goBack) {
+        key == LogicalKeyboardKey.browserBack) {
       _closeFilterAndFocusPoster();
       return KeyEventResult.handled;
     }
@@ -277,8 +276,7 @@ class BrowsePageState extends State<BrowsePage> {
       return KeyEventResult.handled;
     }
     if (key == LogicalKeyboardKey.escape ||
-        key == LogicalKeyboardKey.browserBack ||
-        key == LogicalKeyboardKey.goBack) {
+        key == LogicalKeyboardKey.browserBack) {
       _closeFilterAndFocusPoster();
       return KeyEventResult.handled;
     }
@@ -680,7 +678,7 @@ class BrowsePageState extends State<BrowsePage> {
                                 child: SingleChildScrollView(
                                   scrollDirection: Axis.horizontal,
                                   padding:
-                                      const EdgeInsets.symmetric(vertical: 4),
+                                      const EdgeInsets.fromLTRB(4, 4, 8, 4),
                                   child: Row(
                                     children: [
                                       for (var i = 0;
