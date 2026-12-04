@@ -21,6 +21,7 @@ class HomePage extends StatefulWidget {
     required this.onPlayItem,
     required this.onResumeHistory,
     required this.onGoSettings,
+    this.scrollController,
   });
 
   final SourceManager sourceManager;
@@ -28,12 +29,15 @@ class HomePage extends StatefulWidget {
   final ValueChanged<VodItem> onPlayItem;
   final ValueChanged<WatchHistoryItem> onResumeHistory;
   final VoidCallback onGoSettings;
+  final ScrollController? scrollController;
 
   @override
   State<HomePage> createState() => _HomePageState();
 }
 
 class _HomePageState extends State<HomePage> {
+  late final ScrollController _scrollController;
+  late final bool _ownsScrollController;
   VodItem? _featuredItem;
   MediaMeta? _featuredMeta;
   String _lastMetaKey = '';
@@ -41,6 +45,8 @@ class _HomePageState extends State<HomePage> {
   @override
   void initState() {
     super.initState();
+    _ownsScrollController = widget.scrollController == null;
+    _scrollController = widget.scrollController ?? ScrollController();
     widget.sourceManager.addListener(_onManagerChanged);
     _syncDefaultFeatured();
   }
@@ -48,6 +54,9 @@ class _HomePageState extends State<HomePage> {
   @override
   void dispose() {
     widget.sourceManager.removeListener(_onManagerChanged);
+    if (_ownsScrollController) {
+      _scrollController.dispose();
+    }
     super.dispose();
   }
 
@@ -115,6 +124,8 @@ class _HomePageState extends State<HomePage> {
       backgroundColor: CupoColors.surface,
       onRefresh: () => manager.loadHome(forceRefresh: true),
       child: CustomScrollView(
+        key: const PageStorageKey('cupo_home_scroll'),
+        controller: _scrollController,
         slivers: [
           if (heroItem != null)
             SliverToBoxAdapter(

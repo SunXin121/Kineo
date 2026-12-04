@@ -113,6 +113,7 @@ class _CupoShellState extends State<CupoShell> {
   int _railOpenedFromTab = 0;
   bool _backHandledThisFrame = false;
   bool _exitArmed = false;
+  bool _initialContentFocused = false;
 
   bool get _railExpanded => _railHovered || _railFocused;
   bool get _railFocusable => _railFocused || _railHovered;
@@ -125,6 +126,7 @@ class _CupoShellState extends State<CupoShell> {
   @override
   void initState() {
     super.initState();
+    CupoFocusNavigationTracker.ensureInitialized();
     _syncRailFocusLock();
     widget.sourceManager.addListener(_onManagerChanged);
     WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -162,10 +164,10 @@ class _CupoShellState extends State<CupoShell> {
     if (!mounted) return;
     setState(() {});
     // During cold boot, HomePage initially renders only a loading spinner while
-    // loadHome() fetches Douban / site posters. Once real content mounts, pull
-    // initial focus onto the first content CTA automatically so the focus ring
-    // is visible immediately and the very first D-Pad key navigates cleanly.
-    if (!_railFocused) {
+    // loadHome() fetches Douban / site posters. Pull initial focus onto the
+    // first content CTA only once on boot; never re-pull focus later while the
+    // user is scrolled down browsing pages.
+    if (!_railFocused && !_initialContentFocused) {
       final primary = FocusManager.instance.primaryFocus;
       if (primary == null ||
           primary == _contentScopeNode ||
@@ -224,6 +226,7 @@ class _CupoShellState extends State<CupoShell> {
         final ordered = ReadingOrderTraversalPolicy()
             .sortDescendants(candidates, _contentScopeNode);
         if (ordered.isNotEmpty) {
+          _initialContentFocused = true;
           ordered.first.requestFocus();
           return;
         }
@@ -873,7 +876,9 @@ class _CupoShellState extends State<CupoShell> {
                 });
                 if (!_railFocused && _railScopeNode.hasFocus) {
                   _railScopeNode.unfocus();
-                  _focusContentFirst();
+                  if (CupoFocusNavigationTracker.isRecentDirectionalNavigation) {
+                    _focusContentFirst();
+                  }
                 }
               },
               child: FocusScope(

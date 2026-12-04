@@ -21,18 +21,22 @@ class SearchPage extends StatefulWidget {
     required this.onOpenDetail,
     this.externalQuery,
     this.externalQueryNonce = 0,
+    this.scrollController,
   });
 
   final SourceManager sourceManager;
   final ValueChanged<VodItem> onOpenDetail;
   final String? externalQuery;
   final int externalQueryNonce;
+  final ScrollController? scrollController;
 
   @override
   State<SearchPage> createState() => _SearchPageState();
 }
 
 class _SearchPageState extends State<SearchPage> {
+  late final ScrollController _scrollController;
+  late final bool _ownsScrollController;
   final TextEditingController _controller = TextEditingController();
   final FocusNode _firstResultFocusNode =
       FocusNode(debugLabel: 'SearchFirstResult');
@@ -52,6 +56,8 @@ class _SearchPageState extends State<SearchPage> {
   @override
   void initState() {
     super.initState();
+    _ownsScrollController = widget.scrollController == null;
+    _scrollController = widget.scrollController ?? ScrollController();
     if (widget.externalQuery != null &&
         widget.externalQuery!.trim().isNotEmpty) {
       _controller.text = widget.externalQuery!.trim();
@@ -80,6 +86,9 @@ class _SearchPageState extends State<SearchPage> {
     _searchSub?.cancel();
     _firstResultFocusNode.dispose();
     _controller.dispose();
+    if (_ownsScrollController) {
+      _scrollController.dispose();
+    }
     super.dispose();
   }
 
@@ -252,6 +261,8 @@ class _SearchPageState extends State<SearchPage> {
     return Padding(
       padding: EdgeInsets.only(top: viewPadding.top),
       child: CustomScrollView(
+        key: const PageStorageKey('cupo_search_scroll'),
+        controller: _scrollController,
         physics: const AlwaysScrollableScrollPhysics(),
         slivers: [
           // Collapsible header: Search bar + Pinyin suggestions + History + Status

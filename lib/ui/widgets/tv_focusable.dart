@@ -12,6 +12,57 @@ bool isTvActivateKey(LogicalKeyboardKey key) =>
     key == LogicalKeyboardKey.space ||
     key == LogicalKeyboardKey.gameButtonA;
 
+/// Tracks recent real directional-key / D-Pad navigation so focus changes from
+/// window background->foreground switches, mouse exits, or Sliver recycling
+/// never trigger `Scrollable.ensureVisible` or `autoSelectOnFocus` jumps.
+abstract final class CupoFocusNavigationTracker {
+  static const Duration activeWindow = Duration(milliseconds: 350);
+
+  static bool _installed = false;
+  static DateTime? _lastDirectionalAt;
+
+  static bool _isDirectionalKey(LogicalKeyboardKey key) =>
+      key == LogicalKeyboardKey.arrowUp ||
+      key == LogicalKeyboardKey.arrowDown ||
+      key == LogicalKeyboardKey.arrowLeft ||
+      key == LogicalKeyboardKey.arrowRight ||
+      key == LogicalKeyboardKey.tab ||
+      key == LogicalKeyboardKey.pageUp ||
+      key == LogicalKeyboardKey.pageDown;
+
+  static void ensureInitialized() {
+    if (_installed) return;
+    _installed = true;
+    HardwareKeyboard.instance.addHandler(_handleHardwareKey);
+  }
+
+  static bool _handleHardwareKey(KeyEvent event) {
+    recordKeyEvent(event);
+    return false;
+  }
+
+  static void recordKeyEvent(KeyEvent event) {
+    if ((event is KeyDownEvent || event is KeyRepeatEvent) &&
+        _isDirectionalKey(event.logicalKey)) {
+      _lastDirectionalAt = DateTime.now();
+    }
+  }
+
+  static void markDirectionalNavigation() {
+    _lastDirectionalAt = DateTime.now();
+  }
+
+  static void reset() {
+    _lastDirectionalAt = null;
+  }
+
+  static bool get isRecentDirectionalNavigation {
+    final ts = _lastDirectionalAt;
+    if (ts == null) return false;
+    return DateTime.now().difference(ts) <= activeWindow;
+  }
+}
+
 /// Unified TV/Desktop/Mobile focusable pill with crisp white D-Pad focus rim
 /// and optional 120ms debounced focus-to-switch behavior (while keeping instant
 /// tap/click/confirm responsiveness across mouse, touch, and TV remote).
@@ -57,6 +108,12 @@ class _CupoFocusPillState extends State<CupoFocusPill> {
   bool _hovered = false;
 
   @override
+  void initState() {
+    super.initState();
+    CupoFocusNavigationTracker.ensureInitialized();
+  }
+
+  @override
   void dispose() {
     _autoSelectTimer?.cancel();
     super.dispose();
@@ -73,6 +130,12 @@ class _CupoFocusPillState extends State<CupoFocusPill> {
     }
     _autoSelectTimer?.cancel();
     if (!focused) return;
+
+    // Only real keyboard/D-Pad navigation may auto-scroll or auto-select.
+    // Window refocus, Sliver recycling, or mouse movement must preserve scroll.
+    if (!CupoFocusNavigationTracker.isRecentDirectionalNavigation) {
+      return;
+    }
 
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted || !_focused) return;
@@ -112,6 +175,7 @@ class _CupoFocusPillState extends State<CupoFocusPill> {
       focusNode: widget.focusNode,
       onFocusChange: _handleFocusChange,
       onKeyEvent: (_, event) {
+        CupoFocusNavigationTracker.recordKeyEvent(event);
         if (event is KeyDownEvent && isTvActivateKey(event.logicalKey)) {
           _activateNow();
           return KeyEventResult.handled;
@@ -225,6 +289,12 @@ class _CupoFocusableBoxState extends State<CupoFocusableBox> {
   bool _hovered = false;
 
   @override
+  void initState() {
+    super.initState();
+    CupoFocusNavigationTracker.ensureInitialized();
+  }
+
+  @override
   Widget build(BuildContext context) {
     return Focus(
       focusNode: widget.focusNode,
@@ -233,7 +303,9 @@ class _CupoFocusableBoxState extends State<CupoFocusableBox> {
       skipTraversal: widget.skipTraversal,
       onFocusChange: (focused) {
         if (_focused != focused) setState(() => _focused = focused);
-        if (focused && widget.ensureVisibleOnFocus) {
+        if (focused &&
+            widget.ensureVisibleOnFocus &&
+            CupoFocusNavigationTracker.isRecentDirectionalNavigation) {
           WidgetsBinding.instance.addPostFrameCallback((_) {
             if (!mounted || !_focused) return;
             if (Scrollable.maybeOf(context) != null) {
@@ -249,6 +321,7 @@ class _CupoFocusableBoxState extends State<CupoFocusableBox> {
         widget.onFocusChange?.call(focused);
       },
       onKeyEvent: (_, event) {
+        CupoFocusNavigationTracker.recordKeyEvent(event);
         if (event is KeyDownEvent &&
             widget.onTap != null &&
             isTvActivateKey(event.logicalKey)) {
@@ -313,6 +386,7 @@ class _CupoTvTextFieldState extends State<CupoTvTextField> {
   @override
   void initState() {
     super.initState();
+    CupoFocusNavigationTracker.ensureInitialized();
     _inputFocus.addListener(_onInputFocusChanged);
   }
 
@@ -360,7 +434,7 @@ class _CupoTvTextFieldState extends State<CupoTvTextField> {
       skipTraversal: _editing,
       onFocusChange: (focused) {
         if (_outerFocused != focused) setState(() => _outerFocused = focused);
-        if (focused) {
+        if (focused && CupoFocusNavigationTracker.isRecentDirectionalNavigation) {
           WidgetsBinding.instance.addPostFrameCallback((_) {
             if (!mounted || !_outerFocused) return;
             if (Scrollable.maybeOf(context) != null) {
@@ -375,6 +449,7 @@ class _CupoTvTextFieldState extends State<CupoTvTextField> {
         }
       },
       onKeyEvent: (_, event) {
+        CupoFocusNavigationTracker.recordKeyEvent(event);
         if (event is KeyDownEvent &&
             !_editing &&
             isTvActivateKey(event.logicalKey)) {

@@ -13,6 +13,7 @@ import 'package:cupo_x/core/utils/http_client.dart';
 import 'package:cupo_x/core/utils/title_cleaner.dart';
 import 'package:cupo_x/main.dart';
 import 'package:cupo_x/ui/pages/browse_page.dart';
+import 'package:cupo_x/ui/pages/home_page.dart';
 import 'package:cupo_x/ui/pages/search_page.dart';
 import 'package:cupo_x/ui/shell/cupo_shell.dart';
 import 'package:cupo_x/ui/theme/cupo_theme.dart';
@@ -150,7 +151,7 @@ void main() {
     expect(find.text('TV / 快捷操作'), findsOneWidget);
     expect(find.text('站源与订阅'), findsOneWidget);
     expect(find.text('夸克 / UC 4K 原画绑定'), findsOneWidget);
-    expect(find.text('CupO-X v1.0.11 · 跨平台原生 4K 影院'), findsOneWidget);
+    expect(find.text('CupO-X v1.0.12 · 跨平台原生 4K 影院'), findsOneWidget);
   });
 
   testWidgets('CupoXApp renders mobile bottom bar on narrow screen',
@@ -772,6 +773,191 @@ void main() {
     expect(find.byKey(const ValueKey('search_site_all')), findsOneWidget);
     expect(tester.takeException(), isNull);
   });
+
+  testWidgets('Desktop background/foreground & mouse exit preserve scroll offset while real arrow keys still trigger ensureVisible & autoSelect',
+      (WidgetTester tester) async {
+    tester.view.physicalSize = const Size(1280, 800);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    CupoFocusNavigationTracker.reset();
+
+    SharedPreferences.setMockInitialValues({});
+    final tempDir = Directory.systemTemp.createTempSync('cupox_scroll_keep_');
+    addTearDown(() => tempDir.deleteSync(recursive: true));
+
+    final setup = await tester.runAsync(() async {
+      final storage = StorageService(supportDirectory: tempDir);
+      await storage.init();
+      await storage.saveSites([
+        const SiteConfig(
+          key: 'browse_demo',
+          name: '片库测试站',
+          type: SiteType.cmsJson,
+          apiUrl: 'https://browse.example.com/api.php/provide/vod/',
+        ),
+      ]);
+      final manager = SourceManager(
+        storage: storage,
+        cmsEngine: _MockPagedBrowseCmsEngine(),
+      );
+      await manager.init();
+      await manager.setActiveSite('browse_demo', refreshHome: true);
+      return manager;
+    });
+    final manager = setup!;
+
+    final browseCtrl = ScrollController();
+    addTearDown(browseCtrl.dispose);
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: CupoTheme.build(),
+        home: Scaffold(
+          body: BrowsePage(
+            sourceManager: manager,
+            scrollController: browseCtrl,
+            onOpenDetail: (_) {},
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 120));
+
+    // Verify category 1 is selected and scroll down 220px (enough that
+    // ensureVisible on top category pill would pull CustomScrollView back).
+    expect(manager.homeData.categories.length, greaterThanOrEqualTo(2));
+    browseCtrl.jumpTo(220);
+    await tester.pump();
+    expect(browseCtrl.offset, closeTo(220, 1.0));
+    final offsetBeforeBackground = browseCtrl.offset;
+
+    // 1. Simulate macOS window going background -> foreground + non-keyboard
+    // focus landing back onto top category 2 CupoFocusPill (without arrow keys).
+    CupoFocusNavigationTracker.reset();
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+    await tester.pump();
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await tester.pump();
+
+    final cat2Pill = find.byKey(const ValueKey('browse_cat_2'));
+    expect(cat2Pill, findsOneWidget);
+    final cat2Focus = Focus.of(
+      tester.element(find.descendant(of: cat2Pill, matching: find.byType(MouseRegion))),
+    );
+    cat2Focus.requestFocus();
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 220));
+
+    // Offset must NEVER snap back toward 0, and category must NOT switch to cat 2!
+    expect(browseCtrl.offset, closeTo(offsetBeforeBackground, 1.0));
+    expect(find.text('cat2-片0'), findsNothing);
+
+    // 2. Also scroll deep past 500px (650px): background -> foreground +
+    // SourceManager notifyListeners must keep offset > 500.
+    browseCtrl.jumpTo(650);
+    await tester.pump();
+    expect(browseCtrl.offset, greaterThan(500));
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+    await tester.pump();
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await tester.runAsync(() => manager.loadHome(forceRefresh: false));
+    await tester.pump(const Duration(milliseconds: 200));
+    expect(browseCtrl.offset, closeTo(650, 1.0));
+
+    // 3. Jump back to 220px and simulate REAL directional arrowRight key onto
+    // cat 2: ensureVisible + 120ms autoSelectOnFocus MUST engage & switch!
+    browseCtrl.jumpTo(220);
+    await tester.pump();
+    final cat2PillFresh = find.byKey(const ValueKey('browse_cat_2'));
+    final cat2FocusFresh = Focus.of(
+      tester.element(
+        find.descendant(of: cat2PillFresh, matching: find.byType(MouseRegion)),
+      ),
+    );
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
+    cat2FocusFresh.requestFocus();
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 160));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 200));
+    expect(find.text('cat2-片0'), findsWidgets);
+    expect(browseCtrl.offset, lessThan(220));
+
+    // 3. Also verify HomePage background/foreground + manager refresh keeps offset > 500.
+    CupoFocusNavigationTracker.reset();
+    final homeCtrl = ScrollController();
+    addTearDown(homeCtrl.dispose);
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: CupoTheme.build(),
+        home: Scaffold(
+          body: HomePage(
+            sourceManager: manager,
+            scrollController: homeCtrl,
+            onOpenDetail: (_) {},
+            onPlayItem: (_) {},
+            onResumeHistory: (_) {},
+            onGoSettings: () {},
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 120));
+    homeCtrl.jumpTo(600);
+    await tester.pump();
+    expect(homeCtrl.offset, greaterThan(500));
+
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await tester.runAsync(() => manager.loadHome(forceRefresh: false));
+    await tester.pump(const Duration(milliseconds: 200));
+    expect(homeCtrl.offset, greaterThan(500));
+    expect(tester.takeException(), isNull);
+  });
+}
+
+class _MockPagedBrowseCmsEngine extends CmsSourceEngine {
+  _MockPagedBrowseCmsEngine() : super(httpClient: HttpClient());
+
+  @override
+  Future<HomePageData> fetchHome(SiteConfig site) async {
+    return HomePageData(
+      categories: const [
+        VodCategory(typeId: '1', typeName: '电影'),
+        VodCategory(typeId: '2', typeName: '剧集'),
+      ],
+      items: List<VodItem>.generate(
+        30,
+        (i) => VodItem(
+          id: 'h_$i',
+          siteKey: site.key,
+          siteName: site.name,
+          title: 'home-片$i',
+        ),
+      ),
+    );
+  }
+
+  @override
+  Future<List<VodItem>> fetchCategory(
+    SiteConfig site,
+    String typeId, {
+    int page = 1,
+  }) async {
+    if (page > 1) return const [];
+    return List<VodItem>.generate(
+      36,
+      (i) => VodItem(
+        id: '${typeId}_$i',
+        siteKey: site.key,
+        siteName: site.name,
+        title: 'cat$typeId-片$i',
+      ),
+    );
+  }
 }
 
 class _MockManySearchCmsEngine extends CmsSourceEngine {

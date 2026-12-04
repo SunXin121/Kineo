@@ -79,6 +79,7 @@ class _SettingsPageState extends State<SettingsPage> {
       cur = cur.parent;
     }
     if (!insideSettings) return;
+    if (!CupoFocusNavigationTracker.isRecentDirectionalNavigation) return;
     final ctx = primary.context!;
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted || !ctx.mounted) return;
@@ -871,7 +872,7 @@ class _SettingsPageState extends State<SettingsPage> {
                         SizedBox(width: 12),
                         Expanded(
                           child: Text(
-                            'CupO-X v1.0.11 · 跨平台原生 4K 影院',
+                            'CupO-X v1.0.12 · 跨平台原生 4K 影院',
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
                             textAlign: TextAlign.end,

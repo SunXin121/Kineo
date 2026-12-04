@@ -17,17 +17,20 @@ class BrowsePage extends StatefulWidget {
     super.key,
     required this.sourceManager,
     required this.onOpenDetail,
+    this.scrollController,
   });
 
   final SourceManager sourceManager;
   final ValueChanged<VodItem> onOpenDetail;
+  final ScrollController? scrollController;
 
   @override
   State<BrowsePage> createState() => _BrowsePageState();
 }
 
 class _BrowsePageState extends State<BrowsePage> {
-  final ScrollController _scrollController = ScrollController();
+  late final ScrollController _scrollController;
+  late final bool _ownsScrollController;
 
   String _selectedTypeId = '';
   String _lastSiteKey = '';
@@ -45,6 +48,8 @@ class _BrowsePageState extends State<BrowsePage> {
   @override
   void initState() {
     super.initState();
+    _ownsScrollController = widget.scrollController == null;
+    _scrollController = widget.scrollController ?? ScrollController();
     widget.sourceManager.addListener(_onManagerChanged);
     _scrollController.addListener(_onScroll);
     _syncSiteAndLoad();
@@ -53,7 +58,10 @@ class _BrowsePageState extends State<BrowsePage> {
   @override
   void dispose() {
     widget.sourceManager.removeListener(_onManagerChanged);
-    _scrollController.dispose();
+    _scrollController.removeListener(_onScroll);
+    if (_ownsScrollController) {
+      _scrollController.dispose();
+    }
     super.dispose();
   }
 
@@ -184,6 +192,7 @@ class _BrowsePageState extends State<BrowsePage> {
         : 3;
 
     return CustomScrollView(
+      key: const PageStorageKey('cupo_browse_scroll'),
       controller: _scrollController,
       slivers: [
         SliverToBoxAdapter(
