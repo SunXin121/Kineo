@@ -194,6 +194,31 @@ class BaiduDriveEngine {
     return '';
   }
 
+  /// Retains only share-scoped anonymous session cookies (`BAIDUID`,
+  /// `BAIDUID_BFESS`, `BDCLND`, `PANPSC`, `csrfToken`) and strips logged-in
+  /// account credentials (`BDUSS`, `STOKEN`, etc.) so share APIs that return
+  /// `9019` under account risk control can retry cleanly as an anonymous guest.
+  static String stripAuthCookiesForShare(String cookie) {
+    const allowed = {
+      'baiduid',
+      'baiduid_bfess',
+      'bdclnd',
+      'panpsc',
+      'csrftoken',
+    };
+    final kept = <String>[];
+    for (final part in normalizeCookieInput(cookie).split(';')) {
+      final idx = part.indexOf('=');
+      if (idx <= 0) continue;
+      final k = part.substring(0, idx).trim();
+      final v = part.substring(idx + 1).trim();
+      if (allowed.contains(k.toLowerCase()) && v.isNotEmpty) {
+        kept.add('$k=$v');
+      }
+    }
+    return kept.join('; ');
+  }
+
   static Map<String, String> originalHeadersFor(
     String cookie, {
     String? userAgent,
@@ -726,9 +751,14 @@ class BaiduDriveEngine {
     String cookie,
     String shareId,
     String uk,
+    String bdstoken,
     List<BaiduShareFile> inlineFiles,
     List<String> subDirs,
-  })> _warmupSharePage(String surl, {String cookie = ''}) async {
+  })> _warmupSharePage(
+    String surl, {
+    String cookie = '',
+    bool preserveExistingAuthOnAnonFallback = true,
+  }) async {
     final clean = normalizeCookieInput(cookie);
     final canonicalSurl = canonicalSurlForUrl(surl);
     final shortSurl = shortSurlForApi(surl);
@@ -754,22 +784,29 @@ class BaiduDriveEngine {
     );
     var mergedCookie = page.cookie;
 
-    // If user cookies caused a redirect straight to `/login`, probe `/share/init`
-    // without stale auth so we still harvest `BAIDUID` / `BAIDUID_BFESS`.
-    if (page.body.isEmpty) {
-      final anonPage = await fetchSafe(
-        'https://pan.baidu.com/share/init?surl=$shortSurl',
-        '',
-      );
-      mergedCookie = HttpClient.mergeSetCookieHeaders(
-        anonPage.cookie
-            .split(';')
-            .map((e) => e.trim())
-            .where((e) => e.contains('='))
-            .toList(),
-        existingCookie: mergedCookie,
-      );
-      if (page.body.isEmpty) {
+    // If user cookies caused a redirect straight to `/login`, retry cleanly
+    // without account auth tokens (keeping `BAIDUID` + `BDCLND`) so we harvest
+    // `locals.mset` and share cookies without triggering login loops.
+    if (page.body.isEmpty ||
+        page.finalUrl.toLowerCase().contains('/login')) {
+      final anonSeed = stripAuthCookiesForShare(mergedCookie);
+      final target = _extractCookiePair(anonSeed, 'BDCLND').isNotEmpty
+          ? 'https://pan.baidu.com/s/$canonicalSurl'
+          : 'https://pan.baidu.com/share/init?surl=$shortSurl';
+      final anonPage = await fetchSafe(target, anonSeed);
+      if (preserveExistingAuthOnAnonFallback) {
+        mergedCookie = HttpClient.mergeSetCookieHeaders(
+          anonPage.cookie
+              .split(';')
+              .map((e) => e.trim())
+              .where((e) => e.contains('='))
+              .toList(),
+          existingCookie: mergedCookie,
+        );
+      } else {
+        mergedCookie = anonPage.cookie;
+      }
+      if (anonPage.body.isNotEmpty) {
         page = (
           cookie: mergedCookie,
           body: anonPage.body,
@@ -783,24 +820,33 @@ class BaiduDriveEngine {
       cookie: mergedCookie,
       shareId: parsed.shareId,
       uk: parsed.uk,
+      bdstoken: parsed.bdstoken,
       inlineFiles: parsed.files,
       subDirs: parsed.subDirs,
     );
   }
 
-  /// Extracts `shareid`, `uk`, video files, and subdirectory paths embedded in
-  /// Baidu share HTML (`locals.mset({...})` / `yunData.setData({...})`).
+  /// Extracts `shareid`, `uk`, `bdstoken`, video files, and subdirectory paths
+  /// embedded in Baidu share HTML (`locals.mset({...})` / `yunData.setData({...})`).
   static ({
     String shareId,
     String uk,
+    String bdstoken,
     List<BaiduShareFile> files,
     List<String> subDirs,
   }) parseInlineSharePageHtml(String html) {
     if (html.trim().isEmpty) {
-      return (shareId: '', uk: '', files: const [], subDirs: const []);
+      return (
+        shareId: '',
+        uk: '',
+        bdstoken: '',
+        files: const [],
+        subDirs: const [],
+      );
     }
     var shareId = '';
     var uk = '';
+    var bdstoken = '';
     final files = <BaiduShareFile>[];
     final subDirs = <String>[];
 
@@ -819,6 +865,9 @@ class BaiduDriveEngine {
             shareId = (decoded['shareid'] ?? decoded['share_id'] ?? '')
                 .toString()
                 .trim();
+          }
+          if (bdstoken.isEmpty) {
+            bdstoken = (decoded['bdstoken'] ?? '').toString().trim();
           }
           if (uk.isEmpty) {
             // In `locals.mset`, `uk` is the *logged-in viewer* (`loginstate == 1`),
@@ -875,7 +924,13 @@ class BaiduDriveEngine {
         }
       }
     }
-    return (shareId: shareId, uk: uk, files: files, subDirs: subDirs);
+    return (
+      shareId: shareId,
+      uk: uk,
+      bdstoken: bdstoken,
+      files: files,
+      subDirs: subDirs,
+    );
   }
 
   Future<({String cookie, String sekey})> _verifyShareSession({
@@ -960,24 +1015,83 @@ class BaiduDriveEngine {
     String surl, {
     String passcode = '',
     String cookie = '',
+    Future<void> Function(String updatedCookie)? onCookieUpdated,
   }) async {
     final canonicalSurl = canonicalSurlForUrl(surl);
     final shortSurl = shortSurlForApi(canonicalSurl);
-    final warmup = await _warmupSharePage(canonicalSurl, cookie: cookie);
+
+    // 1. Heal passport STOKEN -> pan.baidu.com STOKEN & resolve `bdstoken` up-front
+    //    so share-list requests carry valid pan-scoped credentials.
+    var activeCookie = normalizeCookieInput(cookie);
+    var bdstoken = '';
+    if (activeCookie.isNotEmpty && hasBduss(activeCookie)) {
+      final tokenState = await _fetchBdstokenAndCookie(activeCookie);
+      bdstoken = tokenState.bdstoken;
+      if (tokenState.cookie.isNotEmpty && tokenState.cookie != activeCookie) {
+        activeCookie = tokenState.cookie;
+        if (onCookieUpdated != null) {
+          await onCookieUpdated(activeCookie);
+        }
+      }
+    }
+
+    // 2. Warmup `/s/$surl` / `/share/init` for BAIDUID -> verify passcode ->
+    //    re-fetch `/s/$surl` WITH `BDCLND` so `locals.mset` renders full share metadata!
+    final preWarmup = await _warmupSharePage(canonicalSurl, cookie: activeCookie);
     final verified = await _verifyShareSession(
       surl: canonicalSurl,
       passcode: passcode,
-      cookie: warmup.cookie,
+      cookie: preWarmup.cookie,
     );
-    final shareCookie = verified.cookie;
+    var shareCookie = verified.cookie;
     final sekey = verified.sekey;
+
+    var warmup = preWarmup;
+    if (passcode.trim().isNotEmpty || preWarmup.inlineFiles.isEmpty) {
+      final postWarmup = await _warmupSharePage(
+        canonicalSurl,
+        cookie: shareCookie,
+      );
+      warmup = postWarmup;
+      shareCookie = postWarmup.cookie;
+      if (bdstoken.isEmpty && postWarmup.bdstoken.isNotEmpty) {
+        bdstoken = postWarmup.bdstoken;
+      }
+    }
 
     final videos = <BaiduShareFile>[];
     final visitedDirs = <String>{};
     var shareId = warmup.shareId;
     var uk = warmup.uk;
+    var inlineFallbackFiles = warmup.inlineFiles;
+    var inlineFallbackDirs = warmup.subDirs;
+    var useAnonCookie = false;
+    var anonShareCookie = stripAuthCookiesForShare(shareCookie);
     int? rootListErrno;
     String rootListErrMsg = '';
+
+    Future<void> refreshAnonInlineShare() async {
+      final anonWarm = await _warmupSharePage(
+        canonicalSurl,
+        cookie: anonShareCookie,
+        preserveExistingAuthOnAnonFallback: false,
+      );
+      if (anonWarm.cookie.isNotEmpty) {
+        anonShareCookie = anonWarm.cookie;
+      }
+      if (shareId.isEmpty && anonWarm.shareId.isNotEmpty) {
+        shareId = anonWarm.shareId;
+      }
+      if (uk.isEmpty && anonWarm.uk.isNotEmpty) {
+        uk = anonWarm.uk;
+      }
+      if (inlineFallbackFiles.isEmpty && anonWarm.inlineFiles.isNotEmpty) {
+        inlineFallbackFiles = anonWarm.inlineFiles;
+      }
+      if (inlineFallbackDirs.isEmpty && anonWarm.subDirs.isNotEmpty) {
+        inlineFallbackDirs = anonWarm.subDirs;
+      }
+    }
 
     late Future<void> Function(
       String dirPath, {
@@ -985,13 +1099,16 @@ class BaiduDriveEngine {
       int depth,
     }) walkDir;
 
-    Future<({bool ok, int itemCount})> fetchViaEndpoint({
+    Future<({bool ok, int errno, String errMsg, int itemCount})>
+        fetchViaEndpoint({
       required bool useWxList,
       required String dirPath,
       required bool isRoot,
       required int page,
       required int num,
+      required bool anonymousMode,
     }) async {
+      final cookieToUse = anonymousMode ? anonShareCookie : shareCookie;
       final url = useWxList
           ? 'https://pan.baidu.com/share/wxlist'
           : 'https://pan.baidu.com/share/list';
@@ -1019,6 +1136,7 @@ class BaiduDriveEngine {
               if (shareId.isNotEmpty) 'shareid': shareId,
               if (uk.isNotEmpty) 'uk': uk,
               if (sekey.isNotEmpty) 'sekey': sekey,
+              if (!anonymousMode && bdstoken.isNotEmpty) 'bdstoken': bdstoken,
               'page': '$page',
               'num': '$num',
               'order': 'name',
@@ -1036,22 +1154,22 @@ class BaiduDriveEngine {
           'Referer': useWxList
               ? 'https://pan.baidu.com/'
               : 'https://pan.baidu.com/s/$canonicalSurl',
-          if (shareCookie.isNotEmpty) 'Cookie': shareCookie,
+          'X-Requested-With': 'XMLHttpRequest',
+          if (cookieToUse.isNotEmpty) 'Cookie': cookieToUse,
         },
       );
-      if (json is! Map) return (ok: false, itemCount: 0);
+      if (json is! Map) {
+        return (ok: false, errno: -1, errMsg: '', itemCount: 0);
+      }
       final payload =
           (useWxList && json['data'] is Map) ? json['data'] as Map : json;
       final errno = _toInt(payload['errno'] ?? json['errno'], fallback: -1);
       if (errno != 0) {
-        if (isRoot && page == 1) {
-          rootListErrno = errno;
-          rootListErrMsg =
-              (payload['show_msg'] ?? json['show_msg'] ?? payload['errmsg'] ?? '')
-                  .toString()
-                  .trim();
-        }
-        return (ok: false, itemCount: 0);
+        final msg =
+            (payload['show_msg'] ?? json['show_msg'] ?? payload['errmsg'] ?? '')
+                .toString()
+                .trim();
+        return (ok: false, errno: errno, errMsg: msg, itemCount: 0);
       }
 
       final apiShareId =
@@ -1066,7 +1184,9 @@ class BaiduDriveEngine {
       }
 
       final list = payload['list'];
-      if (list is! List || list.isEmpty) return (ok: true, itemCount: 0);
+      if (list is! List || list.isEmpty) {
+        return (ok: true, errno: 0, errMsg: '', itemCount: 0);
+      }
 
       final subDirs = <String>[];
       for (final raw in list) {
@@ -1097,7 +1217,7 @@ class BaiduDriveEngine {
         if (visitedDirs.length >= _maxVisitedDirs) break;
         await walkDir(subPath, isRoot: false, depth: 1);
       }
-      return (ok: true, itemCount: list.length);
+      return (ok: true, errno: 0, errMsg: '', itemCount: list.length);
     }
 
     walkDir = (
@@ -1112,7 +1232,7 @@ class BaiduDriveEngine {
       var page = 1;
       const num = 100;
       while (page <= 10) {
-        var step = (ok: false, itemCount: 0);
+        var step = (ok: false, errno: -1, errMsg: '', itemCount: 0);
         try {
           step = await fetchViaEndpoint(
             useWxList: false,
@@ -1120,20 +1240,76 @@ class BaiduDriveEngine {
             isRoot: isRoot,
             page: page,
             num: num,
+            anonymousMode: useAnonCookie,
           );
         } catch (_) {}
 
-        if (!step.ok) {
-          // Fallback cleanly to Baidu WeChat mini-app endpoint (`/share/wxlist`)
+        // On `9019` (need verify) or `-6`, immediately strip `BDUSS`/`STOKEN`
+        // into pure share-session cookies (`BAIDUID + BDCLND`) and retry!
+        if (!step.ok &&
+            !useAnonCookie &&
+            (step.errno == 9019 || step.errno == -6)) {
+          useAnonCookie = true;
+          await refreshAnonInlineShare();
           try {
             step = await fetchViaEndpoint(
+              useWxList: false,
+              dirPath: dirPath,
+              isRoot: isRoot,
+              page: page,
+              num: num,
+              anonymousMode: true,
+            );
+          } catch (_) {}
+        }
+
+        if (!step.ok) {
+          // Fallback cleanly to Baidu WeChat mini-app endpoint (`/share/wxlist`)
+          var wxStep = (ok: false, errno: -1, errMsg: '', itemCount: 0);
+          try {
+            wxStep = await fetchViaEndpoint(
               useWxList: true,
               dirPath: dirPath,
               isRoot: isRoot,
               page: page,
               num: num,
+              anonymousMode: useAnonCookie,
             );
           } catch (_) {}
+
+          if (!wxStep.ok &&
+              !useAnonCookie &&
+              (wxStep.errno == 9019 || wxStep.errno == -6)) {
+            useAnonCookie = true;
+            await refreshAnonInlineShare();
+            try {
+              wxStep = await fetchViaEndpoint(
+                useWxList: true,
+                dirPath: dirPath,
+                isRoot: isRoot,
+                page: page,
+                num: num,
+                anonymousMode: true,
+              );
+            } catch (_) {}
+          }
+
+          if (wxStep.ok) {
+            step = wxStep;
+          } else if (isRoot && page == 1 && rootListErrno == null) {
+            if (step.errno != -1) {
+              rootListErrno = step.errno;
+              rootListErrMsg = step.errMsg;
+            } else if (wxStep.errno != -1) {
+              rootListErrno = wxStep.errno;
+              rootListErrMsg = wxStep.errMsg;
+            }
+          }
+        }
+
+        if (!step.ok && isRoot && page == 1 && rootListErrno == null && step.errno != -1) {
+          rootListErrno = step.errno;
+          rootListErrMsg = step.errMsg;
         }
 
         if (!step.ok || step.itemCount < num) break;
@@ -1145,11 +1321,11 @@ class BaiduDriveEngine {
 
     // If web/wxlist endpoints returned nothing, fall back to HTML `locals.mset`
     // parsed during `/s/$surl` warmup and walk any inline subdirectories.
-    if (videos.isEmpty && warmup.inlineFiles.isNotEmpty) {
-      videos.addAll(warmup.inlineFiles);
+    if (videos.isEmpty && inlineFallbackFiles.isNotEmpty) {
+      videos.addAll(inlineFallbackFiles);
     }
-    if (videos.isEmpty && warmup.subDirs.isNotEmpty) {
-      for (final subPath in warmup.subDirs) {
+    if (videos.isEmpty && inlineFallbackDirs.isNotEmpty) {
+      for (final subPath in inlineFallbackDirs) {
         if (visitedDirs.length >= _maxVisitedDirs) break;
         await walkDir(subPath, isRoot: false, depth: 1);
       }
@@ -1159,8 +1335,10 @@ class BaiduDriveEngine {
       final errCode = rootListErrno!;
       final detail = switch (errCode) {
         -9 => '分享链接无效、已失效或提取码校验未通过 (errno=-9)',
+        -21 => '该百度分享链接已失效、违规或已被取消分享 (errno=-21)',
         -62 => '提取码错误，请核对后重试',
         116 || 117 || 118 => '该百度分享链接已失效或已取消分享',
+        9019 => '百度安全校验拦截，已尝试切换匿名凭据仍未通过 (errno=9019)',
         _ => rootListErrMsg.isNotEmpty
             ? '$rootListErrMsg (errno=$errCode)'
             : _mapBaiduErrno(errCode, fallback: '百度分享列表拉取失败 (errno=$errCode)'),
@@ -1171,12 +1349,13 @@ class BaiduDriveEngine {
     // Fallback metadata probe if `share_id`/`uk` were omitted on an edge share.
     if (shareId.isEmpty || uk.isEmpty) {
       try {
+        final infoCookie = useAnonCookie ? anonShareCookie : shareCookie;
         final info = await _http.getJson(
           'https://pan.baidu.com/api/shorturlinfo'
           '?shorturl=${Uri.encodeQueryComponent(canonicalSurl)}&root=1',
           headers: {
             'Referer': 'https://pan.baidu.com/s/$canonicalSurl',
-            if (shareCookie.isNotEmpty) 'Cookie': shareCookie,
+            if (infoCookie.isNotEmpty) 'Cookie': infoCookie,
           },
         );
         if (info is Map) {
@@ -1195,7 +1374,7 @@ class BaiduDriveEngine {
       shareId: shareId,
       uk: uk,
       files: videos,
-      shareCookie: shareCookie,
+      shareCookie: useAnonCookie ? anonShareCookie : shareCookie,
       sekey: sekey,
     );
   }
@@ -1995,10 +2174,12 @@ class BaiduDriveEngine {
     return switch (errno) {
       -6 => '百度网盘登录已失效，请重新扫码或更新 Cookie',
       -9 => '分享文件或目录不存在',
+      -21 => '该百度分享链接已失效、违规或已被取消分享',
       -62 => '分享提取码错误，请核对后重试',
       105 => '转存目录异常或空间不足，请清理 /CupO_Temp 后重试',
       111 => '百度访问令牌已过期，请刷新重试',
       116 || 117 || 118 => '该百度分享链接已失效或已取消分享',
+      9019 => '百度安全校验拦截，请刷新重试',
       12 => '批量转存或请求过于频繁，请稍后再试',
       _ => fallback,
     };

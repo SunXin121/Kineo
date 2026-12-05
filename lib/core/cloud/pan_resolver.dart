@@ -259,6 +259,7 @@ class PanResolver {
         parsed.pwdId,
         passcode: parsed.passcode,
         cookie: storage.baiduCookie,
+        onCookieUpdated: (updated) => storage.setBaiduCookie(updated),
       );
       if (res.files.isEmpty) return [shareEpisode];
       final metaToken = '${res.shareId}|${res.uk}|${res.sekey}';

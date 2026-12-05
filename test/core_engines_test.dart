@@ -4019,6 +4019,198 @@ https://cdn.example.invalid/ad/preroll.ts
           expect(proxy.peakBufferedBytes, lessThanOrEqualTo(proxy.maxMemoryBytes));
         }, _DirectLoopbackHttpOverrides());
       });
+
+      test('BaiduDriveEngine listShareVideos heals STOKEN, re-warms /s/ with BDCLND & strips BDUSS on 9019', () async {
+        expect(
+          BaiduDriveEngine.stripAuthCookiesForShare(
+            'BAIDUID=b1; BDUSS=secret; STOKEN=s1; BDCLND=bd1; BAIDUID_BFESS=bf1; PASSID=p1',
+          ),
+          'BAIDUID=b1; BDCLND=bd1; BAIDUID_BFESS=bf1',
+        );
+
+        var stokenHealed = false;
+        var sawPostVerifyGetSWithBdclnd = false;
+        var rootTriedWithAuth9019 = false;
+        var subdirUsedAnon = false;
+
+        final dio = Dio()
+          ..httpClientAdapter = _MockDohAdapter((options) async {
+            final u = options.uri.toString();
+            final reqCookie = (options.headers['Cookie'] ?? '').toString();
+
+            if (u.contains('api/gettemplatevariable')) {
+              if (!stokenHealed || !reqCookie.contains('STOKEN=PAN_HEALED_OK')) {
+                return ResponseBody.fromString(jsonEncode({'errno': -6}), 200);
+              }
+              return ResponseBody.fromString(
+                jsonEncode({
+                  'errno': 0,
+                  'result': {'bdstoken': 'healed_bdstoken_123'},
+                }),
+                200,
+              );
+            }
+            if (u.contains('passport.baidu.com/v3/login/api/auth')) {
+              return ResponseBody.fromString(
+                '',
+                302,
+                headers: {
+                  'location': ['https://pan.baidu.com/disk/home?stoken=ok'],
+                },
+              );
+            }
+            if (u.contains('pan.baidu.com/disk/home')) {
+              stokenHealed = true;
+              return ResponseBody.fromString(
+                '<html></html>',
+                200,
+                headers: {
+                  'set-cookie': ['STOKEN=PAN_HEALED_OK; Path=/; Domain=.pan.baidu.com'],
+                },
+              );
+            }
+            if (u.contains('pan.baidu.com/s/1Risk9019')) {
+              if (reqCookie.contains('BDCLND=rand_ok_9019')) {
+                sawPostVerifyGetSWithBdclnd = true;
+                return ResponseBody.fromString(
+                  '<script>locals.mset({"shareid":"334455","share_uk":"778899","bdstoken":"html_bds"});</script>',
+                  200,
+                );
+              }
+              return ResponseBody.fromString(
+                '',
+                302,
+                headers: {
+                  'location': ['/share/init?surl=Risk9019'],
+                  'set-cookie': ['BAIDUID=BID_9019:FG=1; Path=/'],
+                },
+              );
+            }
+            if (u.contains('pan.baidu.com/share/init')) {
+              return ResponseBody.fromString(
+                '<html></html>',
+                200,
+                headers: {
+                  'set-cookie': ['BAIDUID_BFESS=BF_9019; Path=/'],
+                },
+              );
+            }
+            if (u.contains('pan.baidu.com/share/verify')) {
+              return ResponseBody.fromString(
+                jsonEncode({'errno': 0, 'randsk': 'rand_ok_9019'}),
+                200,
+              );
+            }
+            if (u.contains('pan.baidu.com/share/list')) {
+              expect(options.headers['X-Requested-With'], 'XMLHttpRequest');
+              // Any request carrying BDUSS hits Baidu risk-control 9019!
+              if (reqCookie.contains('BDUSS=')) {
+                rootTriedWithAuth9019 = true;
+                return ResponseBody.fromString(
+                  jsonEncode({'errno': 9019, 'errmsg': 'need verify'}),
+                  200,
+                );
+              }
+              // Pure anonymous share cookie (BAIDUID + BDCLND, zero BDUSS/STOKEN) succeeds!
+              expect(reqCookie, contains('BDCLND=rand_ok_9019'));
+              expect(reqCookie, isNot(contains('STOKEN=')));
+              if (options.uri.queryParameters['root'] == '1') {
+                return ResponseBody.fromString(
+                  jsonEncode({
+                    'errno': 0,
+                    'share_id': 334455,
+                    'uk': 778899,
+                    'list': [
+                      {
+                        'fs_id': 10,
+                        'isdir': 1,
+                        'server_filename': '正片',
+                        'path': '/正片',
+                      },
+                    ],
+                  }),
+                  200,
+                );
+              }
+              subdirUsedAnon = !reqCookie.contains('BDUSS=');
+              return ResponseBody.fromString(
+                jsonEncode({
+                  'errno': 0,
+                  'list': [
+                    {
+                      'fs_id': 2026,
+                      'isdir': 0,
+                      'server_filename': 'RiskBypassed.4K.mkv',
+                      'path': '/正片/RiskBypassed.4K.mkv',
+                      'size': 3000000000,
+                    },
+                  ],
+                }),
+                200,
+              );
+            }
+            return ResponseBody.fromString(jsonEncode({'errno': 0}), 200);
+          });
+
+        SharedPreferences.setMockInitialValues({});
+        final tempDir = Directory.systemTemp.createTempSync('cupox_bd_9019_');
+        addTearDown(() => tempDir.deleteSync(recursive: true));
+        final storage = StorageService(supportDirectory: tempDir);
+        await storage.init();
+        await storage.setBaiduCookie('BDUSS=my_bduss; STOKEN=PASSPORT_OLD');
+
+        final resolver = PanResolver(
+          storage: storage,
+          baiduDrive: BaiduDriveEngine(httpClient: cupo_http.HttpClient(dio: dio)),
+        );
+        final expanded = await resolver.expandShareEpisodes(
+          const PlayEpisode(
+            name: '百度资源',
+            url: 'https://pan.baidu.com/s/1Risk9019',
+            passcode: '6688',
+            panProvider: 'baidu',
+          ),
+        );
+
+        expect(stokenHealed, isTrue);
+        expect(storage.baiduCookie, contains('STOKEN=PAN_HEALED_OK'));
+        expect(sawPostVerifyGetSWithBdclnd, isTrue);
+        expect(rootTriedWithAuth9019, isTrue);
+        expect(subdirUsedAnon, isTrue);
+        expect(expanded.single.panFileName, 'RiskBypassed.4K.mkv');
+        expect(expanded.single.panFileToken, isNot(contains('BDUSS=')));
+
+        // Also ensure `/share/wxlist` 9019 never masks a primary `/share/list` `-21` error!
+        final cancelledDio = Dio()
+          ..httpClientAdapter = _MockDohAdapter((options) async {
+            final u = options.uri.toString();
+            if (u.contains('pan.baidu.com/s/') || u.contains('share/init')) {
+              return ResponseBody.fromString('<html></html>', 200);
+            }
+            if (u.contains('pan.baidu.com/share/list')) {
+              return ResponseBody.fromString(jsonEncode({'errno': -21}), 200);
+            }
+            if (u.contains('pan.baidu.com/share/wxlist')) {
+              return ResponseBody.fromString(
+                jsonEncode({'errno': 9019, 'errmsg': 'need verify'}),
+                200,
+              );
+            }
+            return ResponseBody.fromString(jsonEncode({'errno': 0}), 200);
+          });
+        final cancelledEngine =
+            BaiduDriveEngine(httpClient: cupo_http.HttpClient(dio: cancelledDio));
+        expect(
+          () => cancelledEngine.listShareVideos('1Cancelled21'),
+          throwsA(
+            isA<BaiduDriveException>().having(
+              (e) => e.message,
+              'message',
+              allOf(contains('-21'), isNot(contains('9019'))),
+            ),
+          ),
+        );
+      });
     });
   });
 }
