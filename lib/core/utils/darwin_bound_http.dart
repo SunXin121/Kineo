@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:ffi' as ffi;
 import 'dart:io';
@@ -40,6 +41,8 @@ typedef _WriteDart = int Function(int, ffi.Pointer<ffi.Uint8>, int);
 typedef _ReadC = ffi.IntPtr Function(
     ffi.Int32, ffi.Pointer<ffi.Uint8>, ffi.IntPtr);
 typedef _ReadDart = int Function(int, ffi.Pointer<ffi.Uint8>, int);
+typedef _ShutdownC = ffi.Int32 Function(ffi.Int32, ffi.Int32);
+typedef _ShutdownDart = int Function(int, int);
 typedef _CloseC = ffi.Int32 Function(ffi.Int32);
 typedef _CloseDart = int Function(int);
 typedef _CallocC = ffi.Pointer<ffi.Void> Function(ffi.IntPtr, ffi.IntPtr);
@@ -82,8 +85,8 @@ abstract final class DarwinBoundHttp {
   static const int _pollHup = 0x0010;
   static const int _pollNval = 0x0020;
 
-  /// Executes a single HTTP/1.1 request over a Darwin socket bound strictly to
-  /// [interfaceName] (`en0`, `pdp_ip0`, etc.) in a worker isolate.
+  /// Executes a single HTTP/1.1 or HTTPS (TLS 1.3 with real SNI) request over
+  /// a Darwin socket bound strictly to [interfaceName] (`en0`, `pdp_ip0`, etc.).
   static Future<DarwinRawHttpResponse> fetch({
     required String ip,
     required int port,
@@ -91,11 +94,26 @@ abstract final class DarwinBoundHttp {
     required String pathAndQuery,
     required String interfaceName,
     required Map<String, String> headers,
-    Duration connectTimeout = const Duration(seconds: 6),
-    Duration receiveTimeout = const Duration(seconds: 12),
+    bool useTls = false,
+    String? tlsHost,
+    Duration connectTimeout = const Duration(seconds: 5),
+    Duration receiveTimeout = const Duration(seconds: 8),
   }) {
     if (!Platform.isIOS && !Platform.isMacOS) {
       throw UnsupportedError('IP_BOUND_IF is only supported on iOS and macOS');
+    }
+    if (useTls) {
+      return fetchTls(
+        ip: ip,
+        port: port,
+        hostHeader: hostHeader,
+        tlsHost: tlsHost ?? hostHeader.split(':').first,
+        pathAndQuery: pathAndQuery,
+        interfaceName: interfaceName,
+        headers: headers,
+        connectTimeout: connectTimeout,
+        receiveTimeout: receiveTimeout,
+      );
     }
     final cleanHeaders = Map<String, String>.from(headers);
     final connectMs = connectTimeout.inMilliseconds;
@@ -113,6 +131,293 @@ abstract final class DarwinBoundHttp {
         receiveTimeoutMs: receiveMs,
       ),
     );
+  }
+
+  /// Executes an HTTPS (BoringSSL TLS 1.3 + full SNI + system CA verification)
+  /// request over a Darwin POSIX socket kernel-pinned to [interfaceName] via
+  /// `IP_BOUND_IF = 25`, bridged locally to `SecureSocket.secure`.
+  static Future<DarwinRawHttpResponse> fetchTls({
+    required String ip,
+    required int port,
+    required String hostHeader,
+    required String tlsHost,
+    required String pathAndQuery,
+    required String interfaceName,
+    required Map<String, String> headers,
+    Duration connectTimeout = const Duration(seconds: 5),
+    Duration receiveTimeout = const Duration(seconds: 8),
+  }) async {
+    if (!Platform.isIOS && !Platform.isMacOS) {
+      throw UnsupportedError('IP_BOUND_IF is only supported on iOS and macOS');
+    }
+    final cleanHeaders = Map<String, String>.from(headers);
+    final server = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+    final acceptFuture = server.first;
+    final replyPort = ReceivePort();
+    Isolate? worker;
+    Socket? localSock;
+    SecureSocket? tlsSock;
+
+    try {
+      worker = await Isolate.spawn(
+        _tlsBridgeWorker,
+        <String, Object>{
+          'ip': ip.trim(),
+          'port': port,
+          'iface': interfaceName.trim(),
+          'localPort': server.port,
+          'connectMs': connectTimeout.inMilliseconds,
+          'idleMs': receiveTimeout.inMilliseconds,
+          'reply': replyPort.sendPort,
+        },
+        errorsAreFatal: true,
+      );
+
+      final status = await replyPort.first.timeout(
+        connectTimeout + const Duration(seconds: 1),
+      );
+      if (status is! String || status != 'OK') {
+        throw SocketException(
+          'IP_BOUND_IF($interfaceName) TLS bridge failed: $status',
+        );
+      }
+
+      localSock = await acceptFuture.timeout(connectTimeout);
+      await server.close();
+
+      tlsSock = await SecureSocket.secure(
+        localSock,
+        host: tlsHost.trim().isNotEmpty ? tlsHost.trim() : hostHeader,
+      ).timeout(connectTimeout);
+      unawaited(tlsSock.done.catchError((_) {}));
+
+      final reqBuf = StringBuffer()
+        ..write('GET $pathAndQuery HTTP/1.1\r\n')
+        ..write('Host: $hostHeader\r\n')
+        ..write('Accept-Encoding: gzip\r\n')
+        ..write('Connection: close\r\n');
+      cleanHeaders.forEach((k, v) {
+        final lk = k.trim().toLowerCase();
+        if (lk == 'host' ||
+            lk == 'accept-encoding' ||
+            lk == 'connection') {
+          return;
+        }
+        reqBuf.write('$k: $v\r\n');
+      });
+      reqBuf.write('\r\n');
+
+      tlsSock.add(utf8.encode(reqBuf.toString()));
+      await tlsSock.flush().timeout(connectTimeout);
+
+      final rawOut = BytesBuilder(copy: false);
+      try {
+        await for (final chunk in tlsSock.timeout(receiveTimeout)) {
+          rawOut.add(chunk);
+        }
+      } on SocketException {
+        // Some servers close TCP right after sending the response body without
+        // sending a TLS close_notify alert; parse if we already got bytes.
+        if (rawOut.isEmpty) rethrow;
+      }
+      return parseRawHttpResponse(rawOut.takeBytes());
+    } finally {
+      replyPort.close();
+      try {
+        tlsSock?.destroy();
+      } catch (_) {}
+      try {
+        localSock?.destroy();
+      } catch (_) {}
+      try {
+        await server.close();
+      } catch (_) {}
+      // Give the bridge worker a brief moment to observe EOF and exit cleanly.
+      worker?.kill(priority: Isolate.beforeNextEvent);
+    }
+  }
+
+  static void _tlsBridgeWorker(Map<String, Object> args) {
+    final remoteIp = args['ip'] as String;
+    final remotePort = args['port'] as int;
+    final iface = args['iface'] as String;
+    final localPort = args['localPort'] as int;
+    final connectMs = args['connectMs'] as int;
+    final idleMs = args['idleMs'] as int;
+    final replyPort = args['reply'] as SendPort;
+
+    final lib = ffi.DynamicLibrary.process();
+    final callocFn = lib.lookupFunction<_CallocC, _CallocDart>('calloc');
+    final freeFn = lib.lookupFunction<_FreeC, _FreeDart>('free');
+    final ifNameToIndex =
+        lib.lookupFunction<_IfNameToIndexC, _IfNameToIndexDart>('if_nametoindex');
+    final socketFn = lib.lookupFunction<_SocketC, _SocketDart>('socket');
+    final setSockOptFn =
+        lib.lookupFunction<_SetSockOptC, _SetSockOptDart>('setsockopt');
+    final getSockOptFn =
+        lib.lookupFunction<_GetSockOptC, _GetSockOptDart>('getsockopt');
+    final fcntlFn = lib.lookupFunction<_FcntlC, _FcntlDart>('fcntl');
+    final connectFn = lib.lookupFunction<_ConnectC, _ConnectDart>('connect');
+    final pollFn = lib.lookupFunction<_PollC, _PollDart>('poll');
+    final writeFn = lib.lookupFunction<_WriteC, _WriteDart>('write');
+    final readFn = lib.lookupFunction<_ReadC, _ReadDart>('read');
+    final shutdownFn = lib.lookupFunction<_ShutdownC, _ShutdownDart>('shutdown');
+    final closeFn = lib.lookupFunction<_CloseC, _CloseDart>('close');
+
+    final allocs = <ffi.Pointer<ffi.Void>>[];
+    ffi.Pointer<ffi.Uint8> allocBytes(int len) {
+      final p = callocFn(1, len);
+      allocs.add(p);
+      return p.cast<ffi.Uint8>();
+    }
+
+    int openAndConnect(String ip, int port, String? bindIface) {
+      final octets = ip.trim().split('.').map(int.tryParse).toList();
+      if (octets.length != 4 ||
+          octets.any((v) => v == null || v < 0 || v > 255)) {
+        throw ArgumentError('Invalid IPv4 literal: $ip');
+      }
+      final fd = socketFn(_afInet, _sockStream, 0);
+      if (fd < 0) {
+        throw const SocketException('Failed to create IPv4 socket');
+      }
+      if (bindIface != null && bindIface.isNotEmpty) {
+        final units = utf8.encode(bindIface);
+        final ptr = allocBytes(units.length + 1).cast<ffi.Int8>();
+        for (var i = 0; i < units.length; i++) {
+          ptr[i] = units[i];
+        }
+        ptr[units.length] = 0;
+        final ifIdx = ifNameToIndex(ptr);
+        if (ifIdx <= 0) {
+          closeFn(fd);
+          throw SocketException('Interface not found: $bindIface');
+        }
+        final idxPtr = allocBytes(4).cast<ffi.Int32>()..value = ifIdx;
+        if (setSockOptFn(fd, _ipProtoIp, _ipBoundIf, idxPtr, 4) != 0) {
+          closeFn(fd);
+          throw SocketException('IP_BOUND_IF($bindIface) failed');
+        }
+      }
+      final flags = fcntlFn(fd, _fGetFl, 0);
+      if (flags >= 0) {
+        fcntlFn(fd, _fSetFl, flags | _oNonBlock);
+      }
+      final sa = allocBytes(16);
+      sa[0] = 16;
+      sa[1] = _afInet;
+      sa[2] = (port >> 8) & 0xff;
+      sa[3] = port & 0xff;
+      sa[4] = octets[0]!;
+      sa[5] = octets[1]!;
+      sa[6] = octets[2]!;
+      sa[7] = octets[3]!;
+      final rc = connectFn(fd, sa, 16);
+      if (rc != 0) {
+        final pfd = allocBytes(ffi.sizeOf<_PollFd>()).cast<_PollFd>();
+        pfd.ref.fd = fd;
+        pfd.ref.events = _pollOut;
+        pfd.ref.revents = 0;
+        if (pollFn(pfd, 1, connectMs) <= 0) {
+          closeFn(fd);
+          throw SocketException(
+            'Connect timeout on $ip:$port via ${bindIface ?? "lo0"}',
+          );
+        }
+        final errPtr = allocBytes(4).cast<ffi.Int32>();
+        final lenPtr = allocBytes(4).cast<ffi.Uint32>()..value = 4;
+        getSockOptFn(fd, _solSocket, _soError, errPtr, lenPtr);
+        if (errPtr.value != 0) {
+          closeFn(fd);
+          throw SocketException(
+            'Connect failed on $ip:$port (errno=${errPtr.value})',
+          );
+        }
+      }
+      return fd;
+    }
+
+    bool writeAll(int fd, ffi.Pointer<ffi.Uint8> buf, int len,
+        ffi.Pointer<_PollFd> wpfd) {
+      var off = 0;
+      final sw = Stopwatch()..start();
+      while (off < len) {
+        final slice = ffi.Pointer<ffi.Uint8>.fromAddress(buf.address + off);
+        final w = writeFn(fd, slice, len - off);
+        if (w > 0) {
+          off += w;
+          continue;
+        }
+        final rem = idleMs - sw.elapsedMilliseconds;
+        if (rem <= 0) return false;
+        wpfd.ref.fd = fd;
+        wpfd.ref.events = _pollOut;
+        wpfd.ref.revents = 0;
+        final pr = pollFn(wpfd, 1, rem);
+        if (pr <= 0 || (wpfd.ref.revents & (_pollErr | _pollHup | _pollNval)) != 0) {
+          return false;
+        }
+      }
+      return true;
+    }
+
+    var rfd = -1;
+    var lfd = -1;
+    var replied = false;
+    try {
+      rfd = openAndConnect(remoteIp, remotePort, iface);
+      lfd = openAndConnect('127.0.0.1', localPort, null);
+      replyPort.send('OK');
+      replied = true;
+
+      final pfds = allocBytes(ffi.sizeOf<_PollFd>() * 2).cast<_PollFd>();
+      final wpfd = allocBytes(ffi.sizeOf<_PollFd>()).cast<_PollFd>();
+      const bufSize = 16384;
+      final buf = allocBytes(bufSize);
+
+      var rEof = false;
+      var lEof = false;
+      while (!(rEof && lEof)) {
+        pfds[0].fd = rEof ? -1 : rfd;
+        pfds[0].events = _pollIn;
+        pfds[0].revents = 0;
+        pfds[1].fd = lEof ? -1 : lfd;
+        pfds[1].events = _pollIn;
+        pfds[1].revents = 0;
+
+        final pr = pollFn(pfds, 2, idleMs);
+        if (pr <= 0) break;
+
+        if (!rEof && (pfds[0].revents & (_pollIn | _pollHup | _pollErr)) != 0) {
+          final n = readFn(rfd, buf, bufSize);
+          if (n <= 0) {
+            rEof = true;
+            shutdownFn(lfd, 1); // SHUT_WR
+          } else if (!writeAll(lfd, buf, n, wpfd)) {
+            break;
+          }
+        }
+        if (!lEof && (pfds[1].revents & (_pollIn | _pollHup | _pollErr)) != 0) {
+          final n = readFn(lfd, buf, bufSize);
+          if (n <= 0) {
+            lEof = true;
+            shutdownFn(rfd, 1); // SHUT_WR
+          } else if (!writeAll(rfd, buf, n, wpfd)) {
+            break;
+          }
+        }
+      }
+    } catch (e) {
+      if (!replied) {
+        replyPort.send('ERR:$e');
+      }
+    } finally {
+      if (lfd >= 0) closeFn(lfd);
+      if (rfd >= 0) closeFn(rfd);
+      for (final p in allocs) {
+        freeFn(p);
+      }
+    }
   }
 
   static DarwinRawHttpResponse _fetchSync({

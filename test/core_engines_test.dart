@@ -4400,10 +4400,12 @@ https://cdn.example.invalid/ad/preroll.ts
       });
 
       test('PanSiteEngine.search fast-fails on host-level TLS/connect error instead of probing all 4 routes', () async {
-        var requestCount = 0;
+        var siteRequestCount = 0;
         final deadDio = Dio()
           ..httpClientAdapter = _MockDohAdapter((options) async {
-            requestCount++;
+            if (options.uri.host == 'woog.nxog.eu.org') {
+              siteRequestCount++;
+            }
             throw DioException(
               requestOptions: options,
               type: DioExceptionType.connectionError,
@@ -4430,7 +4432,224 @@ https://cdn.example.invalid/ad/preroll.ts
         expect(res, isEmpty);
         // Should stop immediately after first search route fails at host level
         // rather than retrying 3 additional MacCMS routes on the same dead host.
-        expect(requestCount, 1);
+        expect(siteRequestCount, 1);
+      });
+    });
+
+    group('5G Cellular pdp_ip0 (100.64/10), HTTPS TLS SNI & VPN/Direct Failover', () {
+      test('retains 5G/4G CGNAT pdp_ip0 (100.64.x.x) while excluding utun/Fake-IP adapters', () {
+        expect(DohResolver.isUsablePhysicalInterfaceIp('100.64.12.34'), isTrue);
+        expect(DohResolver.isUsablePhysicalInterfaceIp('100.127.255.1'), isTrue);
+        expect(DohResolver.isUsablePhysicalInterfaceIp('192.168.1.10'), isTrue);
+        expect(DohResolver.isUsablePhysicalInterfaceIp('198.18.0.1'), isFalse);
+        expect(DohResolver.isUsablePhysicalInterfaceIp('198.19.255.2'), isFalse);
+        expect(DohResolver.isUsablePhysicalInterfaceIp('240.0.0.12'), isFalse);
+        expect(DohResolver.isUsablePhysicalInterfaceIp('127.0.0.1'), isFalse);
+        expect(DohResolver.isUsablePhysicalInterfaceIp('169.254.10.2'), isFalse);
+
+        final filtered = DohResolver.filterPhysicalIpv4Interfaces([
+          (name: 'utun3', address: InternetAddress('198.18.0.1')),
+          (name: 'utun4', address: InternetAddress('100.64.0.1')),
+          (name: 'wg0', address: InternetAddress('10.0.0.2')),
+          (name: 'pdp_ip0', address: InternetAddress('100.64.88.19')),
+          (name: 'en0', address: InternetAddress('192.168.31.10')),
+          (name: 'wlan0', address: InternetAddress('192.168.1.5')),
+          (name: 'en1', address: InternetAddress('198.18.0.9')),
+        ]);
+        expect(filtered.map((e) => e.name).toList(), ['en0', 'pdp_ip0', 'wlan0']);
+        expect(filtered[1].address.address, '100.64.88.19');
+
+        // Pure 5G cellular (Wi-Fi off): pdp_ip0 is selected #1.
+        final cellularOnly = DohResolver.filterPhysicalIpv4Interfaces([
+          (name: 'utun3', address: InternetAddress('198.18.0.1')),
+          (name: 'pdp_ip0', address: InternetAddress('100.100.42.7')),
+        ]);
+        expect(cellularOnly, hasLength(1));
+        expect(cellularOnly.single.name, 'pdp_ip0');
+        expect(cellularOnly.single.address.address, '100.100.42.7');
+      });
+
+      test('Fake-IP HTTPS fast-tries system/VPN first (0 DoH), then preserves HTTPS SNI & Layer 3 IP_BOUND_IF over pdp_ip0', () async {
+        // Case A: VPN/system proxy succeeds fast for GFW-blocked HTTPS site.
+        var vpnCalls = 0;
+        var dohCallsA = 0;
+        final vpnOkDio = Dio()
+          ..httpClientAdapter = _MockDohAdapter((options) async {
+            vpnCalls++;
+            expect(options.uri.scheme, 'https');
+            expect(options.uri.host, 'ikunzyapi.com');
+            return ResponseBody.fromString('{"list":[{"vod_id":1}]}', 200);
+          });
+        final dohDioA = Dio()
+          ..httpClientAdapter = _MockDohAdapter((_) async {
+            dohCallsA++;
+            return ResponseBody.fromString('{"Answer":[]}', 200);
+          });
+        final resolverA = DohResolver(
+          directDio: Dio(),
+          systemDio: vpnOkDio,
+          dohDio: dohDioA,
+          lookupHost: (_) async => [InternetAddress('198.18.0.66')],
+          enableDarwinBoundIf: false,
+        );
+
+        final r1 = await resolverA.getTextWithBypass(
+          'https://ikunzyapi.com/api.php/provide/vod/?ac=detail&wd=test',
+        );
+        final r2 = await resolverA.getTextWithBypass(
+          'https://ikunzyapi.com/api.php/provide/vod/?ac=detail&wd=test2',
+        );
+        expect(r1, contains('vod_id'));
+        expect(r2, contains('vod_id'));
+        expect(vpnCalls, 2);
+        expect(dohCallsA, 0);
+        expect(resolverA.isHostBypassed('ikunzyapi.com'), isFalse);
+
+        // Case B: VPN fails on 5G + Fake-IP -> Layer 2 preserves https:// domain
+        // (NEVER downgrades to http://ip:80!) -> falls back to Layer 3 IP_BOUND_IF
+        // TLS on `pdp_ip0` (`100.64.88.9`) and caches profile!
+        final seenDirectUrls = <String>[];
+        var tlsBoundCalls = 0;
+        final vpnFailDio = Dio()
+          ..httpClientAdapter = _MockDohAdapter((options) async {
+            throw DioException(
+              requestOptions: options,
+              type: DioExceptionType.connectionTimeout,
+            );
+          });
+        final directFailDio = Dio()
+          ..httpClientAdapter = _MockDohAdapter((options) async {
+            seenDirectUrls.add(options.uri.toString());
+            // Must keep https:// + original domain (no http://ip:80 downgrade).
+            expect(options.uri.scheme, 'https');
+            expect(options.uri.host, 'www.huanjuanwp.shop');
+            return ResponseBody.fromString('<html>567</html>', 567);
+          });
+        final dohDioB = Dio()
+          ..httpClientAdapter = _MockDohAdapter((_) async {
+            return ResponseBody.fromString(
+              jsonEncode({
+                'Status': 0,
+                'Answer': [
+                  {'type': 1, 'data': '104.18.33.173'},
+                ],
+              }),
+              200,
+            );
+          });
+
+        final resolverB = DohResolver(
+          directDio: directFailDio,
+          systemDio: vpnFailDio,
+          dohDio: dohDioB,
+          lookupHost: (_) async => [InternetAddress('198.18.0.77')],
+          discoverInterfaces: () async => [
+            (name: 'pdp_ip0', address: InternetAddress('100.64.88.9')),
+          ],
+          enableDarwinBoundIf: true,
+          darwinBoundTlsFetch: ({
+            required String ip,
+            required int port,
+            required String hostHeader,
+            required String tlsHost,
+            required String pathAndQuery,
+            required String interfaceName,
+            required Map<String, String> headers,
+            Duration connectTimeout = const Duration(seconds: 5),
+            Duration receiveTimeout = const Duration(seconds: 8),
+          }) async {
+            tlsBoundCalls++;
+            expect(ip, '104.18.33.173');
+            expect(port, 443);
+            expect(tlsHost, 'www.huanjuanwp.shop');
+            expect(interfaceName, 'pdp_ip0');
+            return DarwinRawHttpResponse(
+              statusCode: 200,
+              headers: const {'content-type': 'text/html; charset=utf-8'},
+              bodyBytes: Uint8List.fromList(utf8.encode('<html>pdp0-tls-ok</html>')),
+            );
+          },
+        );
+
+        final first = await resolverB.getTextWithBypass(
+          'https://www.huanjuanwp.shop/index.php/vod/search.html?wd=test',
+        );
+        expect(first, '<html>pdp0-tls-ok</html>');
+        expect(seenDirectUrls, isNotEmpty);
+        expect(tlsBoundCalls, 1);
+        expect(resolverB.isHostBypassed('www.huanjuanwp.shop'), isTrue);
+
+        // Second request hits cached Layer 3 pdp_ip0 TLS profile directly.
+        final directBefore = seenDirectUrls.length;
+        final second = await resolverB.getTextWithBypass(
+          'https://www.huanjuanwp.shop/voddetail/123.html',
+        );
+        expect(second, '<html>pdp0-tls-ok</html>');
+        expect(seenDirectUrls.length, directBefore);
+        expect(tlsBoundCalls, 2);
+      });
+
+      test('CmsSourceEngine fails over from timed-out VPN path to DohResolver TLS SNI bypass', () async {
+        final primaryFailDio = Dio()
+          ..httpClientAdapter = _MockDohAdapter((options) async {
+            throw DioException(
+              requestOptions: options,
+              type: DioExceptionType.connectionTimeout,
+            );
+          });
+        final dohOkDio = Dio()
+          ..httpClientAdapter = _MockDohAdapter((_) async {
+            return ResponseBody.fromString(
+              jsonEncode({
+                'Status': 0,
+                'Answer': [
+                  {'type': 1, 'data': '104.21.91.211'},
+                ],
+              }),
+              200,
+            );
+          });
+        final bypassOkDio = Dio()
+          ..httpClientAdapter = _MockDohAdapter((options) async {
+            expect(options.uri.scheme, 'https');
+            expect(options.uri.host, 'jyzyapi.com');
+            return ResponseBody.fromString(
+              jsonEncode({
+                'list': [
+                  {
+                    'vod_id': 161776,
+                    'vod_name': '小城良方',
+                    'vod_pic': 'https://img2.doubanio.com/p2936709341.jpg',
+                    'vod_remarks': '完结',
+                  },
+                ],
+              }),
+              200,
+            );
+          });
+
+        final resolver = DohResolver(
+          directDio: bypassOkDio,
+          dohDio: dohOkDio,
+          lookupHost: (_) async => [InternetAddress('198.18.0.88')],
+          enableDarwinBoundIf: false,
+        );
+        final client = cupo_http.HttpClient(
+          dio: primaryFailDio,
+          dohResolver: resolver,
+        );
+        final cms = CmsSourceEngine(httpClient: client);
+        const site = SiteConfig(
+          key: 'jinying_hd',
+          name: '金鹰高清',
+          type: SiteType.cmsJson,
+          apiUrl: 'https://jyzyapi.com/provide/vod/from/jinyingm3u8/',
+        );
+
+        final results = await cms.search(site, '小城良方');
+        expect(results, hasLength(1));
+        expect(results.single.title, '小城良方');
+        expect(results.single.id, '161776');
       });
     });
   });

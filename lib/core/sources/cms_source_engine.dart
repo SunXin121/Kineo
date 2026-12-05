@@ -21,10 +21,12 @@ class CmsSourceEngine {
 
   Future<HomePageData> fetchHome(SiteConfig site) async {
     if (site.type == SiteType.cmsXml) {
-      final listXml = await _http.getText(_buildUrl(site.apiUrl, {'ac': 'list'}));
+      final listXml = await _http.getTextWithVpnOrDirectFallback(
+        _buildUrl(site.apiUrl, {'ac': 'list'}),
+      );
       final baseHome = parseXmlHome(listXml, site);
       try {
-        final detailXml = await _http.getText(
+        final detailXml = await _http.getTextWithVpnOrDirectFallback(
           _buildUrl(site.apiUrl, {'ac': 'videolist', 'pg': '1'}),
         );
         final detailHome = parseXmlHome(detailXml, site);
@@ -42,8 +44,9 @@ class CmsSourceEngine {
       return baseHome;
     }
 
-    final listData =
-        await _http.getJson(_buildUrl(site.apiUrl, {'ac': 'list'}));
+    final listData = await _http.getJsonWithVpnOrDirectFallback(
+      _buildUrl(site.apiUrl, {'ac': 'list'}),
+    );
     final baseHome = parseJsonHome(listData, site);
     final hasPosters = baseHome.items.any((e) => e.posterUrl.isNotEmpty);
     if (hasPosters && baseHome.items.isNotEmpty) {
@@ -51,7 +54,7 @@ class CmsSourceEngine {
     }
 
     try {
-      final detailData = await _http.getJson(
+      final detailData = await _http.getJsonWithVpnOrDirectFallback(
         _buildUrl(site.apiUrl, {'ac': 'detail', 'pg': '1'}),
       );
       final detailHome = parseJsonHome(detailData, site);
@@ -83,7 +86,7 @@ class CmsSourceEngine {
         if (filters?.sortBy.isNotEmpty == true) 'by': filters!.sortBy,
       };
       if (site.type == SiteType.cmsXml) {
-        final xml = await _http.getText(
+        final xml = await _http.getTextWithVpnOrDirectFallback(
           _buildUrl(site.apiUrl, {
             'ac': 'videolist',
             't': typeId,
@@ -94,7 +97,7 @@ class CmsSourceEngine {
         return parseXmlHome(xml, site).items;
       }
 
-      final json = await _http.getJson(
+      final json = await _http.getJsonWithVpnOrDirectFallback(
         _buildUrl(site.apiUrl, {
           'ac': 'detail',
           't': typeId,
@@ -149,7 +152,7 @@ class CmsSourceEngine {
     if (kw.isEmpty) return const [];
 
     if (site.type == SiteType.cmsXml) {
-      final xml = await _http.getText(
+      final xml = await _http.getTextWithVpnOrDirectFallback(
         _buildUrl(site.apiUrl, {
           'ac': 'videolist',
           'wd': kw,
@@ -159,7 +162,7 @@ class CmsSourceEngine {
       return parseXmlHome(xml, site).items;
     }
 
-    final json = await _http.getJson(
+    final json = await _http.getJsonWithVpnOrDirectFallback(
       _buildUrl(site.apiUrl, {
         'ac': 'detail',
         'wd': kw,
@@ -173,14 +176,14 @@ class CmsSourceEngine {
     if (vodId.trim().isEmpty) return null;
 
     if (site.type == SiteType.cmsXml) {
-      final xml = await _http.getText(
+      final xml = await _http.getTextWithVpnOrDirectFallback(
         _buildUrl(site.apiUrl, {'ac': 'videolist', 'ids': vodId}),
       );
       final items = parseXmlHome(xml, site).items;
       return items.isNotEmpty ? items.first : null;
     }
 
-    final json = await _http.getJson(
+    final json = await _http.getJsonWithVpnOrDirectFallback(
       _buildUrl(site.apiUrl, {'ac': 'detail', 'ids': vodId}),
     );
     final items = parseJsonHome(json, site).items;

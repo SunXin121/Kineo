@@ -31,6 +31,19 @@ typedef DarwinBoundFetchFn = Future<DarwinRawHttpResponse> Function({
   Duration receiveTimeout,
 });
 
+/// Darwin `IP_BOUND_IF` HTTPS (TLS 1.3 + SNI) fetch callback (injectable for unit tests).
+typedef DarwinBoundTlsFetchFn = Future<DarwinRawHttpResponse> Function({
+  required String ip,
+  required int port,
+  required String hostHeader,
+  required String tlsHost,
+  required String pathAndQuery,
+  required String interfaceName,
+  required Map<String, String> headers,
+  Duration connectTimeout,
+  Duration receiveTimeout,
+});
+
 class _DohCacheEntry {
   _DohCacheEntry({
     required this.ips,
@@ -49,6 +62,7 @@ class _WorkingBypassProfile {
     required this.expiresAt,
     this.sourceAddress,
     this.useDarwinBoundIf = false,
+    this.useSystemProxy = false,
     this.boundInterfaceName,
   });
 
@@ -57,6 +71,7 @@ class _WorkingBypassProfile {
   final DateTime expiresAt;
   final InternetAddress? sourceAddress;
   final bool useDarwinBoundIf;
+  final bool useSystemProxy;
   final String? boundInterfaceName;
 }
 
@@ -76,14 +91,19 @@ class _WorkingBypassProfile {
 class DohResolver {
   DohResolver({
     Dio? directDio,
+    Dio? systemDio,
     Dio? dohDio,
     HostLookupFn? lookupHost,
     PhysicalInterfacesFn? discoverInterfaces,
     DarwinBoundFetchFn? darwinBoundFetch,
+    DarwinBoundTlsFetchFn? darwinBoundTlsFetch,
     bool? enableDarwinBoundIf,
     DateTime Function()? clock,
   })  : _hasCustomDirectDio = directDio != null,
+        _hasCustomSystemDio = systemDio != null,
+        _hasCustomDiscoverInterfaces = discoverInterfaces != null,
         _directDio = directDio ?? _createDirectDio(),
+        _systemDio = systemDio ?? _createSystemDio(),
         _dohDio = dohDio ?? _createDohDio(),
         _lookupHost = lookupHost ??
             ((host) => InternetAddress.lookup(host)
@@ -93,6 +113,10 @@ class DohResolver {
         _darwinBoundFetch = darwinBoundFetch ??
             ((enableDarwinBoundIf ?? (Platform.isIOS || Platform.isMacOS))
                 ? DarwinBoundHttp.fetch
+                : null),
+        _darwinBoundTlsFetch = darwinBoundTlsFetch ??
+            ((enableDarwinBoundIf ?? (Platform.isIOS || Platform.isMacOS))
+                ? DarwinBoundHttp.fetchTls
                 : null),
         _clock = clock ?? DateTime.now;
 
@@ -136,23 +160,40 @@ class DohResolver {
   ];
 
   final bool _hasCustomDirectDio;
+  final bool _hasCustomSystemDio;
+  final bool _hasCustomDiscoverInterfaces;
   final Dio _directDio;
+  final Dio _systemDio;
   final Dio _dohDio;
   final HostLookupFn _lookupHost;
   final PhysicalInterfacesFn _discoverInterfaces;
   final DarwinBoundFetchFn? _darwinBoundFetch;
+  final DarwinBoundTlsFetchFn? _darwinBoundTlsFetch;
   final DateTime Function() _clock;
 
   final Map<String, _DohCacheEntry> _ipCache = {};
   final Map<String, _WorkingBypassProfile> _workingProfiles = {};
   final Map<String, Dio> _boundDios = {};
+  final Map<String, Dio> _sniIpDios = {};
+
+  static Dio _createSystemDio() {
+    return Dio(
+      BaseOptions(
+        connectTimeout: const Duration(seconds: 3),
+        receiveTimeout: const Duration(seconds: 5),
+        sendTimeout: const Duration(seconds: 3),
+        followRedirects: false,
+        validateStatus: (_) => true,
+      ),
+    );
+  }
 
   static Dio _createDirectDio({InternetAddress? sourceAddress}) {
     final dio = Dio(
       BaseOptions(
-        connectTimeout: const Duration(seconds: 8),
-        receiveTimeout: const Duration(seconds: 15),
-        sendTimeout: const Duration(seconds: 8),
+        connectTimeout: const Duration(milliseconds: 2800),
+        receiveTimeout: const Duration(seconds: 6),
+        sendTimeout: const Duration(milliseconds: 2800),
         followRedirects: false,
         validateStatus: (_) => true,
       ),
@@ -162,16 +203,75 @@ class DohResolver {
         final client = HttpClient();
         client.findProxy = (_) => 'DIRECT';
         if (sourceAddress != null) {
-          client.connectionFactory = (uri, proxyHost, proxyPort) {
+          client.connectionFactory = (uri, proxyHost, proxyPort) async {
             final port =
                 uri.port > 0 ? uri.port : (uri.scheme == 'https' ? 443 : 80);
-            return Socket.startConnect(
+            final task = await Socket.startConnect(
               uri.host,
               port,
               sourceAddress: sourceAddress,
             );
+            if (uri.scheme.toLowerCase() == 'https') {
+              return ConnectionTask.fromSocket(
+                task.socket.then(
+                  (sock) => SecureSocket.secure(sock, host: uri.host),
+                ),
+                task.cancel,
+              );
+            }
+            return task;
           };
         }
+        return client;
+      },
+    );
+    return dio;
+  }
+
+  /// Creates a `Dio` instance whose `HttpClient.connectionFactory` dials the
+  /// DoH-resolved [ip] directly (optionally bound to physical [sourceAddress],
+  /// e.g. `pdp_ip0` `100.64.x.x` or `en0`), while preserving the original
+  /// `https://domain/...` TLS SNI and certificate verification via
+  /// `SecureSocket.secure(..., host: uri.host)`.
+  static Dio createSniIpDio({
+    required String host,
+    required String ip,
+    InternetAddress? sourceAddress,
+  }) {
+    final targetHostLower = host.trim().toLowerCase();
+    final dio = Dio(
+      BaseOptions(
+        connectTimeout: const Duration(milliseconds: 2800),
+        receiveTimeout: const Duration(seconds: 6),
+        sendTimeout: const Duration(milliseconds: 2800),
+        followRedirects: false,
+        validateStatus: (_) => true,
+      ),
+    );
+    dio.httpClientAdapter = IOHttpClientAdapter(
+      createHttpClient: () {
+        final client = HttpClient();
+        client.findProxy = (_) => 'DIRECT';
+        client.connectionFactory = (uri, proxyHost, proxyPort) async {
+          final port =
+              uri.port > 0 ? uri.port : (uri.scheme == 'https' ? 443 : 80);
+          final connectTarget =
+              uri.host.toLowerCase() == targetHostLower ? ip : uri.host;
+          final task = await Socket.startConnect(
+            connectTarget,
+            port,
+            sourceAddress: sourceAddress,
+          );
+          if (uri.scheme.toLowerCase() == 'https') {
+            return ConnectionTask.fromSocket(
+              task.socket.then(
+                (sock) => SecureSocket.secure(sock, host: uri.host),
+              ),
+              task.cancel,
+            );
+          }
+          return task;
+        };
         return client;
       },
     );
@@ -181,9 +281,9 @@ class DohResolver {
   static Dio _createDohDio() {
     final dio = Dio(
       BaseOptions(
-        connectTimeout: const Duration(seconds: 4),
-        receiveTimeout: const Duration(seconds: 4),
-        sendTimeout: const Duration(seconds: 4),
+        connectTimeout: const Duration(seconds: 3),
+        receiveTimeout: const Duration(seconds: 3),
+        sendTimeout: const Duration(seconds: 3),
         responseType: ResponseType.plain,
         validateStatus: (status) =>
             status != null && status >= 200 && status < 400,
@@ -202,8 +302,81 @@ class DohResolver {
     );
   }
 
+  Dio _getSniIpDio({
+    required String host,
+    required String ip,
+    InternetAddress? sourceAddress,
+  }) {
+    final key = '${host.toLowerCase()}|$ip|${sourceAddress?.address ?? ""}';
+    final existing = _sniIpDios[key];
+    if (existing != null) return existing;
+    if (_sniIpDios.length >= 32) {
+      _sniIpDios.remove(_sniIpDios.keys.first);
+    }
+    final created = createSniIpDio(
+      host: host,
+      ip: ip,
+      sourceAddress: sourceAddress,
+    );
+    _sniIpDios[key] = created;
+    return created;
+  }
+
+  /// Returns `true` when [ip] is a valid local IPv4 address for a physical
+  /// network interface (`en0`, `pdp_ip0`, `wlan0`, `eth*`).
+  /// Crucially preserves `100.64.0.0/10` (RFC 6598 CGNAT) used by Chinese
+  /// 4G/5G/5GA mobile carriers on `pdp_ip0`, while rejecting loopback,
+  /// link-local, multicast, and VPN Fake-IP pools (`198.18.0.0/15`, `240.0.0.0/4`).
+  static bool isUsablePhysicalInterfaceIp(String ip) {
+    final parts = ip.trim().split('.');
+    if (parts.length != 4) return false;
+    final b0 = int.tryParse(parts[0]);
+    final b1 = int.tryParse(parts[1]);
+    final b2 = int.tryParse(parts[2]);
+    final b3 = int.tryParse(parts[3]);
+    if (b0 == null || b1 == null || b2 == null || b3 == null) return false;
+    if (b0 < 0 ||
+        b0 > 255 ||
+        b1 < 0 ||
+        b1 > 255 ||
+        b2 < 0 ||
+        b2 > 255 ||
+        b3 < 0 ||
+        b3 > 255) {
+      return false;
+    }
+    if (b0 == 0 || b0 == 127) return false;
+    if (b0 == 169 && b1 == 254) return false;
+    if (b0 == 198 && (b1 == 18 || b1 == 19)) return false;
+    if (b0 >= 224) return false;
+    return true;
+  }
+
+  /// Filters and priority-ranks raw IPv4 interface records, excluding virtual
+  /// VPN/tunnel adapters (`utun*`, `tun*`, `wg*`, etc.) while retaining
+  /// cellular CGNAT interfaces like `pdp_ip0` (`100.64.x.x`).
+  static List<PhysicalInterfaceInfo> filterPhysicalIpv4Interfaces(
+    Iterable<PhysicalInterfaceInfo> rawInterfaces,
+  ) {
+    final candidates = <PhysicalInterfaceInfo>[];
+    for (final entry in rawInterfaces) {
+      final nameLower = entry.name.trim().toLowerCase();
+      if (nameLower.isEmpty) continue;
+      if (_virtualIfacePrefixes.any(nameLower.startsWith)) continue;
+      if (entry.address.type != InternetAddressType.IPv4) continue;
+      final ip = entry.address.address.trim();
+      if (!isUsablePhysicalInterfaceIp(ip)) continue;
+      candidates.add(entry);
+    }
+    candidates.sort(
+      (a, b) => _ifaceRank(a.name).compareTo(_ifaceRank(b.name)),
+    );
+    return candidates;
+  }
+
   /// Discovers active physical IPv4 interfaces (excluding VPN `utun`/`tun`/`wg`,
-  /// loopback, link-local, CGNAT, and Fake-IP ranges), ordered by priority
+  /// loopback, link-local, and Fake-IP ranges, while preserving 5G/4G CGNAT
+  /// `100.64.0.0/10` on `pdp_ip0`), ordered by priority
   /// (`en0` -> `pdp_ip0` -> `wlan0` -> `eth*` -> others).
   static Future<List<PhysicalInterfaceInfo>> discoverPhysicalIpv4Interfaces() async {
     try {
@@ -211,23 +384,13 @@ class DohResolver {
         type: InternetAddressType.IPv4,
         includeLoopback: false,
       );
-      final candidates = <PhysicalInterfaceInfo>[];
+      final flattened = <PhysicalInterfaceInfo>[];
       for (final iface in interfaces) {
-        final nameLower = iface.name.trim().toLowerCase();
-        if (nameLower.isEmpty) continue;
-        if (_virtualIfacePrefixes.any(nameLower.startsWith)) continue;
         for (final addr in iface.addresses) {
-          if (addr.type != InternetAddressType.IPv4) continue;
-          final ip = addr.address.trim();
-          if (ip.isEmpty || isFakeIp(ip)) continue;
-          if (ip.startsWith('127.') || ip.startsWith('169.254.')) continue;
-          candidates.add((name: iface.name, address: addr));
+          flattened.add((name: iface.name, address: addr));
         }
       }
-      candidates.sort(
-        (a, b) => _ifaceRank(a.name).compareTo(_ifaceRank(b.name)),
-      );
-      return candidates;
+      return filterPhysicalIpv4Interfaces(flattened);
     } catch (_) {
       return const [];
     }
@@ -333,11 +496,11 @@ class DohResolver {
     return false;
   }
 
-  /// Returns true when [host] currently has an active DoH bypass profile.
+  /// Returns true when [host] currently has an active DoH / physical-NIC bypass profile.
   bool isHostBypassed(String host) {
     final key = host.trim().toLowerCase();
     final profile = _workingProfiles[key];
-    if (profile == null) return false;
+    if (profile == null || profile.useSystemProxy) return false;
     if (_clock().isAfter(profile.expiresAt)) {
       _workingProfiles.remove(key);
       return false;
@@ -512,23 +675,35 @@ class DohResolver {
     final now = _clock();
     final callerHeaders = Map<String, String>.from(headers ?? const {});
 
-    // 1. Fast path: reuse verified working profile (IP + UA + interface/sourceAddress).
+    // 1. Fast path: reuse verified working profile (system proxy, Layer 2 IP+SNI, or Layer 3 IP_BOUND_IF).
     final cachedProfile = _workingProfiles[hostKey];
     if (cachedProfile != null && now.isBefore(cachedProfile.expiresAt)) {
       try {
         final ua = callerHeaders['User-Agent'] ?? cachedProfile.userAgent;
-        if (cachedProfile.useDarwinBoundIf &&
-            cachedProfile.boundInterfaceName != null &&
-            _darwinBoundFetch != null) {
-          return await _executeDarwinBoundRequest<T>(
-            originalUri: uri,
-            ip: cachedProfile.ip,
-            interfaceName: cachedProfile.boundInterfaceName!,
-            userAgent: ua,
-            callerHeaders: callerHeaders,
+        if (cachedProfile.useSystemProxy) {
+          return await _executeDirect<T>(
+            url,
+            dio: _systemDio,
             responseType: responseType,
+            headers: {...callerHeaders, 'User-Agent': ua},
             receiveTimeout: receiveTimeout,
           );
+        }
+        if (cachedProfile.useDarwinBoundIf &&
+            cachedProfile.boundInterfaceName != null) {
+          final isHttps = uri.scheme.toLowerCase() == 'https';
+          if ((!isHttps && _darwinBoundFetch != null) ||
+              (isHttps && _darwinBoundTlsFetch != null)) {
+            return await _executeDarwinBoundRequest<T>(
+              originalUri: uri,
+              ip: cachedProfile.ip,
+              interfaceName: cachedProfile.boundInterfaceName!,
+              userAgent: ua,
+              callerHeaders: callerHeaders,
+              responseType: responseType,
+              receiveTimeout: receiveTimeout,
+            );
+          }
         }
         return await _executeIpRequest<T>(
           originalUri: uri,
@@ -555,7 +730,8 @@ class DohResolver {
       }
     }
 
-    // 2. Try normal domain request unless Fake-IP or forceBypass is detected.
+    // 2. Fast-try normal or system/VPN path unless `forceBypass` is set.
+    final isHttps = uri.scheme.toLowerCase() == 'https';
     final hijacked = forceBypass || await isHostHijackedToFakeIp(uri.host);
     Object? directError;
     if (!hijacked) {
@@ -572,7 +748,7 @@ class DohResolver {
         // Raw IP hosts cannot suffer DNS drift, and un-hijacked HTTPS sites
         // that return 404/410 via TLS are genuine route misses.
         if ((e.statusCode == 404 || e.statusCode == 410) &&
-            (isPublicIpv4(uri.host) || uri.scheme.toLowerCase() == 'https')) {
+            (isPublicIpv4(uri.host) || isHttps)) {
           throw DohRouteNotFoundException(statusCode: e.statusCode, url: e.url);
         }
         directError = e;
@@ -597,15 +773,45 @@ class DohResolver {
       } catch (e) {
         directError = e;
       }
+    } else if (!forceBypass &&
+        isHttps &&
+        (!_hasCustomDirectDio || _hasCustomSystemDio)) {
+      // Under VPN Fake-IP (e.g. 5G + Shadowrocket/Clash/Surge), many HTTPS
+      // sites (including GFW-blocked APIs & Cloudflare mirrors) respond in
+      // 0.8–2.5s over the user's fast system proxy/VPN channel. Fast-try it
+      // once before switching to DoH + physical NIC (`pdp_ip0`/`en0`) + SNI.
+      try {
+        final ua = (callerHeaders['User-Agent'] ?? '').trim().isNotEmpty
+            ? callerHeaders['User-Agent']!.trim()
+            : compatUserAgent;
+        final res = await _executeDirect<T>(
+          url,
+          dio: _systemDio,
+          responseType: responseType,
+          headers: {...callerHeaders, 'User-Agent': ua},
+          receiveTimeout: receiveTimeout ?? const Duration(seconds: 5),
+        );
+        _workingProfiles[hostKey] = _WorkingBypassProfile(
+          ip: '',
+          userAgent: ua,
+          useSystemProxy: true,
+          expiresAt: _clock().add(cacheTtl),
+        );
+        return res;
+      } on DohRouteNotFoundException {
+        rethrow;
+      } on _DohBlockedException catch (e) {
+        if (e.statusCode == 404 || e.statusCode == 410) {
+          throw DohRouteNotFoundException(statusCode: e.statusCode, url: e.url);
+        }
+        directError = e;
+      } catch (e) {
+        directError = e;
+      }
     }
 
-    // Plain-HTTP direct-IP / Darwin IP_BOUND_IF fallback cannot negotiate TLS SNI
-    // when an un-hijacked HTTPS origin already failed TLS handshake directly.
-    if (uri.scheme.toLowerCase() == 'https' && !hijacked) {
-      if (directError != null) throw directError;
-    }
-
-    // 3. DoH IP resolution + Layer 2 (sourceAddress) + Layer 3 (Darwin IP_BOUND_IF).
+    // 3. DoH IP resolution + Layer 2 (physical `pdp_ip0`/`en0` + full TLS SNI)
+    //    + Layer 3 (Darwin `IP_BOUND_IF = 25` for both HTTP & HTTPS).
     final hadCachedIps = _ipCache.containsKey(hostKey);
     var ips = await resolveA(uri.host);
     if (ips.isEmpty && hadCachedIps) {
@@ -619,11 +825,18 @@ class DohResolver {
       );
     }
 
-    final physicalIfaces = _hasCustomDirectDio
-        ? const <PhysicalInterfaceInfo>[]
-        : await _discoverInterfaces();
-    final primarySourceAddr =
-        physicalIfaces.isNotEmpty ? physicalIfaces.first.address : null;
+    final physicalIfaces =
+        (_hasCustomDirectDio && !_hasCustomDiscoverInterfaces)
+            ? const <PhysicalInterfaceInfo>[]
+            : await _discoverInterfaces();
+    final sourceAddrs = <InternetAddress>[];
+    final seenAddrs = <String>{};
+    for (final p in physicalIfaces) {
+      if (seenAddrs.add(p.address.address)) {
+        sourceAddrs.add(p.address);
+        if (sourceAddrs.length >= 2) break;
+      }
+    }
 
     Object? lastError = directError;
     final limit = min(ips.length, maxIpsToTry);
@@ -636,11 +849,12 @@ class DohResolver {
         defaultUserAgent,
     ];
 
-    // Layer 2 pass: DoH IP + physical sourceAddress (with fallback to unbound directDio).
+    // Layer 2 pass: DoH IP + physical sourceAddress (`pdp_ip0` / `en0`) with
+    // full HTTPS TLS SNI, falling back to unbound direct IP if needed.
     for (var i = 0; i < limit; i++) {
       final ip = ips[i];
       for (final ua in uaCandidates) {
-        if (primarySourceAddr != null) {
+        for (final sourceAddr in sourceAddrs) {
           try {
             final res = await _executeIpRequest<T>(
               originalUri: uri,
@@ -648,13 +862,13 @@ class DohResolver {
               userAgent: ua,
               callerHeaders: callerHeaders,
               responseType: responseType,
-              sourceAddress: primarySourceAddr,
+              sourceAddress: sourceAddr,
               receiveTimeout: receiveTimeout,
             );
             _workingProfiles[hostKey] = _WorkingBypassProfile(
               ip: ip,
               userAgent: ua,
-              sourceAddress: primarySourceAddr,
+              sourceAddress: sourceAddr,
               expiresAt: _clock().add(cacheTtl),
             );
             return res;
@@ -662,8 +876,14 @@ class DohResolver {
             rethrow;
           } catch (e) {
             lastError = e;
-            // If sourceAddress socket bind itself failed, fall through to unbound try.
           }
+        }
+
+        // When Step 2 already tried unbound direct on the exact same raw IPv4
+        // (and failed/timed out through utun), don't burn another connect timeout
+        // repeating the identical unbound socket — move straight to Layer 3 IP_BOUND_IF.
+        if (!hijacked && isPublicIpv4(uri.host) && sourceAddrs.isNotEmpty) {
+          continue;
         }
 
         try {
@@ -691,11 +911,13 @@ class DohResolver {
       _advanceCursor(hostKey);
     }
 
-    // Layer 3 pass (Darwin iOS/macOS HTTP only): kernel-level IP_BOUND_IF = 25.
-    if (_darwinBoundFetch != null && uri.scheme.toLowerCase() != 'https') {
+    // Layer 3 pass (Darwin iOS/macOS HTTP & HTTPS): kernel-level IP_BOUND_IF = 25.
+    final canDarwinBound =
+        isHttps ? _darwinBoundTlsFetch != null : _darwinBoundFetch != null;
+    if (canDarwinBound) {
       final ifaceNames = physicalIfaces.isNotEmpty
           ? <String>{for (final p in physicalIfaces) p.name}.toList()
-          : const <String>['en0'];
+          : const <String>['en0', 'pdp_ip0'];
 
       for (final ifaceName in ifaceNames) {
         for (var i = 0; i < limit; i++) {
@@ -739,10 +961,12 @@ class DohResolver {
 
   Future<({T data, String contentType, int statusCode})> _executeDirect<T>(
     String url, {
+    Dio? dio,
     required ResponseType responseType,
     required Map<String, String> headers,
     Duration? receiveTimeout,
   }) async {
+    final client = dio ?? _directDio;
     var currentUrl = url;
     for (var hop = 0; hop < 4; hop++) {
       final mergedHeaders = <String, dynamic>{
@@ -751,7 +975,7 @@ class DohResolver {
         'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
         ...headers,
       };
-      final resp = await _directDio.get<T>(
+      final resp = await client.get<T>(
         currentUrl,
         options: Options(
           headers: mergedHeaders,
@@ -786,9 +1010,9 @@ class DohResolver {
     InternetAddress? sourceAddress,
     Duration? receiveTimeout,
   }) async {
-    final dio = sourceAddress != null ? _getBoundDio(sourceAddress) : _directDio;
     var targetUri = originalUri;
     for (var hop = 0; hop < 4; hop++) {
+      final isHttps = targetUri.scheme.toLowerCase() == 'https';
       final path = targetUri.path.isEmpty ? '/' : targetUri.path;
       final pathAndQuery =
           targetUri.hasQuery ? '$path?${targetUri.query}' : path;
@@ -796,7 +1020,24 @@ class DohResolver {
           (targetUri.hasPort && targetUri.port != 80 && targetUri.port != 443)
               ? ':${targetUri.port}'
               : '';
-      final directIpUrl = 'http://$ip$portPart$pathAndQuery';
+
+      final Dio dio;
+      final String requestUrl;
+      if (isHttps) {
+        // Preserve full `https://domain/...` URL so `SecureSocket.secure` sends
+        // real TLS SNI & verifies certificates while dialing DoH `ip` directly.
+        dio = _hasCustomDirectDio
+            ? _directDio
+            : _getSniIpDio(
+                host: targetUri.host,
+                ip: ip,
+                sourceAddress: sourceAddress,
+              );
+        requestUrl = targetUri.toString();
+      } else {
+        dio = sourceAddress != null ? _getBoundDio(sourceAddress) : _directDio;
+        requestUrl = 'http://$ip$portPart$pathAndQuery';
+      }
 
       final mergedHeaders = <String, dynamic>{
         'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
@@ -807,7 +1048,7 @@ class DohResolver {
       };
 
       final resp = await dio.get<T>(
-        directIpUrl,
+        requestUrl,
         options: Options(
           headers: mergedHeaders,
           responseType: responseType,
@@ -829,7 +1070,7 @@ class DohResolver {
           }
         }
       }
-      return _validateResponse<T>(directIpUrl, resp, responseType);
+      return _validateResponse<T>(requestUrl, resp, responseType);
     }
     throw DioException(
       requestOptions: RequestOptions(path: originalUri.toString()),
@@ -847,14 +1088,15 @@ class DohResolver {
     required ResponseType responseType,
     Duration? receiveTimeout,
   }) async {
-    final fetchFn = _darwinBoundFetch!;
     var targetUri = originalUri;
     for (var hop = 0; hop < 4; hop++) {
+      final isHttps = targetUri.scheme.toLowerCase() == 'https';
       final path = targetUri.path.isEmpty ? '/' : targetUri.path;
       final pathAndQuery =
           targetUri.hasQuery ? '$path?${targetUri.query}' : path;
-      final port =
-          (targetUri.hasPort && targetUri.port > 0) ? targetUri.port : 80;
+      final port = (targetUri.hasPort && targetUri.port > 0)
+          ? targetUri.port
+          : (isHttps ? 443 : 80);
 
       final mergedHeaders = <String, String>{
         'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
@@ -864,16 +1106,31 @@ class DohResolver {
         'User-Agent': userAgent,
       };
 
-      final resp = await fetchFn(
-        ip: ip,
-        port: port,
-        hostHeader: targetUri.authority,
-        pathAndQuery: pathAndQuery,
-        interfaceName: interfaceName,
-        headers: mergedHeaders,
-        connectTimeout: const Duration(seconds: 6),
-        receiveTimeout: receiveTimeout ?? const Duration(seconds: 12),
-      );
+      final DarwinRawHttpResponse resp;
+      if (isHttps) {
+        resp = await _darwinBoundTlsFetch!(
+          ip: ip,
+          port: port,
+          hostHeader: targetUri.authority,
+          tlsHost: targetUri.host,
+          pathAndQuery: pathAndQuery,
+          interfaceName: interfaceName,
+          headers: mergedHeaders,
+          connectTimeout: const Duration(seconds: 4),
+          receiveTimeout: receiveTimeout ?? const Duration(seconds: 6),
+        );
+      } else {
+        resp = await _darwinBoundFetch!(
+          ip: ip,
+          port: port,
+          hostHeader: targetUri.authority,
+          pathAndQuery: pathAndQuery,
+          interfaceName: interfaceName,
+          headers: mergedHeaders,
+          connectTimeout: const Duration(seconds: 4),
+          receiveTimeout: receiveTimeout ?? const Duration(seconds: 6),
+        );
+      }
 
       final code = resp.statusCode;
       if (code >= 300 && code < 400 && resp.location.isNotEmpty) {
@@ -885,13 +1142,14 @@ class DohResolver {
         }
       }
 
+      final schemePrefix = isHttps ? 'https' : 'http';
       if (responseType == ResponseType.plain) {
         final text = utf8.decode(resp.bodyBytes, allowMalformed: true);
         final preview = text.length > 4096 ? text.substring(0, 4096) : text;
         if (isBlockedResponse(statusCode: code, body: preview)) {
           throw _DohBlockedException(
             statusCode: code,
-            url: 'http://$ip$pathAndQuery',
+            url: '$schemePrefix://$ip$pathAndQuery',
           );
         }
         return (
@@ -903,7 +1161,7 @@ class DohResolver {
         if (isBlockedResponse(statusCode: code)) {
           throw _DohBlockedException(
             statusCode: code,
-            url: 'http://$ip$pathAndQuery',
+            url: '$schemePrefix://$ip$pathAndQuery',
           );
         }
         return (

@@ -87,6 +87,60 @@ class HttpClient {
     return response.data ?? '';
   }
 
+  /// Fetches text via the normal system/VPN path first (fast timeout), then
+  /// automatically fails over to [dohResolver] (DoH IP + physical `pdp_ip0`/`en0`
+  /// TLS SNI + Darwin `IP_BOUND_IF = 25`) when the VPN/system path is blocked,
+  /// geo-restricted, or times out.
+  Future<String> getTextWithVpnOrDirectFallback(
+    String url, {
+    Map<String, String>? headers,
+    bool mobileUa = false,
+    Duration primaryTimeout = const Duration(milliseconds: 4500),
+    Duration fallbackTimeout = const Duration(seconds: 5),
+  }) async {
+    try {
+      final text = await getText(
+        url,
+        headers: headers,
+        mobileUa: mobileUa,
+        receiveTimeout: primaryTimeout,
+      ).timeout(primaryTimeout);
+      if (text.trim().isNotEmpty &&
+          !DohResolver.isBlockedResponse(statusCode: 200, body: text)) {
+        return text;
+      }
+    } catch (_) {
+      // Fall through to DoH + physical NIC direct bypass.
+    }
+    return getTextWithDohBypass(
+      url,
+      headers: headers,
+      receiveTimeout: fallbackTimeout,
+      forceBypass: true,
+    );
+  }
+
+  /// Resilient JSON fetch that tries the system/VPN path first (for GFW-blocked
+  /// APIs) and fails over cleanly to DoH + physical NIC TLS SNI direct bypass
+  /// (for domestic-only or VPN-throttled APIs).
+  Future<dynamic> getJsonWithVpnOrDirectFallback(
+    String url, {
+    Map<String, String>? headers,
+    bool mobileUa = false,
+    bool allowComments = false,
+    Duration primaryTimeout = const Duration(milliseconds: 4500),
+    Duration fallbackTimeout = const Duration(seconds: 5),
+  }) async {
+    final text = await getTextWithVpnOrDirectFallback(
+      url,
+      headers: headers,
+      mobileUa: mobileUa,
+      primaryTimeout: primaryTimeout,
+      fallbackTimeout: fallbackTimeout,
+    );
+    return decodeLenientJson(text, allowComments: allowComments);
+  }
+
   /// Fetches text via [dohResolver], automatically bypassing Clash Fake-IP
   /// (`198.18.0.0/15`), EdgeOne `567`, `404 MCP_VCLOUD_LIVE`, or timeouts.
   Future<String> getTextWithDohBypass(
