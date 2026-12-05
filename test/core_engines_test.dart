@@ -30,6 +30,7 @@ import 'package:cupo_x/core/utils/darwin_bound_http.dart';
 import 'package:cupo_x/core/utils/doh_resolver.dart';
 import 'package:cupo_x/core/utils/http_client.dart' as cupo_http;
 import 'package:cupo_x/core/utils/json_comment_stripper.dart';
+import 'package:cupo_x/core/utils/poster_url_sanitizer.dart';
 import 'package:cupo_x/core/utils/title_cleaner.dart';
 import 'package:dio/dio.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -4210,6 +4211,226 @@ https://cdn.example.invalid/ad/preroll.ts
             ),
           ),
         );
+      });
+    });
+
+    group('PosterUrlSanitizer, Sibling Poster Backfill & Dead-Host Fast-Fail', () {
+      test('filters MacCMS lazy-load placeholders, prioritizes data-* attrs, and strips TVBox suffixes', () {
+        for (final bad in const [
+          '',
+          '   ',
+          '/',
+          'data:image/gif;base64,R0lGODlhAQABAAAAACw=',
+          'https://cdn.example.com/static/blank.gif',
+          'https://cdn.example.com/img/lazyload.gif',
+          '/mxtheme/images/lazy.svg',
+          '/template/DYXS2/static/picture/loading.png',
+          'https://cdn.example.com/images/loading_cover.jpg',
+          'https://cdn.example.com/assets/nopic.png',
+          'https://cdn.example.com/assets/none.gif',
+          'https://cdn.example.com/assets/default.jpg',
+          'https://cdn.example.com/pixel/1x1.png',
+          'https://gimg0.baidu.com/gimg/app=2001&n=0&g=0n&src=cos.ffnews.cn/feedback/20251217/6941c9f5c06e2.jpg',
+        ]) {
+          expect(
+            PosterUrlSanitizer.sanitize(bad, baseUrl: 'https://pan.example.com'),
+            isEmpty,
+            reason: 'placeholder should sanitize to empty: $bad',
+          );
+        }
+
+        // Valid URLs & TVBox @Referer/@User-Agent suffix stripping & /db.php unwrap.
+        expect(
+          PosterUrlSanitizer.sanitize(
+            '/db.php?url=https://img2.doubanio.com/view/photo/s_ratio_poster/public/p2936709341.jpg',
+            baseUrl: 'http://edgeong.wogg.333232.xyz',
+          ),
+          'https://img2.doubanio.com/view/photo/s_ratio_poster/public/p2936709341.jpg',
+        );
+        expect(
+          PosterUrlSanitizer.sanitize(
+            'https://img2.doubanio.com/view/photo/s_ratio_poster/public/p2936709341.jpg?@Referer=https://servicewechat.com/wx/page-frame.html@User-Agent=Mozilla/5.0 (Windows NT 6.1)',
+          ),
+          'https://img2.doubanio.com/view/photo/s_ratio_poster/public/p2936709341.jpg',
+        );
+        expect(
+          PosterUrlSanitizer.sanitize(
+            '/upload/vod/2026/poster.jpg',
+            baseUrl: 'https://pan.example.com',
+          ),
+          'https://pan.example.com/upload/vod/2026/poster.jpg',
+        );
+
+        // PanSiteEngine enforces lazy-load attribute priority & strips placeholders to "".
+        final panEngine = PanSiteEngine();
+        const panSite = SiteConfig(
+          key: 'wogg_4k',
+          name: '玩偶哥哥 4K',
+          type: SiteType.panHtml,
+          apiUrl: 'http://edgeong.wogg.333232.xyz',
+        );
+        const html = '''
+        <div class="module-search-item">
+          <div class="video-cover"><div class="module-item-pic">
+            <img class="lazyload"
+              data-original="/template/static/loading.png"
+              data-lazy-src="/db.php?url=https://img2.doubanio.com/view/photo/s_ratio_poster/public/p2936709341.jpg"
+              src="https://cdn.example.com/blank.gif"
+              alt="小城良方（臻彩）">
+          </div></div>
+          <div class="video-info"><div class="video-info-header">
+            <a class="video-serial" href="/voddetail/132965.html">4K HDR 60帧</a>
+            <h3><a href="/voddetail/132965.html">小城良方（臻彩）</a></h3>
+          </div></div>
+        </div>
+        <div class="module-search-item">
+          <div class="video-cover"><div class="module-item-pic">
+            <img class="lazyload"
+              data-src="/mxtheme/images/lazy.svg"
+              src="https://gimg0.baidu.com/gimg/app=2001&n=0&g=0n&src=cos.ffnews.cn/feedback/20251217/6941c9f5c06e2.jpg"
+              alt="小城良方">
+          </div></div>
+          <div class="video-info"><div class="video-info-header">
+            <a class="video-serial" href="/voddetail/132964.html">完结</a>
+            <h3><a href="/voddetail/132964.html">小城良方</a></h3>
+          </div></div>
+        </div>
+        ''';
+        final items = panEngine.parseSearchHtml(html, panSite);
+        expect(items, hasLength(2));
+        expect(
+          items[0].posterUrl,
+          'https://img2.doubanio.com/view/photo/s_ratio_poster/public/p2936709341.jpg',
+        );
+        expect(items[1].posterUrl, isEmpty);
+
+        // CmsSourceEngine also cleans placeholder vod_pic & XML <pic>.
+        final cms = CmsSourceEngine();
+        const cmsSite = SiteConfig(
+          key: 'cms_clean',
+          name: 'CMS清洗站',
+          type: SiteType.cmsJson,
+          apiUrl: 'https://cms.example.com/api.php/provide/vod/',
+        );
+        final jsonRes = cms.parseJsonHome({
+          'list': [
+            {
+              'vod_id': 1,
+              'vod_name': '占位图测试',
+              'vod_pic': '/assets/nopic.gif',
+            },
+            {
+              'vod_id': 2,
+              'vod_name': '正常图测试',
+              'vod_pic': 'https://img9.doubanio.com/p1.jpg?@Referer=https://m.douban.com/',
+            },
+          ],
+        }, cmsSite);
+        expect(jsonRes.items[0].posterUrl, isEmpty);
+        expect(jsonRes.items[1].posterUrl, 'https://img9.doubanio.com/p1.jpg');
+      });
+
+      test('SourceManager.backfillMissingPosters borrows same-title posters within & across chunks and heals blocked URLs', () {
+        const doubanPoster =
+            'https://img2.doubanio.com/view/photo/s_ratio_poster/public/p2936709341.jpg';
+        const badBaiduProxy =
+            'https://gimg0.baidu.com/gimg/app=2001&n=0&g=0n&fmt=jpeg&src=p.bfvp26.com/upload/vod/broken.webp';
+
+        final chunks = [
+          const SearchChunk(
+            siteKey: 'wogg_4k',
+            siteName: '玩偶哥哥 4K',
+            isPanSite: true,
+            items: [
+              VodItem(
+                id: '132965',
+                siteKey: 'wogg_4k',
+                siteName: '玩偶哥哥 4K',
+                title: '小城良方（臻彩）',
+                posterUrl: doubanPoster,
+                remarks: '4K HDR 60帧',
+              ),
+              VodItem(
+                id: '132964',
+                siteKey: 'wogg_4k',
+                siteName: '玩偶哥哥 4K',
+                title: '小城良方',
+                posterUrl: '',
+                remarks: '完结',
+              ),
+              VodItem(
+                id: '132966',
+                siteKey: 'wogg_4k',
+                siteName: '玩偶哥哥 4K',
+                title: '小城良方 4K',
+                posterUrl: badBaiduProxy,
+                remarks: '高码',
+              ),
+            ],
+          ),
+          const SearchChunk(
+            siteKey: 'huban_4k',
+            siteName: '虎斑 4K 网盘',
+            isPanSite: true,
+            items: [
+              VodItem(
+                id: '9001',
+                siteKey: 'huban_4k',
+                siteName: '虎斑 4K 网盘',
+                title: '独孤求败',
+                posterUrl: '',
+              ),
+            ],
+          ),
+        ];
+
+        final healed = SourceManager.backfillMissingPosters(
+          chunks,
+          blockedUrls: {badBaiduProxy},
+          externalPosters: {
+            SourceManager.posterLookupKey('独孤求败'):
+                'https://img1.doubanio.com/dugu.jpg',
+          },
+        );
+
+        expect(healed[0].items[0].posterUrl, doubanPoster);
+        expect(healed[0].items[1].posterUrl, doubanPoster);
+        expect(healed[0].items[2].posterUrl, doubanPoster);
+        expect(healed[1].items[0].posterUrl, 'https://img1.doubanio.com/dugu.jpg');
+      });
+
+      test('PanSiteEngine.search fast-fails on host-level TLS/connect error instead of probing all 4 routes', () async {
+        var requestCount = 0;
+        final deadDio = Dio()
+          ..httpClientAdapter = _MockDohAdapter((options) async {
+            requestCount++;
+            throw DioException(
+              requestOptions: options,
+              type: DioExceptionType.connectionError,
+              message: 'SSL_ERROR_SYSCALL',
+            );
+          });
+        final doh = DohResolver(
+          directDio: deadDio,
+          dohDio: deadDio,
+          lookupHost: (_) async => [InternetAddress('1.2.3.4')],
+          enableDarwinBoundIf: false,
+        );
+        final engine = PanSiteEngine(
+          httpClient: cupo_http.HttpClient(dio: deadDio, dohResolver: doh),
+        );
+        const deadSite = SiteConfig(
+          key: 'ouge_4k',
+          name: '欧歌 4K 网盘',
+          type: SiteType.panHtml,
+          apiUrl: 'https://woog.nxog.eu.org',
+        );
+
+        final res = await engine.search(deadSite, '小城良方');
+        expect(res, isEmpty);
+        // Should stop immediately after first search route fails at host level
+        // rather than retrying 3 additional MacCMS routes on the same dead host.
+        expect(requestCount, 1);
       });
     });
   });

@@ -1,3 +1,4 @@
+import 'package:dio/dio.dart';
 import 'package:html/dom.dart';
 import 'package:html/parser.dart' as html_parser;
 
@@ -7,6 +8,7 @@ import '../models/site_config.dart';
 import '../models/vod_item.dart';
 import '../utils/doh_resolver.dart';
 import '../utils/http_client.dart';
+import '../utils/poster_url_sanitizer.dart';
 import '../utils/title_cleaner.dart';
 
 /// Generic MacCMS pan-directory HTML parser (`package:html`) supporting
@@ -544,8 +546,19 @@ class PanSiteEngine {
             validRouteIndex: candidate.routeIndex,
           );
         }
+      } on DohRouteNotFoundException {
+        // Explicit 404/410 route miss — try next MacCMS search route.
+      } on DioException catch (e) {
+        final status = e.response?.statusCode ?? 0;
+        if (status == 404 || status == 410) {
+          // Route not found — try next MacCMS search route.
+          continue;
+        }
+        // Host-level failure (DNS NODATA, TLS handshake error, connection
+        // timeout/refused, WAF block): stop probing extra routes on a dead host.
+        break;
       } catch (_) {
-        // Try next MacCMS search route.
+        // Try next MacCMS search route for non-network parse anomalies.
       }
     }
     return (items: const <VodItem>[], validRouteIndex: null);
@@ -613,7 +626,7 @@ class PanSiteEngine {
       '.module-info-poster img, .stui-content__thumb img, '
       '.myui-content__thumb img, .lazyload',
     );
-    final posterUrl = _resolveImageUrl(site.apiUrl, _extractImageSrc(posterEl));
+    final posterUrl = _extractImageSrc(posterEl, baseUrl: site.apiUrl);
 
     final rawContent = _firstNonEmpty([
       doc.querySelector('.module-info-introduction-content')?.text,
@@ -797,12 +810,14 @@ class PanSiteEngine {
     ]);
     if (title.isEmpty) return null;
 
-    final img = card.querySelector('img');
-    var rawPic = _extractImageSrc(img);
-    if (rawPic.isEmpty) {
-      rawPic = _extractImageSrc(anchor);
+    var posterUrl = '';
+    for (final img in card.querySelectorAll('img')) {
+      posterUrl = _extractImageSrc(img, baseUrl: site.apiUrl);
+      if (posterUrl.isNotEmpty) break;
     }
-    final posterUrl = _resolveImageUrl(site.apiUrl, rawPic);
+    if (posterUrl.isEmpty) {
+      posterUrl = _extractImageSrc(anchor, baseUrl: site.apiUrl);
+    }
 
     final rawRemarks = _firstNonEmpty([
       card.querySelector('.module-item-note')?.text,
@@ -1058,18 +1073,44 @@ class PanSiteEngine {
     return '${uri.scheme}://${uri.authority}';
   }
 
-  static String _extractImageSrc(Element? el) {
+  /// Exposes placeholder-URL detection for unit tests and sibling modules.
+  static bool isPlaceholderPosterUrl(String url) =>
+      PosterUrlSanitizer.isPlaceholderUrl(url);
+
+  /// Exposes normalized poster sanitization for unit tests and sibling modules.
+  static String sanitizePosterUrl(String rawUrl, {String baseUrl = ''}) =>
+      PosterUrlSanitizer.sanitize(rawUrl, baseUrl: baseUrl);
+
+  static String _extractImageSrc(Element? el, {String baseUrl = ''}) {
     if (el == null) return '';
-    for (final attr in const ['data-original', 'data-src', 'data-echo', 'src']) {
+    // Lazy-load real poster attributes ALWAYS take strict priority over `src`,
+    // and any placeholder image (1x1 transparent GIF, loading.png, lazy.svg,
+    // nopic, data:image/, bare `/`) is rejected so it never masks real posters
+    // or PosterCard's placeholder UI.
+    for (final attr in const [
+      'data-original',
+      'data-src',
+      'data-lazy-src',
+      'data-lazyload',
+      'data-echo',
+      'data-url',
+      'data-img',
+      'src',
+    ]) {
       final val = (el.attributes[attr] ?? '').trim();
-      if (val.isNotEmpty && !val.startsWith('data:image')) {
-        return val;
+      if (val.isEmpty) continue;
+      final sanitized = PosterUrlSanitizer.sanitize(val, baseUrl: baseUrl);
+      if (sanitized.isNotEmpty) {
+        return sanitized;
       }
     }
     final style = (el.attributes['style'] ?? '').trim();
     if (style.isNotEmpty) {
       final m = _bgImageUrlRegex.firstMatch(style);
-      if (m != null) return (m.group(1) ?? '').trim();
+      if (m != null) {
+        final rawBg = (m.group(1) ?? '').trim();
+        return PosterUrlSanitizer.sanitize(rawBg, baseUrl: baseUrl);
+      }
     }
     return '';
   }
@@ -1101,27 +1142,6 @@ class PanSiteEngine {
       return item.copyWith(posterUrl: proxied);
     } catch (_) {
       return item;
-    }
-  }
-
-  static String _resolveImageUrl(String baseUrl, String src) {
-    var s = src.trim();
-    if (s.isEmpty) return '';
-    // Unwrap MacCMS `/db.php?url=https://img*.doubanio.com/...` image proxies
-    // so posters load directly without bouncing through a WAF-protected site.
-    final dbIdx = s.indexOf('/db.php?url=');
-    if (dbIdx >= 0) {
-      final inner = s.substring(dbIdx + '/db.php?url='.length).trim();
-      if (inner.startsWith('http://') || inner.startsWith('https://')) {
-        return inner;
-      }
-    }
-    if (s.startsWith('http://') || s.startsWith('https://')) return s;
-    if (s.startsWith('//')) return 'https:$s';
-    try {
-      return Uri.parse(baseUrl).resolve(s).toString();
-    } catch (_) {
-      return s;
     }
   }
 

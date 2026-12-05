@@ -5,6 +5,7 @@ import 'package:material_ui/material_ui.dart';
 import '../../core/cloud/pan_resolver.dart';
 import '../../core/metadata/media_meta_service.dart';
 import '../../core/models/vod_item.dart';
+import '../../core/utils/poster_url_sanitizer.dart';
 import '../../core/utils/title_cleaner.dart';
 import '../theme/cupo_theme.dart';
 
@@ -27,8 +28,10 @@ class PosterCard extends StatefulWidget {
     this.onTap,
     this.onHighlight,
     this.onLongPress,
+    this.onPosterInvalid,
     this.width,
     this.focusNode,
+    @visibleForTesting this.debugImageProvider,
   });
 
   final String title;
@@ -43,8 +46,16 @@ class PosterCard extends StatefulWidget {
   final VoidCallback? onTap;
   final VoidCallback? onHighlight;
   final VoidCallback? onLongPress;
+  final ValueChanged<String>? onPosterInvalid;
   final double? width;
   final FocusNode? focusNode;
+  final ImageProvider? debugImageProvider;
+
+  /// Returns `true` when decoded image dimensions indicate a tracking pixel,
+  /// 1x1 transparent lazy-load GIF, or proxy error stub (e.g. Baidu `gimg0`
+  /// 4x8 transparent GIF returned with HTTP 200).
+  static bool isSuspiciousTinyImage(int width, int height) =>
+      width <= 16 || height <= 16;
 
   /// Builds a concise corner badge distinguishing `直连` vs `网盘` (including
   /// concrete drive names like `网盘 · 夸克 / 百度` when [playSources] are known).
@@ -107,8 +118,29 @@ class PosterCard extends StatefulWidget {
 class _PosterCardState extends State<PosterCard> {
   bool _hovered = false;
   bool _focused = false;
+  String? _reportedInvalidUrl;
 
   bool get _active => _hovered || _focused;
+
+  void _notifyPosterInvalid(String url) {
+    final trimmed = url.trim();
+    if (trimmed.isEmpty || _reportedInvalidUrl == trimmed) return;
+    _reportedInvalidUrl = trimmed;
+    final cb = widget.onPosterInvalid;
+    if (cb == null) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      cb(trimmed);
+    });
+  }
+
+  @override
+  void didUpdateWidget(covariant PosterCard oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.posterUrl.trim() != widget.posterUrl.trim()) {
+      _reportedInvalidUrl = null;
+    }
+  }
 
   void _setHovered(bool value) {
     if (_hovered == value) return;
@@ -404,7 +436,16 @@ class _PosterCardState extends State<PosterCard> {
 
   Widget _buildPosterImage() {
     final url = widget.posterUrl.trim();
-    if (url.isEmpty) {
+    if (widget.debugImageProvider != null) {
+      return _GuardedPosterImage(
+        imageProvider: widget.debugImageProvider!,
+        placeholder: _buildPlaceholder(),
+        onInvalidImage: () => _notifyPosterInvalid(
+          url.isNotEmpty ? url : 'debug://poster',
+        ),
+      );
+    }
+    if (url.isEmpty || PosterUrlSanitizer.isPlaceholderUrl(url)) {
       return _buildPlaceholder();
     }
     return CachedNetworkImage(
@@ -412,8 +453,16 @@ class _PosterCardState extends State<PosterCard> {
       httpHeaders: MediaMetaService.imageHeadersFor(url),
       fit: BoxFit.cover,
       fadeInDuration: const Duration(milliseconds: 180),
+      imageBuilder: (_, imageProvider) => _GuardedPosterImage(
+        imageProvider: imageProvider,
+        placeholder: _buildPlaceholder(),
+        onInvalidImage: () => _notifyPosterInvalid(url),
+      ),
       placeholder: (_, _) => _buildPlaceholder(),
-      errorWidget: (_, _, _) => _buildPlaceholder(),
+      errorWidget: (_, _, _) {
+        _notifyPosterInvalid(url);
+        return _buildPlaceholder();
+      },
     );
   }
 
@@ -449,6 +498,115 @@ class _PosterCardState extends State<PosterCard> {
           ),
         ],
       ),
+    );
+  }
+}
+
+/// Inspects the decoded `ui.Image` dimensions before painting so HTTP 200
+/// 1x1 / 4x8 transparent lazy-load GIFs or proxy error stubs NEVER mask
+/// [PosterCard]'s placeholder with a blank black box.
+class _GuardedPosterImage extends StatefulWidget {
+  const _GuardedPosterImage({
+    required this.imageProvider,
+    required this.placeholder,
+    required this.onInvalidImage,
+  });
+
+  final ImageProvider imageProvider;
+  final Widget placeholder;
+  final VoidCallback onInvalidImage;
+
+  @override
+  State<_GuardedPosterImage> createState() => _GuardedPosterImageState();
+}
+
+class _GuardedPosterImageState extends State<_GuardedPosterImage> {
+  ImageStream? _stream;
+  ImageStreamListener? _listener;
+  bool? _isValidImage;
+  bool _notifiedInvalid = false;
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _resolveProvider();
+  }
+
+  @override
+  void didUpdateWidget(covariant _GuardedPosterImage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.imageProvider != widget.imageProvider) {
+      _isValidImage = null;
+      _notifiedInvalid = false;
+      _resolveProvider();
+    }
+  }
+
+  @override
+  void dispose() {
+    _detachStream();
+    super.dispose();
+  }
+
+  void _detachStream() {
+    if (_stream != null && _listener != null) {
+      _stream!.removeListener(_listener!);
+    }
+    _stream = null;
+    _listener = null;
+  }
+
+  void _resolveProvider() {
+    _detachStream();
+    final stream = widget.imageProvider.resolve(
+      createLocalImageConfiguration(context),
+    );
+    final listener = ImageStreamListener(
+      (ImageInfo info, bool synchronousCall) {
+        final tiny = PosterCard.isSuspiciousTinyImage(
+          info.image.width,
+          info.image.height,
+        );
+        final nextValid = !tiny;
+        if (tiny && !_notifiedInvalid) {
+          _notifiedInvalid = true;
+          widget.onInvalidImage();
+        }
+        if (mounted && _isValidImage != nextValid) {
+          if (synchronousCall) {
+            _isValidImage = nextValid;
+          } else {
+            setState(() => _isValidImage = nextValid);
+          }
+        }
+      },
+      onError: (_, _) {
+        if (!_notifiedInvalid) {
+          _notifiedInvalid = true;
+          widget.onInvalidImage();
+        }
+        if (mounted && _isValidImage != false) {
+          setState(() => _isValidImage = false);
+        }
+      },
+    );
+    _stream = stream;
+    _listener = listener;
+    stream.addListener(listener);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (_isValidImage != true) {
+      return widget.placeholder;
+    }
+    return Image(
+      image: widget.imageProvider,
+      fit: BoxFit.cover,
+      width: double.infinity,
+      height: double.infinity,
+      gaplessPlayback: true,
+      errorBuilder: (_, _, _) => widget.placeholder,
     );
   }
 }

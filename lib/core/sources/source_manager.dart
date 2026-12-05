@@ -11,6 +11,7 @@ import '../models/site_config.dart';
 import '../models/vod_item.dart';
 import '../storage/storage_service.dart';
 import '../utils/http_client.dart';
+import '../utils/poster_url_sanitizer.dart';
 import '../utils/title_cleaner.dart';
 import 'cms_source_engine.dart';
 import 'douban_discovery_engine.dart';
@@ -524,6 +525,8 @@ class SourceManager extends ChangeNotifier {
           .toList();
       final normalSites = candidates.where((s) => !isPanPrioritySite(s)).toList();
 
+      final sharedPostersByTitle = <String, String>{};
+
       Future<void> runBatch(
         List<SiteConfig> batch,
         bool isPan, {
@@ -539,10 +542,25 @@ class SourceManager extends ChangeNotifier {
             if (nextIndex >= batch.length) return;
             final site = batch[nextIndex++];
             try {
-              final items = await (site.type == SiteType.panHtml
+              final rawItems = await (site.type == SiteType.panHtml
                       ? _panSiteEngine.search(site, kw)
                       : _cmsEngine.search(site, kw))
                   .timeout(const Duration(seconds: 10));
+              final items = backfillMissingPostersInItems(
+                rawItems,
+                externalPosters: sharedPostersByTitle,
+              );
+              for (final item in items) {
+                final key = posterLookupKey(item.title);
+                final sanitized = PosterUrlSanitizer.sanitize(item.posterUrl);
+                if (key.isEmpty || sanitized.isEmpty) continue;
+                final existing = sharedPostersByTitle[key];
+                if (existing == null ||
+                    _posterQualityScore(sanitized) >
+                        _posterQualityScore(existing)) {
+                  sharedPostersByTitle[key] = sanitized;
+                }
+              }
               if (!cancelled && !controller.isClosed) {
                 controller.add(
                   SearchChunk(
@@ -602,6 +620,158 @@ class SourceManager extends ChangeNotifier {
     }();
 
     return controller.stream;
+  }
+
+  /// Canonical normalized title key used to match sibling entries of the same
+  /// movie/series across sites (e.g. `小城良方（臻彩）` and `小城良方` both map
+  /// to `小城良方`).
+  static String posterLookupKey(String rawTitle) {
+    final cleaned = TitleCleaner.cleanTitle(rawTitle);
+    return TitleCleaner.normalizeKey(cleaned.isNotEmpty ? cleaned : rawTitle);
+  }
+
+  static int _posterQualityScore(String url) {
+    final lower = url.toLowerCase();
+    if (lower.contains('doubanio.com') || lower.contains('tmdb.org')) {
+      return 3;
+    }
+    if (lower.contains('gimg0.baidu.com') ||
+        lower.contains('gimg1.baidu.com') ||
+        lower.contains('gimg2.baidu.com')) {
+      return 1;
+    }
+    return 2;
+  }
+
+  static bool _isUsablePosterUrl(String url, Set<String> blockedUrls) {
+    final trimmed = url.trim();
+    if (trimmed.isEmpty) return false;
+    if (blockedUrls.contains(trimmed)) return false;
+    return !PosterUrlSanitizer.isPlaceholderUrl(trimmed);
+  }
+
+  /// Borrows valid posters among sibling items sharing the same cleaned title
+  /// (plus optional [externalPosters], e.g. Douban fallback URLs), while
+  /// replacing any empty, placeholder, or runtime-failed ([blockedUrls]) URL.
+  static List<VodItem> backfillMissingPostersInItems(
+    List<VodItem> items, {
+    Set<String> blockedUrls = const {},
+    Map<String, String> externalPosters = const {},
+  }) {
+    if (items.isEmpty) return items;
+
+    final bestByKey = <String, String>{};
+    void registerCandidate(String key, String rawUrl) {
+      if (key.isEmpty) return;
+      final url = PosterUrlSanitizer.sanitize(rawUrl);
+      if (url.isEmpty || blockedUrls.contains(url)) return;
+      final existing = bestByKey[key];
+      if (existing == null ||
+          _posterQualityScore(url) > _posterQualityScore(existing)) {
+        bestByKey[key] = url;
+      }
+    }
+
+    for (final entry in externalPosters.entries) {
+      registerCandidate(entry.key, entry.value);
+    }
+    for (final item in items) {
+      if (_isUsablePosterUrl(item.posterUrl, blockedUrls)) {
+        registerCandidate(posterLookupKey(item.title), item.posterUrl);
+      }
+    }
+
+    var changed = false;
+    final out = <VodItem>[];
+    for (final item in items) {
+      final usable = _isUsablePosterUrl(item.posterUrl, blockedUrls);
+      if (usable) {
+        out.add(item);
+        continue;
+      }
+      final key = posterLookupKey(item.title);
+      final borrowed = bestByKey[key] ?? '';
+      if (borrowed != item.posterUrl) {
+        changed = true;
+        out.add(item.copyWith(posterUrl: borrowed));
+      } else {
+        out.add(item);
+      }
+    }
+    return changed ? out : items;
+  }
+
+  /// Cross-chunk sibling poster backfill for aggregated search results:
+  /// whenever any card has an empty, placeholder, or runtime-broken poster URL,
+  /// it inherits the best valid poster from any same-title entry across all
+  /// accumulated [chunks] (or [externalPosters] from Douban fallback).
+  static List<SearchChunk> backfillMissingPosters(
+    List<SearchChunk> chunks, {
+    Set<String> blockedUrls = const {},
+    Map<String, String> externalPosters = const {},
+  }) {
+    if (chunks.isEmpty) return chunks;
+
+    final bestByKey = <String, String>{};
+    void registerCandidate(String key, String rawUrl) {
+      if (key.isEmpty) return;
+      final url = PosterUrlSanitizer.sanitize(rawUrl);
+      if (url.isEmpty || blockedUrls.contains(url)) return;
+      final existing = bestByKey[key];
+      if (existing == null ||
+          _posterQualityScore(url) > _posterQualityScore(existing)) {
+        bestByKey[key] = url;
+      }
+    }
+
+    for (final entry in externalPosters.entries) {
+      registerCandidate(entry.key, entry.value);
+    }
+    for (final chunk in chunks) {
+      for (final item in chunk.items) {
+        if (_isUsablePosterUrl(item.posterUrl, blockedUrls)) {
+          registerCandidate(posterLookupKey(item.title), item.posterUrl);
+        }
+      }
+    }
+
+    var anyChanged = false;
+    final updatedChunks = <SearchChunk>[];
+    for (final chunk in chunks) {
+      var chunkChanged = false;
+      final updatedItems = <VodItem>[];
+      for (final item in chunk.items) {
+        final usable = _isUsablePosterUrl(item.posterUrl, blockedUrls);
+        if (usable) {
+          updatedItems.add(item);
+          continue;
+        }
+        final key = posterLookupKey(item.title);
+        final borrowed = bestByKey[key] ?? '';
+        if (borrowed != item.posterUrl) {
+          chunkChanged = true;
+          updatedItems.add(item.copyWith(posterUrl: borrowed));
+        } else {
+          updatedItems.add(item);
+        }
+      }
+      if (chunkChanged) {
+        anyChanged = true;
+        updatedChunks.add(
+          SearchChunk(
+            siteKey: chunk.siteKey,
+            siteName: chunk.siteName,
+            isPanSite: chunk.isPanSite,
+            items: updatedItems,
+            completed: chunk.completed,
+            error: chunk.error,
+          ),
+        );
+      } else {
+        updatedChunks.add(chunk);
+      }
+    }
+    return anyChanged ? updatedChunks : chunks;
   }
 
   /// Deterministically sorts accumulated search chunks:

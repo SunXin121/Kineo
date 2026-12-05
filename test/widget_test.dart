@@ -1,8 +1,11 @@
 import 'dart:io';
+import 'dart:ui' as ui;
 
 import 'package:cupo_x/core/cloud/baidu_drive.dart';
 import 'package:cupo_x/core/cloud/pan_resolver.dart';
 import 'package:cupo_x/core/cloud/quark_drive.dart';
+import 'package:cupo_x/core/metadata/media_meta_service.dart';
+import 'package:cupo_x/core/models/media_meta.dart';
 import 'package:cupo_x/core/models/playback_models.dart';
 import 'package:cupo_x/core/models/site_config.dart';
 import 'package:cupo_x/core/models/vod_item.dart';
@@ -1570,6 +1573,229 @@ void main() {
     );
     expect(tester.takeException(), isNull);
   });
+
+  testWidgets(
+      'PosterCard rejects 1x1 & 4x8 transparent GIFs with placeholder UI and fires onPosterInvalid',
+      (WidgetTester tester) async {
+    // Authentic 4x8 transparent GIF89a (same byte signature returned by gimg0.baidu.com on error).
+    final tiny4x8Gif = Uint8List.fromList([
+      0x47, 0x49, 0x46, 0x38, 0x39, 0x61, 0x04, 0x00, 0x08, 0x00, 0x91, 0x02,
+      0x00, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0x00, 0x00,
+      0x00, 0x21, 0xf9, 0x04, 0x01, 0x00, 0x00, 0x02, 0x00, 0x2c, 0x00, 0x00,
+      0x00, 0x00, 0x04, 0x00, 0x08, 0x00, 0x00, 0x02, 0x05, 0x94, 0x8f, 0xa9,
+      0x8b, 0x05, 0x00, 0x3b,
+    ]);
+
+    // Generate a valid 32x48 PNG poster for the positive control assertion.
+    final validPng = await tester.runAsync(() async {
+      final recorder = ui.PictureRecorder();
+      final canvas = Canvas(recorder);
+      canvas.drawRect(
+        const Rect.fromLTWH(0, 0, 32, 48),
+        Paint()..color = const Color(0xFF3366CC),
+      );
+      final picture = recorder.endRecording();
+      final img = await picture.toImage(32, 48);
+      final data = await img.toByteData(format: ui.ImageByteFormat.png);
+      img.dispose();
+      return data!.buffer.asUint8List();
+    });
+
+    final invalidUrls = <String>[];
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: CupoTheme.build(),
+        home: Scaffold(
+          body: Row(
+            children: [
+              PosterCard(
+                key: const ValueKey('tiny_gif_card'),
+                width: 140,
+                title: '小城良方',
+                remarks: '完结',
+                posterUrl: 'https://gimg0.baidu.com/fake-4x8.gif',
+                debugImageProvider: MemoryImage(tiny4x8Gif),
+                onPosterInvalid: invalidUrls.add,
+              ),
+              PosterCard(
+                key: const ValueKey('valid_png_card'),
+                width: 140,
+                title: '小城良方（臻彩）',
+                remarks: '4K HDR 60帧',
+                posterUrl: 'https://img2.doubanio.com/valid.jpg',
+                debugImageProvider: MemoryImage(validPng!),
+                onPosterInvalid: invalidUrls.add,
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+    await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 50)));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 50));
+
+    // Tiny 4x8 card must fall back to movie icon placeholder and fire callback.
+    expect(
+      find.descendant(
+        of: find.byKey(const ValueKey('tiny_gif_card')),
+        matching: find.byIcon(Icons.movie_creation_outlined),
+      ),
+      findsOneWidget,
+    );
+    expect(invalidUrls, ['https://gimg0.baidu.com/fake-4x8.gif']);
+
+    // Valid 32x48 poster renders Image without showing placeholder or firing callback.
+    expect(
+      find.descendant(
+        of: find.byKey(const ValueKey('valid_png_card')),
+        matching: find.byType(Image),
+      ),
+      findsOneWidget,
+    );
+    expect(
+      find.descendant(
+        of: find.byKey(const ValueKey('valid_png_card')),
+        matching: find.byIcon(Icons.movie_creation_outlined),
+      ),
+      findsNothing,
+    );
+  });
+
+  testWidgets(
+      'SearchPage backfills same-title missing poster from sibling & falls back to Douban MediaMetaService',
+      (WidgetTester tester) async {
+    SharedPreferences.setMockInitialValues({});
+    final tempDir = Directory.systemTemp.createTempSync('cupox_poster_backfill_');
+    const pathProviderChannel = MethodChannel('plugins.flutter.io/path_provider');
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(pathProviderChannel, (call) async {
+      if (call.method == 'getTemporaryDirectory' ||
+          call.method == 'getApplicationSupportDirectory') {
+        return tempDir.path;
+      }
+      return null;
+    });
+    addTearDown(() {
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(pathProviderChannel, null);
+      if (tempDir.existsSync()) tempDir.deleteSync(recursive: true);
+    });
+
+    final env = await tester.runAsync(() async {
+      final storage = StorageService(supportDirectory: tempDir);
+      await storage.init();
+      await storage.setDoubanScrapeEnabled(true);
+      await storage.saveSites(const [
+        SiteConfig(
+          key: 'wogg_4k',
+          name: '玩偶哥哥 4K',
+          type: SiteType.panHtml,
+          apiUrl: 'http://edgeong.wogg.333232.xyz',
+        ),
+      ]);
+      final metaService = _MockDoubanPosterMetaService(storage: storage);
+      final manager = SourceManager(
+        storage: storage,
+        panSiteEngine: _MockMissingPosterPanEngine(),
+        mediaMetaService: metaService,
+      );
+      await manager.init();
+      return (manager: manager, metaService: metaService);
+    });
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: CupoTheme.build(),
+        home: Scaffold(
+          body: SearchPage(
+            sourceManager: env!.manager,
+            externalQuery: '小城良方',
+            externalQueryNonce: 1,
+            onOpenDetail: (_) {},
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+    await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 80)));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 100));
+
+    final cards = tester.widgetList<PosterCard>(find.byType(PosterCard)).toList();
+    expect(cards, hasLength(3));
+    // Card 1 & Card 2 both share cleaned title `小城良方`: Card 2 borrows Card 1's Douban poster!
+    expect(
+      cards[0].posterUrl,
+      'https://img2.doubanio.com/view/photo/s_ratio_poster/public/p2936709341.jpg',
+    );
+    expect(
+      cards[1].posterUrl,
+      'https://img2.doubanio.com/view/photo/s_ratio_poster/public/p2936709341.jpg',
+    );
+    // Card 3 (`无图新剧`) had no sibling poster -> silently backfilled via MediaMetaService!
+    expect(cards[2].posterUrl, 'https://img9.doubanio.com/douban_fallback.jpg');
+    expect(env.metaService.queriedTitles, ['无图新剧']);
+  });
+}
+
+class _MockMissingPosterPanEngine extends PanSiteEngine {
+  @override
+  Future<List<VodItem>> search(
+    SiteConfig site,
+    String keyword, {
+    int page = 1,
+  }) async {
+    return const [
+      VodItem(
+        id: '132965',
+        siteKey: 'wogg_4k',
+        siteName: '玩偶哥哥 4K',
+        title: '小城良方（臻彩）',
+        posterUrl:
+            'https://img2.doubanio.com/view/photo/s_ratio_poster/public/p2936709341.jpg',
+        remarks: '4K HDR 60帧',
+      ),
+      VodItem(
+        id: '132964',
+        siteKey: 'wogg_4k',
+        siteName: '玩偶哥哥 4K',
+        title: '小城良方',
+        posterUrl: '',
+        remarks: '完结',
+      ),
+      VodItem(
+        id: '132999',
+        siteKey: 'wogg_4k',
+        siteName: '玩偶哥哥 4K',
+        title: '无图新剧',
+        posterUrl: '',
+        remarks: '更新至2集',
+      ),
+    ];
+  }
+}
+
+class _MockDoubanPosterMetaService extends MediaMetaService {
+  _MockDoubanPosterMetaService({required super.storage});
+
+  final List<String> queriedTitles = [];
+
+  @override
+  Future<MediaMeta?> fetchMeta(
+    String rawTitle, {
+    String rawYear = '',
+  }) async {
+    queriedTitles.add(rawTitle);
+    if (rawTitle == '无图新剧') {
+      return MediaMeta(
+        cleanTitle: '无图新剧',
+        posterUrl: 'https://img9.doubanio.com/douban_fallback.jpg',
+        cachedAt: DateTime.now().millisecondsSinceEpoch,
+      );
+    }
+    return null;
+  }
 }
 
 class _MockWidgetPanResolver extends PanResolver {

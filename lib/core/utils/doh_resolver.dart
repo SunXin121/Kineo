@@ -606,8 +606,9 @@ class DohResolver {
     }
 
     // 3. DoH IP resolution + Layer 2 (sourceAddress) + Layer 3 (Darwin IP_BOUND_IF).
+    final hadCachedIps = _ipCache.containsKey(hostKey);
     var ips = await resolveA(uri.host);
-    if (ips.isEmpty) {
+    if (ips.isEmpty && hadCachedIps) {
       ips = await resolveA(uri.host, forceRefresh: true);
     }
     if (ips.isEmpty) {

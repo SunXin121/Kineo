@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:collection';
 
 import 'package:material_ui/material_ui.dart';
 
@@ -6,6 +7,8 @@ import '../../core/models/playback_models.dart';
 import '../../core/models/vod_item.dart';
 import '../../core/sources/pinyin_suggest_service.dart';
 import '../../core/sources/source_manager.dart';
+import '../../core/utils/poster_url_sanitizer.dart';
+import '../../core/utils/title_cleaner.dart';
 import '../theme/cupo_theme.dart';
 import '../widgets/poster_card.dart';
 import '../widgets/tv_focusable.dart';
@@ -41,9 +44,19 @@ class _SearchPageState extends State<SearchPage> {
   final FocusNode _firstResultFocusNode =
       FocusNode(debugLabel: 'SearchFirstResult');
 
+  static const int _maxDoubanBackfillsPerSearch = 8;
+  static const int _maxDoubanBackfillConcurrency = 2;
+
   StreamSubscription<SearchChunk>? _searchSub;
   Timer? _suggestDebounce;
   final List<SearchChunk> _chunks = [];
+  final Set<String> _brokenPosterUrls = {};
+  final Map<String, String> _doubanBackfilledPosters = {};
+  final Set<String> _doubanAttemptedKeys = {};
+  final Queue<({String key, String title, String year})> _doubanQueue =
+      Queue<({String key, String title, String year})>();
+  int _doubanInFlight = 0;
+  int _searchSeq = 0;
   List<String> _suggestions = const [];
   bool _isSearching = false;
   bool _isSuggesting = false;
@@ -163,6 +176,7 @@ class _SearchPageState extends State<SearchPage> {
     if (kw.isEmpty) return;
 
     _searchSub?.cancel();
+    _searchSeq++;
     widget.sourceManager.storage.addSearchHistory(kw);
 
     final isInitials = PinyinSuggestService.isPinyinInitialQuery(kw);
@@ -171,6 +185,11 @@ class _SearchPageState extends State<SearchPage> {
       _isSearching = true;
       _selectedSiteFilter = '';
       _chunks.clear();
+      _brokenPosterUrls.clear();
+      _doubanBackfilledPosters.clear();
+      _doubanAttemptedKeys.clear();
+      _doubanQueue.clear();
+      _doubanInFlight = 0;
       _pendingFocusFirstResult = focusFirstResultOnArrive;
       if (!isInitials) {
         _suggestions = const [];
@@ -183,11 +202,13 @@ class _SearchPageState extends State<SearchPage> {
       _fetchSuggestions(kw);
     }
 
+    final currentSearchSeq = _searchSeq;
     _searchSub = widget.sourceManager.searchStream(kw).listen(
       (chunk) {
-        if (!mounted) return;
+        if (!mounted || currentSearchSeq != _searchSeq) return;
         if (chunk.completed) {
           setState(() => _isSearching = false);
+          _scheduleDoubanPosterBackfills(currentSearchSeq);
           return;
         }
         if (chunk.items.isNotEmpty) {
@@ -197,14 +218,9 @@ class _SearchPageState extends State<SearchPage> {
           }
           setState(() {
             _chunks.add(chunk);
-            final sorted = SourceManager.sortSearchChunks(
-              _chunks,
-              panFirst: widget.sourceManager.hasCloudDriveBound,
-            );
-            _chunks
-              ..clear()
-              ..addAll(sorted);
+            _sortAndBackfillChunks();
           });
+          _scheduleDoubanPosterBackfills(currentSearchSeq);
           if (shouldFocusFirst) {
             WidgetsBinding.instance.addPostFrameCallback((_) {
               if (!mounted) return;
@@ -217,12 +233,96 @@ class _SearchPageState extends State<SearchPage> {
         }
       },
       onDone: () {
-        if (mounted) setState(() => _isSearching = false);
+        if (mounted && currentSearchSeq == _searchSeq) {
+          setState(() => _isSearching = false);
+          _scheduleDoubanPosterBackfills(currentSearchSeq);
+        }
       },
       onError: (_) {
-        if (mounted) setState(() => _isSearching = false);
+        if (mounted && currentSearchSeq == _searchSeq) {
+          setState(() => _isSearching = false);
+        }
       },
     );
+  }
+
+  void _sortAndBackfillChunks() {
+    final sorted = SourceManager.sortSearchChunks(
+      _chunks,
+      panFirst: widget.sourceManager.hasCloudDriveBound,
+    );
+    final backfilled = SourceManager.backfillMissingPosters(
+      sorted,
+      blockedUrls: _brokenPosterUrls,
+      externalPosters: _doubanBackfilledPosters,
+    );
+    _chunks
+      ..clear()
+      ..addAll(backfilled);
+  }
+
+  void _handlePosterInvalid(String badUrl) {
+    final trimmed = badUrl.trim();
+    if (trimmed.isEmpty || !_brokenPosterUrls.add(trimmed)) return;
+    if (!mounted) return;
+    setState(_sortAndBackfillChunks);
+    _scheduleDoubanPosterBackfills(_searchSeq);
+  }
+
+  void _scheduleDoubanPosterBackfills(int seq) {
+    if (!mounted || seq != _searchSeq) return;
+    if (!widget.sourceManager.storage.isInitialized ||
+        !widget.sourceManager.storage.doubanScrapeEnabled) {
+      return;
+    }
+
+    for (final chunk in _chunks) {
+      for (final item in chunk.items) {
+        if (_doubanAttemptedKeys.length >= _maxDoubanBackfillsPerSearch) {
+          break;
+        }
+        if (item.posterUrl.trim().isNotEmpty &&
+            !_brokenPosterUrls.contains(item.posterUrl.trim()) &&
+            !PosterUrlSanitizer.isPlaceholderUrl(item.posterUrl)) {
+          continue;
+        }
+        final key = SourceManager.posterLookupKey(item.title);
+        if (key.isEmpty || !_doubanAttemptedKeys.add(key)) continue;
+        final cleanTitle = TitleCleaner.cleanTitle(item.title);
+        if (cleanTitle.isEmpty) continue;
+        _doubanQueue.add((key: key, title: cleanTitle, year: item.year));
+      }
+      if (_doubanAttemptedKeys.length >= _maxDoubanBackfillsPerSearch) break;
+    }
+
+    _drainDoubanPosterQueue(seq);
+  }
+
+  void _drainDoubanPosterQueue(int seq) {
+    while (_doubanInFlight < _maxDoubanBackfillConcurrency &&
+        _doubanQueue.isNotEmpty) {
+      final job = _doubanQueue.removeFirst();
+      _doubanInFlight++;
+      unawaited(
+        widget.sourceManager.mediaMetaService
+            .fetchMeta(job.title, rawYear: job.year)
+            .then((meta) {
+          if (!mounted || seq != _searchSeq) return;
+          final rawPoster = meta?.posterUrl.trim() ?? '';
+          final sanitized = PosterUrlSanitizer.sanitize(rawPoster);
+          if (sanitized.isNotEmpty && !_brokenPosterUrls.contains(sanitized)) {
+            _doubanBackfilledPosters[job.key] = sanitized;
+            setState(_sortAndBackfillChunks);
+          }
+        }).catchError((_) {
+          // Silent best-effort fallback; keep placeholder intact.
+        }).whenComplete(() {
+          if (!mounted || seq != _searchSeq) return;
+          _doubanInFlight--;
+          _drainDoubanPosterQueue(seq);
+        }),
+      );
+    }
   }
 
   List<VodItem> get _filteredItems {
@@ -591,6 +691,7 @@ class _SearchPageState extends State<SearchPage> {
                       playSources: item.playSources,
                       isPanSource: chunk?.isPanSite ??
                           widget.sourceManager.isPanSiteKey(item.siteKey),
+                      onPosterInvalid: _handlePosterInvalid,
                       onTap: () => widget.onOpenDetail(item),
                     );
                   },

@@ -4,6 +4,7 @@ import '../cloud/pan_resolver.dart';
 import '../models/site_config.dart';
 import '../models/vod_item.dart';
 import '../utils/http_client.dart';
+import '../utils/poster_url_sanitizer.dart';
 import '../utils/title_cleaner.dart';
 
 /// Apple CMS v10 JSON (`ac=list` / `ac=detail` / `ac=videolist` / `wd=` / `t=` / `pg=`)
@@ -273,7 +274,10 @@ class CmsSourceEngine {
       final title = _xmlText(video, 'name');
       if (id.isEmpty || title.isEmpty) continue;
 
-      final pic = _xmlText(video, 'pic');
+      final pic = PosterUrlSanitizer.sanitize(
+        _xmlText(video, 'pic'),
+        baseUrl: site.apiUrl,
+      );
       final rawRemarks = _xmlText(video, 'note');
       final year = _xmlText(video, 'year');
       final area = _xmlText(video, 'area');
@@ -385,7 +389,10 @@ class CmsSourceEngine {
     final title = (map['vod_name'] ?? '').toString().trim();
     if (id.isEmpty || title.isEmpty) return null;
 
-    final poster = (map['vod_pic'] ?? '').toString().trim();
+    final poster = PosterUrlSanitizer.sanitize(
+      (map['vod_pic'] ?? '').toString(),
+      baseUrl: site.apiUrl,
+    );
     final rawRemarks = (map['vod_remarks'] ?? '').toString();
     final year = (map['vod_year'] ?? '').toString().trim();
     final area = (map['vod_area'] ?? '').toString().trim();

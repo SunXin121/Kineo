@@ -3,6 +3,7 @@ import 'dart:collection';
 import '../models/media_meta.dart';
 import '../storage/storage_service.dart';
 import '../utils/http_client.dart';
+import '../utils/poster_url_sanitizer.dart';
 import '../utils/title_cleaner.dart';
 
 class _ScrapeOutcome {
@@ -273,7 +274,12 @@ class MediaMetaService {
       );
       final backdropUrl = photoRes.backdropUrl;
 
-      if (backdropUrl.isEmpty && overview.isEmpty && rating <= 0.05) {
+      final sanitizedPoster = PosterUrlSanitizer.sanitize(posterUrl);
+
+      if (backdropUrl.isEmpty &&
+          sanitizedPoster.isEmpty &&
+          overview.isEmpty &&
+          rating <= 0.05) {
         return _ScrapeOutcome(
           meta: null,
           networkError: detailErr || photoRes.networkError,
@@ -285,7 +291,7 @@ class MediaMetaService {
           cleanTitle: parsed.cleanTitle,
           doubanId: doubanId,
           backdropUrl: backdropUrl,
-          posterUrl: posterUrl,
+          posterUrl: sanitizedPoster,
           rating: rating,
           year: year,
           genres: genres,
