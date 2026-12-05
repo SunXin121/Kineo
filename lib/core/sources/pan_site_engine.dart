@@ -676,7 +676,9 @@ class PanSiteEngine {
       }
     }
 
-    final playSources = _extractPanPlaySources(doc, html);
+    final playSources = doc.documentElement != null
+        ? _extractPanPlaySources(doc.documentElement!, html)
+        : const <PlaySource>[];
 
     final cleanDirector = TitleCleaner.cleanPeopleList(director);
     final cleanActor = TitleCleaner.cleanPeopleList(actor);
@@ -818,6 +820,7 @@ class PanSiteEngine {
     ]);
     final year = TitleCleaner.extractYear(yearText);
 
+    final embeddedSources = _extractPanPlaySources(card, card.outerHtml);
     return VodItem(
       id: id,
       siteKey: site.key,
@@ -826,36 +829,72 @@ class PanSiteEngine {
       posterUrl: posterUrl,
       remarks: TitleCleaner.cleanRemarks(rawRemarks),
       year: year,
+      playSources: embeddedSources,
     );
   }
 
-  List<PlaySource> _extractPanPlaySources(Document doc, String rawHtml) {
+  List<PlaySource> _extractPanPlaySources(Element docOrCard, String rawHtml) {
     final quarkEpisodes = <PlayEpisode>[];
     final ucEpisodes = <PlayEpisode>[];
-    final seenLinks = <String>{};
+    final baiduEpisodes = <PlayEpisode>[];
+    final indexByKey = <String, int>{};
+
+    List<PlayEpisode> listFor(PanProvider provider) => switch (provider) {
+          PanProvider.quark => quarkEpisodes,
+          PanProvider.uc => ucEpisodes,
+          PanProvider.baidu => baiduEpisodes,
+        };
 
     void addParsedLink(ParsedPanLink parsed, {String? label}) {
+      final list = listFor(parsed.provider);
       final key = '${parsed.provider.id}:${parsed.pwdId}';
-      if (!seenLinks.add(key)) return;
-      final epName = (label != null && label.trim().isNotEmpty)
-          ? label.trim()
-          : '${parsed.provider.displayName} #${(parsed.provider == PanProvider.quark ? quarkEpisodes.length : ucEpisodes.length) + 1}';
-      final ep = PlayEpisode(
-        name: epName,
-        url: parsed.canonicalUrl,
-        passcode: parsed.passcode,
-        panProvider: parsed.provider.id,
-      );
-      if (parsed.provider == PanProvider.quark) {
-        quarkEpisodes.add(ep);
-      } else {
-        ucEpisodes.add(ep);
+      final cleanLabel = (label ?? '').trim();
+      final existingIdx = indexByKey[key];
+      if (existingIdx != null) {
+        final existing = list[existingIdx];
+        final mergedPasscode = existing.passcode.isNotEmpty
+            ? existing.passcode
+            : parsed.passcode;
+        final mergedName = (cleanLabel.isNotEmpty &&
+                existing.name.startsWith('${parsed.provider.displayName} #'))
+            ? cleanLabel
+            : existing.name;
+        if (mergedPasscode != existing.passcode || mergedName != existing.name) {
+          list[existingIdx] = PlayEpisode(
+            name: mergedName,
+            url: existing.url,
+            passcode: mergedPasscode,
+            panProvider: existing.panProvider,
+            panFid: existing.panFid,
+            panFileToken: existing.panFileToken,
+            panFileName: existing.panFileName,
+            panStoken: existing.panStoken,
+          );
+        }
+        return;
       }
+
+      indexByKey[key] = list.length;
+      final epName = cleanLabel.isNotEmpty
+          ? cleanLabel
+          : '${parsed.provider.displayName} #${list.length + 1}';
+      list.add(
+        PlayEpisode(
+          name: epName,
+          url: parsed.canonicalUrl,
+          passcode: parsed.passcode,
+          panProvider: parsed.provider.id,
+        ),
+      );
     }
 
-    // 1. Structured download rows (`.module-row-one`, `.download-item`, etc.)
-    final rows = doc.querySelectorAll(
-      '.module-row-one, .module-row-info, .download-item, .downlist li',
+    // 1. Structured download rows across wogg/mogg/duoduo/labi/zhizhen/MacCMS
+    // themes (including tables and hidden download tabs).
+    final rows = docOrCard.querySelectorAll(
+      '.module-row-one, .module-row-info, .download-item, .downlist li, '
+      '.down_list li, .dl_list li, #download-list li, .pan-list li, '
+      '.yunpan-list li, .yunpan-item, .module-play-list-item, '
+      '.stui-content__playlist li, .myui-content__list li, table tr',
     );
     for (final row in rows) {
       final rowText = row.text;
@@ -863,35 +902,86 @@ class PanSiteEngine {
         row.querySelector('.module-row-title h4')?.text,
         row.querySelector('.module-row-title')?.text,
         row.querySelector('h4')?.text,
+        row.querySelector('a')?.attributes['title'],
       ]);
-      final rowHtml = row.outerHtml;
-      final found = PanResolver.extractPanLinksFromText('$rowHtml $rowText');
+      final attrValues = row
+          .querySelectorAll(
+            'a[href], [data-clipboard-text], [data-url], [data-href], '
+            '[data-link], [data-pwd], [data-code], [data-pass], input[value]',
+          )
+          .map(
+            (el) => [
+              el.attributes['href'],
+              el.attributes['data-clipboard-text'],
+              el.attributes['data-url'],
+              el.attributes['data-href'],
+              el.attributes['data-link'],
+              el.attributes['value'],
+              if ((el.attributes['data-pwd'] ?? '').isNotEmpty)
+                '提取码:${el.attributes['data-pwd']}',
+              if ((el.attributes['data-code'] ?? '').isNotEmpty)
+                '提取码:${el.attributes['data-code']}',
+              if ((el.attributes['data-pass'] ?? '').isNotEmpty)
+                '提取码:${el.attributes['data-pass']}',
+            ].whereType<String>().join(' '),
+          )
+          .join(' ');
+      final found = PanResolver.extractPanLinksFromText(
+        '$attrValues ${row.outerHtml} $rowText',
+      );
       for (final link in found) {
         addParsedLink(link, label: label);
       }
     }
 
-    // 2. Direct anchor tags & clipboard attributes anywhere on the detail page.
-    for (final el in doc.querySelectorAll('a[href], [data-clipboard-text]')) {
+    // 2. Direct anchor tags, clipboard/data attributes & hidden form inputs.
+    for (final el in docOrCard.querySelectorAll(
+      'a[href], [data-clipboard-text], [data-url], [data-href], [data-link], '
+      'input[value], textarea',
+    )) {
       final href = (el.attributes['href'] ?? '').trim();
       final clip = (el.attributes['data-clipboard-text'] ?? '').trim();
+      final dataUrl = (el.attributes['data-url'] ?? '').trim();
+      final dataHref = (el.attributes['data-href'] ?? '').trim();
+      final dataLink = (el.attributes['data-link'] ?? '').trim();
+      final inputVal = (el.attributes['value'] ?? '').trim();
+      final attrPwd = _firstNonEmpty([
+        el.attributes['data-pwd'],
+        el.attributes['data-code'],
+        el.attributes['data-pass'],
+      ]);
       final parentText = el.parent?.text ?? '';
-      final combined = '$href $clip $parentText';
+      final combined = [
+        href,
+        clip,
+        dataUrl,
+        dataHref,
+        dataLink,
+        inputVal,
+        el.text,
+        if (attrPwd.isNotEmpty) '提取码:$attrPwd',
+        parentText,
+      ].where((s) => s.isNotEmpty).join(' ');
       final found = PanResolver.extractPanLinksFromText(combined);
       for (final link in found) {
-        final rawLabel = el.attributes['title'] ?? el.text.trim();
+        final rawLabel = (el.attributes['title'] ?? el.text).trim();
         final label = (rawLabel.isNotEmpty &&
                 !rawLabel.startsWith('http') &&
                 !rawLabel.contains('复制') &&
-                rawLabel.length <= 40)
+                rawLabel.length <= 48)
             ? rawLabel
             : null;
         addParsedLink(link, label: label);
       }
     }
 
-    // 3. Fallback full-HTML regex sweep (catches links embedded in inline JS/text).
-    for (final link in PanResolver.extractPanLinksFromText(rawHtml)) {
+    // 3. Full HTML + `<script>` / JSON sweep (handles `\/` and `\u002f` escapes).
+    final scriptText = docOrCard
+        .querySelectorAll('script, textarea, noscript, template')
+        .map((s) => s.text)
+        .join(' ');
+    for (final link
+        in PanResolver.extractPanLinksFromText('$rawHtml $scriptText')) {
       addParsedLink(link);
     }
 
@@ -901,6 +991,9 @@ class PanSiteEngine {
     }
     if (ucEpisodes.isNotEmpty) {
       sources.add(PlaySource(name: 'UC 网盘', episodes: ucEpisodes));
+    }
+    if (baiduEpisodes.isNotEmpty) {
+      sources.add(PlaySource(name: '百度网盘', episodes: baiduEpisodes));
     }
     return sources;
   }

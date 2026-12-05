@@ -270,6 +270,7 @@ class _HomePageState extends State<HomePage> {
                           ? '已看 ${formatPlaybackTime(h.positionMs)}'
                           : h.siteName,
                       progress: h.progress > 0 ? h.progress : 0.05,
+                      isPanSource: widget.sourceManager.isPanSiteKey(h.siteKey),
                       onTap: () => widget.onResumeHistory(h),
                     );
                   },
@@ -372,6 +373,9 @@ class _HomePageState extends State<HomePage> {
                       posterUrl: item.posterUrl,
                       remarks: item.remarks,
                       score: item.score,
+                      playSources: item.playSources,
+                      isPanSource:
+                          widget.sourceManager.isPanSiteKey(item.siteKey),
                       onHighlight: () => _selectFeatured(item),
                       onTap: () => widget.onOpenDetail(item),
                     );

@@ -10,6 +10,7 @@ enum LanPushType {
   subscriptionJson,
   quarkCookie,
   ucCookie,
+  baiduCookie,
   tmdbToken;
 
   String get wireName => switch (this) {
@@ -17,6 +18,7 @@ enum LanPushType {
         LanPushType.subscriptionJson => 'subscription_json',
         LanPushType.quarkCookie => 'quark_cookie',
         LanPushType.ucCookie => 'uc_cookie',
+        LanPushType.baiduCookie => 'baidu_cookie',
         LanPushType.tmdbToken => 'tmdb_token',
       };
 
@@ -28,6 +30,7 @@ enum LanPushType {
         LanPushType.subscriptionJson,
       'quark_cookie' || 'quark' => LanPushType.quarkCookie,
       'uc_cookie' || 'uc' => LanPushType.ucCookie,
+      'baidu_cookie' || 'baidu' => LanPushType.baiduCookie,
       'tmdb_token' || 'tmdb' => LanPushType.tmdbToken,
       _ => null,
     };
@@ -232,6 +235,13 @@ class LanPushServer {
         return const LanPushResult(
           ok: true,
           message: 'UC 网盘 Cookie 已同步保存',
+        );
+
+      case LanPushType.baiduCookie:
+        await manager.storage.setBaiduCookie(value);
+        return const LanPushResult(
+          ok: true,
+          message: '百度网盘 Cookie 已同步保存',
         );
 
       case LanPushType.tmdbToken:
@@ -499,6 +509,20 @@ class LanPushServer {
         value: (body['ucCookie'] as String).trim(),
       );
     }
+    if (body['baiduCookie'] is String &&
+        (body['baiduCookie'] as String).trim().isNotEmpty) {
+      return LanPushPayload(
+        type: LanPushType.baiduCookie,
+        value: (body['baiduCookie'] as String).trim(),
+      );
+    }
+    if (body['baidu_cookie'] is String &&
+        (body['baidu_cookie'] as String).trim().isNotEmpty) {
+      return LanPushPayload(
+        type: LanPushType.baiduCookie,
+        value: (body['baidu_cookie'] as String).trim(),
+      );
+    }
     if (body['tmdbToken'] is String &&
         (body['tmdbToken'] as String).trim().isNotEmpty) {
       return LanPushPayload(
@@ -730,6 +754,11 @@ class LanPushServer {
         <label style="margin-top:0;" for="ucCookie">UC 网盘 Cookie</label>
         <textarea id="ucCookie" style="min-height:72px;" placeholder="粘贴完整 UC 网盘 Cookie..."></textarea>
         <button class="primary" style="margin-top:10px;" onclick="pushData('uc_cookie', document.getElementById('ucCookie').value, this)">推送 UC Cookie</button>
+      </div>
+      <div class="mini-group">
+        <label style="margin-top:0;" for="baiduCookie">百度网盘 Cookie (BDUSS=...; STOKEN=...)</label>
+        <textarea id="baiduCookie" style="min-height:72px;" placeholder="粘贴包含 BDUSS / STOKEN 的百度网盘 Cookie..."></textarea>
+        <button class="primary" style="margin-top:10px;" onclick="pushData('baidu_cookie', document.getElementById('baiduCookie').value, this)">推送百度 Cookie</button>
       </div>
       <div class="mini-group">
         <label style="margin-top:0;" for="tmdbToken">TMDB API Key / Bearer Token</label>

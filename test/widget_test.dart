@@ -1,5 +1,8 @@
 import 'dart:io';
 
+import 'package:cupo_x/core/cloud/baidu_drive.dart';
+import 'package:cupo_x/core/cloud/pan_resolver.dart';
+import 'package:cupo_x/core/cloud/quark_drive.dart';
 import 'package:cupo_x/core/models/playback_models.dart';
 import 'package:cupo_x/core/models/site_config.dart';
 import 'package:cupo_x/core/models/vod_item.dart';
@@ -13,8 +16,10 @@ import 'package:cupo_x/core/utils/http_client.dart';
 import 'package:cupo_x/core/utils/title_cleaner.dart';
 import 'package:cupo_x/main.dart';
 import 'package:cupo_x/ui/pages/browse_page.dart';
+import 'package:cupo_x/ui/pages/detail_page.dart';
 import 'package:cupo_x/ui/pages/home_page.dart';
 import 'package:cupo_x/ui/pages/search_page.dart';
+import 'package:cupo_x/ui/pages/settings_page.dart';
 import 'package:cupo_x/ui/shell/cupo_shell.dart';
 import 'package:cupo_x/ui/theme/cupo_theme.dart';
 import 'package:cupo_x/ui/widgets/poster_card.dart';
@@ -151,8 +156,8 @@ void main() {
     expect(find.text('影院设置'), findsOneWidget);
     expect(find.text('TV / 快捷操作'), findsOneWidget);
     expect(find.text('站源与订阅'), findsOneWidget);
-    expect(find.text('夸克 / UC 4K 原画绑定'), findsOneWidget);
-    expect(find.text('CupO-X v1.0.15 · 跨平台原生 4K 影院'), findsOneWidget);
+    expect(find.text('网盘绑定 (夸克 / UC / 百度)'), findsOneWidget);
+    expect(find.text('CupO-X v1.0.16 · 跨平台原生 4K 影院'), findsOneWidget);
   });
 
   testWidgets('CupoXApp renders mobile bottom bar on narrow screen',
@@ -1348,6 +1353,265 @@ void main() {
     expect(find.text('cat2-科幻-片0'), findsWidgets);
     expect(tester.takeException(), isNull);
   });
+
+  testWidgets(
+      'SettingsPage renders Baidu Netdisk card, verifies SVIP/Free badge, opens QR modal & saves pasted Cookie',
+      (WidgetTester tester) async {
+    SharedPreferences.setMockInitialValues({});
+    final tempDir = Directory.systemTemp.createTempSync('cupox_bd_ui_');
+    addTearDown(() => tempDir.deleteSync(recursive: true));
+
+    final mockBaidu = _MockWidgetBaiduEngine();
+    final customManager = (await tester.runAsync(() async {
+      final storage = StorageService(supportDirectory: tempDir);
+      await storage.init();
+      await storage.setBaiduCookie('BDUSS=initial_free; STOKEN=s1');
+      final resolver = _MockWidgetPanResolver(
+        storage: storage,
+        baiduDrive: mockBaidu,
+      );
+      final m = SourceManager(storage: storage, panResolver: resolver);
+      await m.init();
+      return m;
+    }))!;
+
+    tester.view.physicalSize = const Size(1280, 800);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: CupoTheme.build(),
+        home: Scaffold(
+          body: SettingsPage(sourceManager: customManager),
+        ),
+      ),
+    );
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 120));
+
+    expect(find.byKey(const ValueKey('settings_baidu_card')), findsOneWidget);
+    expect(find.textContaining('普通免费用户 · 自动 1080P 免限速'), findsOneWidget);
+
+    // Tap paste cookie button -> enter SVIP Cookie -> verify SVIP status updates!
+    await tester.ensureVisible(
+      find.byKey(const ValueKey('settings_baidu_paste_btn')),
+    );
+    await tester.pump();
+    await tester.tap(find.byKey(const ValueKey('settings_baidu_paste_btn')));
+    await tester.pump();
+    await tester.enterText(
+      find.byType(TextField).last,
+      'BDUSS=svip_pasted; STOKEN=s2',
+    );
+    await tester.tap(find.text('校验并保存'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 120));
+    expect(customManager.storage.baiduCookie, 'BDUSS=svip_pasted; STOKEN=s2');
+    expect(find.textContaining('SVIP 超级会员 · 自动原画极速'), findsOneWidget);
+
+    // Open Baidu QR modal -> autofocus Close button dismisses cleanly on Enter!
+    await tester.tap(find.byKey(const ValueKey('settings_baidu_qr_btn')));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(find.text('百度网盘官方扫码登录（零 AppKey）'), findsOneWidget);
+    await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(find.text('百度网盘官方扫码登录（零 AppKey）'), findsNothing);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets(
+      'DetailPage prioritizes bound cloud routes, displays provider badges & PosterCard distinguishes Direct vs Pan',
+      (WidgetTester tester) async {
+    SharedPreferences.setMockInitialValues({});
+    final tempDir = Directory.systemTemp.createTempSync('cupox_detail_pan_ui_');
+    addTearDown(() => tempDir.deleteSync(recursive: true));
+
+    final manager = (await tester.runAsync(() async {
+      final storage = StorageService(supportDirectory: tempDir);
+      await storage.init();
+      // Only Baidu is bound initially; Quark is unbound.
+      await storage.setBaiduCookie('BDUSS=bound_bd; STOKEN=s1');
+      final m = SourceManager(storage: storage);
+      await m.init();
+      return m;
+    }))!;
+
+    final sampleVod = VodItem(
+      id: '9901',
+      siteKey: 'wogg_demo',
+      siteName: '玩偶示范',
+      title: '沙丘2',
+      year: '2024',
+      playSources: [
+        PlaySource(
+          name: '夸克网盘',
+          episodes: [
+            PlayEpisode(
+              name: 'Dune.Part.Two.2024.S02E01.2160p.DV.mp4',
+              url: 'https://pan.quark.cn/s/99aa88bb77cc',
+              panProvider: 'quark',
+            ),
+          ],
+        ),
+        PlaySource(
+          name: '非凡m3u8',
+          episodes: [
+            PlayEpisode(
+              name: 'HD正片',
+              url: 'https://cdn.example.invalid/live.m3u8',
+            ),
+          ],
+        ),
+        PlaySource(
+          name: '百度网盘',
+          episodes: [
+            PlayEpisode(
+              name: 'Dune.2024.2160p.WEB-DL.HDR10-HDS.mkv',
+              url: 'https://pan.baidu.com/s/1BoundBd01',
+              panProvider: 'baidu',
+            ),
+            PlayEpisode(
+              name: '百度网盘 #2',
+              url: 'https://pan.baidu.com/s/1BoundBd02',
+              panProvider: 'baidu',
+            ),
+          ],
+        ),
+      ],
+    );
+
+    tester.view.physicalSize = const Size(1280, 900);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: CupoTheme.build(),
+        home: Column(
+          children: [
+            SizedBox(
+              height: 256,
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  PosterCard(
+                    width: 140,
+                    title: '直连片源',
+                    remarks: 'HD中字',
+                    isPanSource: false,
+                  ),
+                  const SizedBox(width: 12),
+                  PosterCard(
+                    width: 140,
+                    title: '多盘片源',
+                    remarks: '4K HDR',
+                    playSources: sampleVod.playSources,
+                    isPanSource: true,
+                  ),
+                ],
+              ),
+            ),
+            Expanded(
+              child: DetailPage(
+                sourceManager: manager,
+                initialItem: sampleVod,
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 250));
+
+    // PosterCard corner badges distinguish 直连 vs 网盘 · 夸克 / 百度.
+    expect(find.text('直连'), findsOneWidget);
+    expect(find.text('网盘 · 夸克 / 百度'), findsOneWidget);
+
+    // DetailPage sorts bound Baidu route FIRST (detail_route_0), Direct SECOND, Unbound Quark THIRD.
+    expect(
+      find.text('百度网盘 (2) · 已绑定 · 自动: SVIP原画/普通1080P'),
+      findsOneWidget,
+    );
+    expect(find.text('非凡m3u8 (1) · 直连'), findsOneWidget);
+    expect(find.text('夸克网盘 (1) · 未绑·点此扫码'), findsOneWidget);
+    expect(
+      tester.widget<CupoFocusPill>(find.byKey(const ValueKey('detail_route_0'))).label,
+      contains('百度网盘'),
+    );
+
+    // Purified Baidu episode chips carry [百度] badge & stripped clutter.
+    expect(find.text('[百度] 4K HDR10+'), findsNothing); // 4K HDR (not 10+)
+    expect(find.text('[百度] 4K HDR'), findsOneWidget);
+    expect(find.text('[百度] 资源2'), findsOneWidget);
+
+    // Clear Baidu cookie & tap unbound Quark route -> verifies binding banner & pure unit helper.
+    await tester.tap(find.byKey(const ValueKey('detail_route_2')));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 120));
+    expect(find.text('去扫码绑定'), findsOneWidget);
+    expect(find.text('[夸克] S02E01 · 4K 杜比视界'), findsOneWidget);
+
+    // Direct helper sanity check for UC & bare share.
+    expect(
+      DetailPage.formatEpisodeChipLabel(
+        const PlayEpisode(
+          name: '沙丘2 UC原盘',
+          url: 'https://drive.uc.cn/s/uc123',
+          panProvider: 'uc',
+        ),
+      ),
+      '[UC] 原盘',
+    );
+    expect(tester.takeException(), isNull);
+  });
+}
+
+class _MockWidgetPanResolver extends PanResolver {
+  _MockWidgetPanResolver({
+    required super.storage,
+    required BaiduDriveEngine baiduDrive,
+  }) : super(baiduDrive: baiduDrive);
+}
+
+class _MockWidgetBaiduEngine extends BaiduDriveEngine {
+  @override
+  Future<BaiduQrSession> createQrLoginSession() async {
+    return const BaiduQrSession(
+      sign: 'widget_sign',
+      qrImageUrl: 'https://passport.baidu.com/v2/api/qrcode?sign=widget_sign',
+      gid: 'MOCK-GID',
+    );
+  }
+
+  @override
+  Future<BaiduQrPollResult> pollQrLogin(BaiduQrSession session) async {
+    return const BaiduQrPollResult(
+      status: BaiduQrStatus.pending,
+      message: '请使用手机百度 / 百度网盘 App 扫码',
+    );
+  }
+
+  @override
+  Future<CloudAccountInfo?> verifyCookie(String cookie) async {
+    if (cookie.contains('svip')) {
+      return const CloudAccountInfo(
+        nickname: '测试SVIP',
+        isVip: true,
+        vipType: 2,
+      );
+    }
+    return const CloudAccountInfo(
+      nickname: '测试免费用户',
+      isVip: false,
+      vipType: 0,
+    );
+  }
 }
 
 class _MockChannelDoubanEngine extends DoubanDiscoveryEngine {

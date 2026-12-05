@@ -14,7 +14,7 @@ class PlayEpisode {
   final String url;
   final String passcode;
 
-  /// Cloud drive provider identifier: '', 'quark', or 'uc'.
+  /// Cloud drive provider identifier: '', 'quark', 'uc', or 'baidu'.
   final String panProvider;
 
   /// Cloud drive file ID after share listing expansion.

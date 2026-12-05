@@ -577,6 +577,10 @@ class _SearchPageState extends State<SearchPage> {
                 delegate: SliverChildBuilderDelegate(
                   (_, idx) {
                     final item = results[idx];
+                    final chunk = _chunks.cast<SearchChunk?>().firstWhere(
+                          (c) => c?.siteKey == item.siteKey,
+                          orElse: () => null,
+                        );
                     return PosterCard(
                       focusNode: idx == 0 ? _firstResultFocusNode : null,
                       title: item.title,
@@ -584,6 +588,9 @@ class _SearchPageState extends State<SearchPage> {
                       remarks: item.remarks,
                       score: item.score,
                       siteBadge: item.siteName,
+                      playSources: item.playSources,
+                      isPanSource: chunk?.isPanSite ??
+                          widget.sourceManager.isPanSiteKey(item.siteKey),
                       onTap: () => widget.onOpenDetail(item),
                     );
                   },

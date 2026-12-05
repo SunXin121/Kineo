@@ -211,6 +211,7 @@ class _LibraryPageState extends State<LibraryPage> {
               remarks: item.episodeName,
               subtitle: timeStr,
               progress: item.progress > 0 ? item.progress : 0.04,
+              isPanSource: widget.sourceManager.isPanSiteKey(item.siteKey),
               onTap: () => widget.onResumeHistory(item),
             ),
             Positioned(
@@ -291,6 +292,7 @@ class _LibraryPageState extends State<LibraryPage> {
               posterUrl: fav.posterUrl,
               remarks: fav.remarks,
               subtitle: fav.siteName,
+              isPanSource: widget.sourceManager.isPanSiteKey(fav.siteKey),
               onTap: () => widget.onOpenDetail(
                 VodItem(
                   id: fav.vodId,

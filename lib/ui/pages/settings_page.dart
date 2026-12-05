@@ -4,6 +4,7 @@ import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:qr_flutter/qr_flutter.dart';
 
+import '../../core/cloud/baidu_drive.dart';
 import '../../core/cloud/quark_drive.dart';
 import '../../core/models/site_config.dart';
 import '../../core/sources/lan_push_server.dart';
@@ -38,8 +39,10 @@ class _SettingsPageState extends State<SettingsPage> {
   bool _isImporting = false;
   CloudAccountInfo? _quarkAccount;
   CloudAccountInfo? _ucAccount;
+  CloudAccountInfo? _baiduAccount;
   bool _checkingQuark = false;
   bool _checkingUc = false;
+  bool _checkingBaidu = false;
   int _metaCacheCount = 0;
 
   @override
@@ -125,6 +128,18 @@ class _SettingsPageState extends State<SettingsPage> {
       setState(() {
         _ucAccount = info;
         _checkingUc = false;
+      });
+    }
+
+    if (storage.baiduCookie.trim().isNotEmpty) {
+      if (!mounted) return;
+      setState(() => _checkingBaidu = true);
+      final info = await widget.sourceManager.panResolver.baidu
+          .verifyCookie(storage.baiduCookie);
+      if (!mounted) return;
+      setState(() {
+        _baiduAccount = info;
+        _checkingBaidu = false;
       });
     }
   }
@@ -332,6 +347,92 @@ class _SettingsPageState extends State<SettingsPage> {
     } catch (e) {
       _toast('清理失败：$e');
     }
+  }
+
+  Future<void> _showBaiduQrLoginDialog() async {
+    final cookie = await showDialog<String>(
+      context: context,
+      barrierDismissible: false,
+      builder: (_) => _BaiduQrLoginDialog(
+        baiduEngine: widget.sourceManager.panResolver.baidu,
+      ),
+    );
+    if (cookie != null && cookie.isNotEmpty) {
+      await widget.sourceManager.storage.setBaiduCookie(cookie);
+      final info =
+          await widget.sourceManager.panResolver.baidu.verifyCookie(cookie);
+      if (mounted) {
+        setState(() => _baiduAccount = info);
+        _toast(
+          info != null
+              ? '百度网盘绑定成功：${info.nickname}'
+              : '百度 Cookie 已保存',
+        );
+      }
+    }
+  }
+
+  Future<void> _showPasteBaiduCookieDialog() async {
+    final initialValue = widget.sourceManager.storage.baiduCookie;
+    final raw = await showDialog<String>(
+      context: context,
+      builder: (_) => _PasteCookieDialog(
+        title: '手动绑定百度网盘 Cookie',
+        initialCookie: initialValue,
+      ),
+    );
+    if (!mounted || raw == null) return;
+
+    final cleaned = BaiduDriveEngine.normalizeCookieInput(raw);
+    await widget.sourceManager.storage.setBaiduCookie(cleaned);
+    final info = cleaned.isEmpty
+        ? null
+        : await widget.sourceManager.panResolver.baidu.verifyCookie(cleaned);
+    if (mounted) {
+      setState(() => _baiduAccount = info);
+      _toast(
+        cleaned.isEmpty
+            ? '已解绑百度网盘'
+            : (info != null
+                ? '百度验证通过：${info.nickname}'
+                : 'Cookie 已保存，但未能验证账号状态，请确认 BDUSS / STOKEN 完整'),
+      );
+    }
+  }
+
+  Future<void> _clearBaiduTemp() async {
+    try {
+      final count = await widget.sourceManager.panResolver.baidu.clearTempFolder(
+        widget.sourceManager.storage.baiduCookie,
+      );
+      _toast(
+        count > 0
+            ? '已清理 /CupO_Temp 内 $count 个临时目录'
+            : '/CupO_Temp 目录已为空',
+      );
+    } catch (e) {
+      _toast('清理失败：$e');
+    }
+  }
+
+  String _formatBaiduStatusText(bool initialized, String rawCookie) {
+    if (_checkingBaidu) return '正在校验账号与会员状态...';
+    if (_baiduAccount != null) {
+      final acc = _baiduAccount!;
+      final vipLabel = acc.vipType >= 2
+          ? 'SVIP 超级会员 · 自动原画极速'
+          : (acc.vipType == 1
+              ? 'VIP 会员 · 自动 1080P 免限速'
+              : '普通免费用户 · 自动 1080P 免限速');
+      final quota = acc.totalBytes > 0
+          ? ' · 已用 ${formatBytes(acc.usedBytes)} / ${formatBytes(acc.totalBytes)}'
+          : '';
+      return '已绑定：${acc.nickname} · $vipLabel$quota';
+    }
+    if (initialized && rawCookie.trim().isNotEmpty) {
+      return '已保存 Cookie（点击刷新或重新绑定）';
+    }
+    return '未绑定 · 零 AppKey 扫码 / 粘贴 Cookie（SVIP 原画 + 普通号免限速 1080P）';
   }
 
   void _toast(String text) {
@@ -613,10 +714,10 @@ class _SettingsPageState extends State<SettingsPage> {
 
               const SizedBox(height: 18),
 
-              // 2. Quark & UC 4K Cloud Binding
+              // 2. Quark, UC & Baidu Cloud Binding
               _SettingsSection(
-                title: '夸克 / UC 4K 原画绑定',
-                subtitle: '绑定个人网盘后，自动将分享视频转存至 /CupO-X_Temp 并拉取无损 4K 原画直链',
+                title: '网盘绑定 (夸克 / UC / 百度)',
+                subtitle: '夸克 / UC 自动转存 /CupO-X_Temp 原画；百度零 AppKey 扫码双通道（SVIP 原画 / 普通 1080P）',
                 child: Column(
                   children: [
                     _CloudBindCard(
@@ -671,6 +772,36 @@ class _SettingsPageState extends State<SettingsPage> {
                           OutlinedButton(
                             onPressed: () => _clearCloudTemp(isQuark: false),
                             child: const Text('清理 /CupO-X_Temp'),
+                          ),
+                      ],
+                    ),
+                    const SizedBox(height: 12),
+                    _CloudBindCard(
+                      key: const ValueKey('settings_baidu_card'),
+                      title: '百度网盘 (pan.baidu.com)',
+                      statusText: _formatBaiduStatusText(
+                        initialized,
+                        initialized ? storage.baiduCookie : '',
+                      ),
+                      bound:
+                          initialized && storage.baiduCookie.trim().isNotEmpty,
+                      actions: [
+                        FilledButton.icon(
+                          key: const ValueKey('settings_baidu_qr_btn'),
+                          onPressed: _showBaiduQrLoginDialog,
+                          icon: const Icon(Icons.qr_code_rounded, size: 18),
+                          label: const Text('百度官方扫码'),
+                        ),
+                        OutlinedButton(
+                          key: const ValueKey('settings_baidu_paste_btn'),
+                          onPressed: _showPasteBaiduCookieDialog,
+                          child: const Text('粘贴 Cookie'),
+                        ),
+                        if (initialized && storage.baiduCookie.trim().isNotEmpty)
+                          OutlinedButton(
+                            key: const ValueKey('settings_baidu_clear_temp_btn'),
+                            onPressed: _clearBaiduTemp,
+                            child: const Text('清理 /CupO_Temp'),
                           ),
                       ],
                     ),
@@ -872,7 +1003,7 @@ class _SettingsPageState extends State<SettingsPage> {
                         SizedBox(width: 12),
                         Expanded(
                           child: Text(
-                            'CupO-X v1.0.15 · 跨平台原生 4K 影院',
+                            'CupO-X v1.0.16 · 跨平台原生 4K 影院',
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
                             textAlign: TextAlign.end,
@@ -1219,6 +1350,7 @@ class _SettingsSection extends StatelessWidget {
 
 class _CloudBindCard extends StatelessWidget {
   const _CloudBindCard({
+    super.key,
     required this.title,
     required this.statusText,
     required this.bound,
@@ -1446,6 +1578,184 @@ class _QuarkQrLoginDialogState extends State<_QuarkQrLoginDialog> {
           child: const Text('关闭'),
         ),
       ],
+    );
+  }
+}
+
+/// Zero-AppKey official Baidu Passport QR login modal with 2s polling & TV D-Pad close.
+class _BaiduQrLoginDialog extends StatefulWidget {
+  const _BaiduQrLoginDialog({required this.baiduEngine});
+
+  final BaiduDriveEngine baiduEngine;
+
+  @override
+  State<_BaiduQrLoginDialog> createState() => _BaiduQrLoginDialogState();
+}
+
+class _BaiduQrLoginDialogState extends State<_BaiduQrLoginDialog> {
+  BaiduQrSession? _session;
+  String _statusText = '正在生成百度网盘官方登录二维码...';
+  bool _loading = true;
+  bool _expired = false;
+  bool _isPolling = false;
+  bool _completed = false;
+  int _sessionSeq = 0;
+  Timer? _pollTimer;
+
+  @override
+  void initState() {
+    super.initState();
+    _initQrSession();
+  }
+
+  @override
+  void dispose() {
+    _pollTimer?.cancel();
+    super.dispose();
+  }
+
+  Future<void> _initQrSession() async {
+    _pollTimer?.cancel();
+    final seq = ++_sessionSeq;
+    setState(() {
+      _loading = true;
+      _expired = false;
+      _completed = false;
+      _isPolling = false;
+      _statusText = '正在生成百度网盘官方登录二维码...';
+    });
+
+    try {
+      final session = await widget.baiduEngine.createQrLoginSession();
+      if (!mounted || _completed || seq != _sessionSeq) return;
+      setState(() {
+        _session = session;
+        _loading = false;
+        _statusText = '请使用手机百度 / 百度网盘 App 扫描下方二维码';
+      });
+      _pollTimer = Timer.periodic(
+        const Duration(seconds: 2),
+        (_) => _pollStatus(),
+      );
+    } catch (e) {
+      if (!mounted || _completed || seq != _sessionSeq) return;
+      setState(() {
+        _loading = false;
+        _expired = true;
+        _statusText = '生成二维码失败：$e';
+      });
+    }
+  }
+
+  Future<void> _pollStatus() async {
+    final session = _session;
+    if (_isPolling || _completed || session == null || !mounted) return;
+    _isPolling = true;
+    final seq = _sessionSeq;
+    try {
+      final res = await widget.baiduEngine.pollQrLogin(session);
+      if (!mounted || _completed || seq != _sessionSeq) return;
+
+      switch (res.status) {
+        case BaiduQrStatus.pending:
+          setState(() => _statusText = '请使用手机百度 / 百度网盘 App 扫描下方二维码');
+        case BaiduQrStatus.scanned:
+          setState(() => _statusText = '已扫码，请在手机端点击「确认登录」');
+        case BaiduQrStatus.confirmed:
+          _completed = true;
+          _pollTimer?.cancel();
+          Navigator.of(context).pop(res.cookie);
+        case BaiduQrStatus.expired:
+          _pollTimer?.cancel();
+          setState(() {
+            _expired = true;
+            _statusText = '二维码已过期，请点击刷新重新生成';
+          });
+        case BaiduQrStatus.error:
+          setState(() => _statusText = res.message);
+      }
+    } finally {
+      _isPolling = false;
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return CallbackShortcuts(
+      bindings: <ShortcutActivator, VoidCallback>{
+        const SingleActivator(LogicalKeyboardKey.escape): () =>
+            Navigator.of(context).pop(),
+        const SingleActivator(LogicalKeyboardKey.browserBack): () =>
+            Navigator.of(context).pop(),
+        const SingleActivator(LogicalKeyboardKey.enter): () =>
+            Navigator.of(context).pop(),
+        const SingleActivator(LogicalKeyboardKey.select): () =>
+            Navigator.of(context).pop(),
+      },
+      child: AlertDialog(
+        title: const Text('百度网盘官方扫码登录（零 AppKey）'),
+        content: SizedBox(
+          width: 300,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Container(
+                width: 224,
+                height: 224,
+                padding: const EdgeInsets.all(12),
+                decoration: BoxDecoration(
+                  color: Colors.white,
+                  borderRadius: BorderRadius.circular(16),
+                ),
+                alignment: Alignment.center,
+                child: _loading
+                    ? const CircularProgressIndicator(color: CupoColors.red)
+                    : (_session != null
+                        ? Image.network(
+                            _session!.qrImageUrl,
+                            width: 200,
+                            height: 200,
+                            fit: BoxFit.contain,
+                            errorBuilder: (_, _, _) => const Icon(
+                              Icons.qr_code_2_rounded,
+                              color: CupoColors.red,
+                              size: 64,
+                            ),
+                          )
+                        : const Icon(
+                            Icons.error_outline_rounded,
+                            color: CupoColors.red,
+                            size: 48,
+                          )),
+              ),
+              const SizedBox(height: 14),
+              Text(
+                _statusText,
+                textAlign: TextAlign.center,
+                style: const TextStyle(
+                  color: CupoColors.textPrimary,
+                  fontSize: 13.5,
+                ),
+              ),
+              if (_expired) ...[
+                const SizedBox(height: 12),
+                OutlinedButton.icon(
+                  onPressed: _initQrSession,
+                  icon: const Icon(Icons.refresh_rounded, size: 17),
+                  label: const Text('刷新二维码'),
+                ),
+              ],
+            ],
+          ),
+        ),
+        actions: [
+          TextButton(
+            autofocus: true,
+            onPressed: () => Navigator.of(context).pop(),
+            child: const Text('关闭'),
+          ),
+        ],
+      ),
     );
   }
 }

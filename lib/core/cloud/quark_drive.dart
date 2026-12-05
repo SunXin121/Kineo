@@ -29,12 +29,14 @@ class CloudAccountInfo {
     this.totalBytes = 0,
     this.usedBytes = 0,
     this.isVip = false,
+    this.vipType = 0,
   });
 
   final String nickname;
   final int totalBytes;
   final int usedBytes;
   final bool isVip;
+  final int vipType;
 }
 
 class QuarkQrSession {

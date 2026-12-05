@@ -32,24 +32,28 @@ class StreamVariant {
     required this.url,
     this.headers = const {},
     this.useLocalProxy = false,
+    this.mirrorUrls = const [],
   });
 
   final String label;
   final String url;
   final Map<String, String> headers;
   final bool useLocalProxy;
+  final List<String> mirrorUrls;
 
   StreamVariant copyWith({
     String? label,
     String? url,
     Map<String, String>? headers,
     bool? useLocalProxy,
+    List<String>? mirrorUrls,
   }) {
     return StreamVariant(
       label: label ?? this.label,
       url: url ?? this.url,
       headers: headers ?? this.headers,
       useLocalProxy: useLocalProxy ?? this.useLocalProxy,
+      mirrorUrls: mirrorUrls ?? this.mirrorUrls,
     );
   }
 
@@ -58,6 +62,7 @@ class StreamVariant {
         'url': url,
         'headers': headers,
         'useLocalProxy': useLocalProxy,
+        if (mirrorUrls.isNotEmpty) 'mirrorUrls': mirrorUrls,
       };
 
   factory StreamVariant.fromJson(Map<String, dynamic> json) {
@@ -67,12 +72,16 @@ class StreamVariant {
         headers[k.toString()] = (v ?? '').toString();
       });
     }
+    final mirrors = json['mirrorUrls'] is List
+        ? (json['mirrorUrls'] as List).map((e) => e.toString()).toList()
+        : const <String>[];
     return StreamVariant(
       label: (json['label'] ?? '').toString(),
       url: (json['url'] ?? '').toString(),
       headers: headers,
       useLocalProxy:
           json['useLocalProxy'] is bool ? json['useLocalProxy'] as bool : false,
+      mirrorUrls: mirrors,
     );
   }
 }
@@ -86,6 +95,7 @@ class PlayableStream {
     this.subtitles = const [],
     this.variants = const [],
     this.useLocalProxy = false,
+    this.mirrorUrls = const [],
   });
 
   final String url;
@@ -95,6 +105,7 @@ class PlayableStream {
   final List<SubtitleTrack> subtitles;
   final List<StreamVariant> variants;
   final bool useLocalProxy;
+  final List<String> mirrorUrls;
 
   PlayableStream copyWith({
     String? url,
@@ -104,6 +115,7 @@ class PlayableStream {
     List<SubtitleTrack>? subtitles,
     List<StreamVariant>? variants,
     bool? useLocalProxy,
+    List<String>? mirrorUrls,
   }) {
     return PlayableStream(
       url: url ?? this.url,
@@ -113,6 +125,7 @@ class PlayableStream {
       subtitles: subtitles ?? this.subtitles,
       variants: variants ?? this.variants,
       useLocalProxy: useLocalProxy ?? this.useLocalProxy,
+      mirrorUrls: mirrorUrls ?? this.mirrorUrls,
     );
   }
 
@@ -124,6 +137,7 @@ class PlayableStream {
         'subtitles': subtitles.map((s) => s.toJson()).toList(),
         'variants': variants.map((v) => v.toJson()).toList(),
         'useLocalProxy': useLocalProxy,
+        if (mirrorUrls.isNotEmpty) 'mirrorUrls': mirrorUrls,
       };
 
   factory PlayableStream.fromJson(Map<String, dynamic> json) {
@@ -149,6 +163,9 @@ class PlayableStream {
         }
       }
     }
+    final mirrors = json['mirrorUrls'] is List
+        ? (json['mirrorUrls'] as List).map((e) => e.toString()).toList()
+        : const <String>[];
     return PlayableStream(
       url: (json['url'] ?? '').toString(),
       headers: headers,
@@ -158,6 +175,7 @@ class PlayableStream {
       variants: variants,
       useLocalProxy:
           json['useLocalProxy'] is bool ? json['useLocalProxy'] as bool : false,
+      mirrorUrls: mirrors,
     );
   }
 }

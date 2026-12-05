@@ -3,6 +3,7 @@ import 'dart:ui';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
+import '../../core/cloud/pan_resolver.dart';
 import '../../core/models/media_meta.dart';
 import '../../core/models/playback_models.dart';
 import '../../core/models/vod_item.dart';
@@ -31,6 +32,210 @@ class DetailPage extends StatefulWidget {
   final ValueChanged<String>? onSearchSameTitle;
   final VoidCallback? onOpenCloudSettings;
 
+  /// Resolves the cloud drive provider for a single episode.
+  static PanProvider? detectPanProviderForEpisode(PlayEpisode ep) {
+    switch (ep.panProvider.trim().toLowerCase()) {
+      case 'quark':
+        return PanProvider.quark;
+      case 'uc':
+        return PanProvider.uc;
+      case 'baidu':
+        return PanProvider.baidu;
+    }
+    return PanResolver.detectProvider(ep.url);
+  }
+
+  /// Resolves the cloud drive provider representing [source], if any.
+  static PanProvider? detectPanProviderForSource(PlaySource source) {
+    for (final ep in source.episodes) {
+      final p = detectPanProviderForEpisode(ep);
+      if (p != null) return p;
+    }
+    final lower = source.name.toLowerCase();
+    if (lower.contains('百度')) return PanProvider.baidu;
+    if (lower.contains('夸克')) return PanProvider.quark;
+    if (lower.contains('uc')) return PanProvider.uc;
+    return null;
+  }
+
+  /// Formats an episode/resource chip with an unmistakable `[夸克]` / `[UC]` /
+  /// `[百度]` source badge plus purified quality/episode spec so cluttered raw
+  /// release names or bare `#1` labels never confuse the user.
+  static String formatEpisodeChipLabel(
+    PlayEpisode ep, {
+    PlaySource? source,
+    int index = 0,
+    int maxLen = 34,
+  }) {
+    final provider = detectPanProviderForEpisode(ep) ??
+        (source != null ? detectPanProviderForSource(source) : null);
+    if (provider == null) {
+      return _formatEpisodeLabel(ep.name, maxLen: maxLen);
+    }
+
+    final prefix = switch (provider) {
+      PanProvider.quark => '[夸克]',
+      PanProvider.uc => '[UC]',
+      PanProvider.baidu => '[百度]',
+    };
+    final bodyMaxLen = (maxLen - prefix.length - 1).clamp(10, maxLen);
+    final rawCandidate = _chooseCleanCandidate(ep, provider);
+    final purified = _purifyPanResourceSpec(
+      rawCandidate,
+      index: index,
+      maxLen: bodyMaxLen,
+    );
+    return '$prefix $purified';
+  }
+
+  static String _chooseCleanCandidate(PlayEpisode ep, PanProvider provider) {
+    final name = ep.name.trim();
+    final fileName = ep.panFileName.trim();
+    final isGenericName = name.isEmpty ||
+        RegExp(
+          r'^(?:夸克|UC|百度)?(?:网盘)?\s*#?\d+$',
+          caseSensitive: false,
+        ).hasMatch(name) ||
+        name == provider.displayName;
+    if (isGenericName && fileName.isNotEmpty) return fileName;
+    if (name.isNotEmpty) return name;
+    return fileName;
+  }
+
+  static String _purifyPanResourceSpec(
+    String raw, {
+    required int index,
+    required int maxLen,
+  }) {
+    var s = raw
+        .replaceAll(RegExp(r'https?://\S+'), ' ')
+        .replaceAll(
+          RegExp(
+            r'\.(?:mp4|mkv|avi|mov|flv|ts|m4v|webm|rmvb|wmv|mpg|mpeg|iso)$',
+            caseSensitive: false,
+          ),
+          '',
+        )
+        .replaceAll(RegExp(r'[【\[](?:更多|关注|微信|资源|分享|首发|压制|字幕组)[^】\]]*[】\]]'), ' ')
+        .replaceAll(
+          RegExp(
+            r'(?:百度网盘|夸克网盘|UC\s*网盘|网盘资源|转存观看|复制链接|立即下载)',
+            caseSensitive: false,
+          ),
+          ' ',
+        )
+        .trim();
+
+    if (s.isEmpty || RegExp(r'^#?\d+$').hasMatch(s)) {
+      return '资源${index + 1}';
+    }
+
+    // Extract explicit episode marker (S01E01 / EP01 / E01 / 第01集 / SP01).
+    String? epToken;
+    final seMatch =
+        RegExp(r'\b(S\d{1,2}E\d{1,3})\b', caseSensitive: false).firstMatch(s);
+    if (seMatch != null) {
+      epToken = seMatch.group(1)!.toUpperCase();
+    } else {
+      final zhEpMatch = RegExp(r'第\s*0*(\d{1,4})\s*[集话期]').firstMatch(s);
+      if (zhEpMatch != null) {
+        final numStr = zhEpMatch.group(1)!.padLeft(2, '0');
+        epToken = '第$numStr集';
+      } else {
+        final eMatch = RegExp(
+          r'(?:^|[\s._\-\[\(])(EP?\d{1,4}|SP\d{1,2}|OVA\d{1,2})(?:$|[\s._\-\]\)])',
+          caseSensitive: false,
+        ).firstMatch(s);
+        if (eMatch != null) {
+          epToken = eMatch.group(1)!.toUpperCase();
+        }
+      }
+    }
+
+    // Extract standardized quality & edition tags.
+    final specs = <String>[];
+    void addSpec(String tag) {
+      if (!specs.contains(tag)) specs.add(tag);
+    }
+
+    final upper = s.toUpperCase();
+    if (upper.contains('4K') || upper.contains('2160P')) {
+      addSpec('4K');
+    } else if (upper.contains('1080P')) {
+      addSpec('1080P');
+    } else if (upper.contains('720P')) {
+      addSpec('720P');
+    }
+
+    if (s.contains('杜比视界') ||
+        upper.contains('DOLBY VISION') ||
+        RegExp(r'(?:^|[\s._\-])DV(?:$|[\s._\-])').hasMatch(upper)) {
+      addSpec('杜比视界');
+    }
+    if (upper.contains('HDR10+')) {
+      addSpec('HDR10+');
+    } else if (upper.contains('HDR')) {
+      addSpec('HDR');
+    }
+    if (s.contains('原盘') ||
+        upper.contains('REMUX') ||
+        upper.contains('BDMV')) {
+      addSpec('原盘');
+    } else if (s.contains('蓝光') || upper.contains('BLURAY')) {
+      addSpec('蓝光');
+    }
+    if (upper.contains('60FPS') || s.contains('高帧率') || s.contains('高码')) {
+      addSpec('高码');
+    }
+    if (s.contains('特效字幕')) {
+      addSpec('特效字幕');
+    } else if (s.contains('国粤双语') || s.contains('双语')) {
+      addSpec('双语');
+    } else if (s.contains('中字') || s.contains('内嵌字幕')) {
+      addSpec('中字');
+    }
+
+    if (epToken != null) {
+      if (specs.isEmpty) return epToken;
+      return '$epToken · ${specs.take(2).join(' ')}';
+    }
+
+    if (specs.isNotEmpty) {
+      // Preserve short edition qualifiers if present (e.g. IMAX / 导剪版).
+      if (upper.contains('IMAX')) addSpec('IMAX');
+      if (s.contains('导剪版') || s.contains('导演剪辑版')) addSpec('导剪版');
+      if (s.contains('加长版')) addSpec('加长版');
+      return _formatEpisodeLabel(specs.take(3).join(' '), maxLen: maxLen);
+    }
+
+    // No standard spec token matched (e.g. custom named folder/edition):
+    // clean separators & release-group clutter into a concise readable label.
+    final normalized = s
+        .replaceAll(
+          RegExp(
+            r'\b(?:WEB-?DL|WEBRip|x26[45]|H\.?26[45]|HEVC|AVC|AAC|DDP?5\.1|Atmos|DTS(?:-HD)?)\b',
+            caseSensitive: false,
+          ),
+          ' ',
+        )
+        .replaceAll(RegExp(r'[._]+'), ' ')
+        .replaceAll(RegExp(r'\s+'), ' ')
+        .trim();
+    if (normalized.isEmpty) return '资源${index + 1}';
+    return _formatEpisodeLabel(normalized, maxLen: maxLen);
+  }
+
+  /// Preserves both leading title and trailing quality/edition tokens when
+  /// displaying long cloud-drive filenames so different 4K versions remain distinct.
+  static String _formatEpisodeLabel(String raw, {int maxLen = 32}) {
+    final s = raw.trim();
+    if (s.length <= maxLen) return s;
+    final head = (maxLen * 0.56).floor();
+    final tail = maxLen - head - 1;
+    if (head <= 4 || tail <= 4) return s;
+    return '${s.substring(0, head)}…${s.substring(s.length - tail)}';
+  }
+
   @override
   State<DetailPage> createState() => _DetailPageState();
 }
@@ -51,7 +256,7 @@ class _DetailPageState extends State<DetailPage> {
   @override
   void initState() {
     super.initState();
-    _vod = widget.initialItem;
+    _vod = _withOrderedRoutes(widget.initialItem);
     _refreshLocalState();
     _loadMetadataAndDetail();
   }
@@ -83,7 +288,7 @@ class _DetailPageState extends State<DetailPage> {
     }).catchError((_) {});
 
     try {
-      final detailed = await detailFuture;
+      final detailed = _withOrderedRoutes(await detailFuture);
       if (!mounted) return;
       setState(() {
         _vod = detailed;
@@ -152,17 +357,73 @@ class _DetailPageState extends State<DetailPage> {
     }
   }
 
+  PanProvider? _detectSourcePanProvider(PlaySource source) =>
+      DetailPage.detectPanProviderForSource(source);
+
   bool _routeNeedsCloudBinding(PlaySource source) {
     final storage = widget.sourceManager.storage;
     for (final ep in source.episodes) {
-      if (ep.panProvider == 'quark' && storage.quarkCookie.trim().isEmpty) {
+      final provider = DetailPage.detectPanProviderForEpisode(ep);
+      if (provider == PanProvider.quark &&
+          storage.quarkCookie.trim().isEmpty) {
         return true;
       }
-      if (ep.panProvider == 'uc' && storage.ucCookie.trim().isEmpty) {
+      if (provider == PanProvider.uc && storage.ucCookie.trim().isEmpty) {
+        return true;
+      }
+      if (provider == PanProvider.baidu &&
+          storage.baiduCookie.trim().isEmpty) {
         return true;
       }
     }
     return false;
+  }
+
+  VodItem _withOrderedRoutes(VodItem item) {
+    if (item.playSources.length <= 1) return item;
+    final indexed = item.playSources.asMap().entries.toList();
+    int tierFor(PlaySource source) {
+      final pan = _detectSourcePanProvider(source);
+      if (pan == null) return 1; // Direct HTTP / HLS immediately playable
+      return _routeNeedsCloudBinding(source) ? 2 : 0; // Bound pan routes #1!
+    }
+
+    indexed.sort((a, b) {
+      final cmp = tierFor(a.value).compareTo(tierFor(b.value));
+      return cmp != 0 ? cmp : a.key.compareTo(b.key);
+    });
+    return item.copyWith(
+      playSources: [for (final e in indexed) e.value],
+    );
+  }
+
+  String _buildRoutePillLabel(PlaySource source) {
+    final count = source.episodes.length;
+    final pan = _detectSourcePanProvider(source);
+    if (pan == null) {
+      final clean = source.name.trim();
+      return clean.contains('直连') ? '$clean ($count)' : '$clean ($count) · 直连';
+    }
+    final bound = !_routeNeedsCloudBinding(source);
+    final bindTag = bound ? '已绑定' : '未绑·点此扫码';
+    if (pan == PanProvider.baidu) {
+      return '百度网盘 ($count) · $bindTag · 自动: SVIP原画/普通1080P';
+    }
+    return '${pan.displayName} ($count) · $bindTag';
+  }
+
+  String _bindingPromptForRoute(PlaySource source) {
+    final pan = _detectSourcePanProvider(source);
+    return switch (pan) {
+      PanProvider.baidu =>
+        '该线路为百度网盘资源（自动适配 SVIP 原画 / 普通 1080P 免限速），扫码或粘贴 Cookie 绑定后即可秒播。',
+      PanProvider.quark =>
+        '该线路为夸克网盘 4K 原画资源，扫码登录或粘贴 Cookie 后即可免转码秒播。',
+      PanProvider.uc =>
+        '该线路为 UC 网盘 4K 原画资源，绑定 UC Cookie 后即可免转码秒播。',
+      null =>
+        '该线路为 4K 原画网盘资源，绑定夸克 / UC / 百度账号后即可免转码秒播。',
+    };
   }
 
   @override
@@ -601,8 +862,7 @@ class _DetailPageState extends State<DetailPage> {
                 if (i > 0) const SizedBox(width: 10),
                 CupoFocusPill(
                   key: ValueKey('detail_route_$i'),
-                  label:
-                      '${_vod.playSources[i].name} (${_vod.playSources[i].episodes.length})',
+                  label: _buildRoutePillLabel(_vod.playSources[i]),
                   selected: i == _selectedRouteIndex,
                   autoSelectOnFocus: true,
                   onSelect: () {
@@ -630,10 +890,10 @@ class _DetailPageState extends State<DetailPage> {
               children: [
                 const Icon(Icons.cloud_outlined, color: CupoColors.gold),
                 const SizedBox(width: 12),
-                const Expanded(
+                Expanded(
                   child: Text(
-                    '该线路为 4K 原画网盘资源，绑定夸克扫码登录或 UC Cookie 后即可免转码秒播。',
-                    style: TextStyle(
+                    _bindingPromptForRoute(activeSource),
+                    style: const TextStyle(
                       color: CupoColors.textPrimary,
                       fontSize: 13,
                     ),
@@ -685,7 +945,16 @@ class _DetailPageState extends State<DetailPage> {
         const SizedBox(height: 14),
         Builder(
           builder: (_) {
-            final hasLongNames = visible.any((e) => e.ep.name.length > 16);
+            final labels = [
+              for (final e in visible)
+                DetailPage.formatEpisodeChipLabel(
+                  e.ep,
+                  source: activeSource,
+                  index: e.originalIndex,
+                  maxLen: isWide ? 36 : 30,
+                ),
+            ];
+            final hasLongNames = labels.any((l) => l.length > 14);
             return GridView.builder(
               shrinkWrap: true,
               physics: const NeverScrollableScrollPhysics(),
@@ -706,10 +975,7 @@ class _DetailPageState extends State<DetailPage> {
                 final fullName = entry.ep.panFileName.isNotEmpty
                     ? entry.ep.panFileName
                     : entry.ep.name;
-                final displayLabel = _formatEpisodeLabel(
-                  entry.ep.name,
-                  maxLen: isWide ? 34 : 28,
-                );
+                final displayLabel = labels[idx];
 
                 return Tooltip(
                   message: fullName,
@@ -792,16 +1058,7 @@ class _DetailPageState extends State<DetailPage> {
     );
   }
 
-  /// Preserves both leading title and trailing quality/edition tokens when
-  /// displaying long cloud-drive filenames so different 4K versions remain distinct.
-  static String _formatEpisodeLabel(String raw, {int maxLen = 32}) {
-    final s = raw.trim();
-    if (s.length <= maxLen) return s;
-    final head = (maxLen * 0.56).floor();
-    final tail = maxLen - head - 1;
-    if (head <= 4 || tail <= 4) return s;
-    return '${s.substring(0, head)}…${s.substring(s.length - tail)}';
-  }
+  /// Formats display string nicely.
 }
 
 class _MetaPill extends StatelessWidget {

@@ -99,11 +99,29 @@ class SourceManager extends ChangeNotifier {
   String get homeError => _homeError;
   bool get isInitialized => _initialized;
 
-  /// Returns true once the user has bound either Quark or UC cloud drive Cookie.
+  /// Returns true once the user has bound Quark, UC, or Baidu cloud drive Cookie.
   bool get hasCloudDriveBound =>
       storage.isInitialized &&
       (storage.quarkCookie.trim().isNotEmpty ||
-          storage.ucCookie.trim().isNotEmpty);
+          storage.ucCookie.trim().isNotEmpty ||
+          storage.baiduCookie.trim().isNotEmpty);
+
+  /// Returns `true` when [siteKey] corresponds to a cloud-drive pan site,
+  /// `false` for a direct CMS/HTTP streaming site, or `null` when unknown /
+  /// Douban discovery meta wall.
+  bool? isPanSiteKey(String siteKey) {
+    final trimmed = siteKey.trim();
+    if (trimmed.isEmpty || DoubanDiscoveryEngine.isDoubanSiteKey(trimmed)) {
+      return null;
+    }
+    for (final s in _sites) {
+      if (s.key == trimmed) return s.type == SiteType.panHtml;
+    }
+    if (isWoggPrioritySite(siteName: trimmed, siteKey: trimmed)) {
+      return true;
+    }
+    return null;
+  }
 
   SiteConfig? get activeSite {
     if (_activeSiteKey.isEmpty ||

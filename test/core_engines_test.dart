@@ -5,6 +5,7 @@ import 'dart:typed_data';
 
 import 'package:flutter/services.dart';
 
+import 'package:cupo_x/core/cloud/baidu_drive.dart';
 import 'package:cupo_x/core/cloud/local_stream_proxy.dart';
 import 'package:cupo_x/core/cloud/pan_resolver.dart';
 import 'package:cupo_x/core/cloud/quark_drive.dart';
@@ -3120,6 +3121,905 @@ CCTV-1,https://live.example.net/c1_a.m3u8
       expect(urls.single, contains('%E7%BB%BC%E8%89%BA'));
       expect(varietyResults.map((e) => e.title).toList(), ['并发综艺1']);
     });
+
+    group('BaiduDriveEngine & Dual-Channel HLS Proxy', () {
+      test('recognizes pan.baidu.com / yun.baidu.com / share/init URLs & nearby passcodes', () {
+        final links = PanResolver.extractPanLinksFromText('''
+          <div>
+            <a href="https://pan.baidu.com/s/1AbCdEfG_123">百度网盘4K</a> 提取码：8k9p
+            <span>备用 https://yun.baidu.com/s/1ZxYwVu9?pwd=m2n4</span>
+            <span>初始化 https://pan.baidu.com/share/init?surl=QrStUv01 密码: ab12</span>
+          </div>
+        ''');
+
+        expect(links, hasLength(3));
+        expect(links[0].provider, PanProvider.baidu);
+        expect(links[0].pwdId, '1AbCdEfG_123');
+        expect(links[0].passcode, '8k9p');
+        expect(links[0].canonicalUrl, 'https://pan.baidu.com/s/1AbCdEfG_123');
+
+        expect(links[1].provider, PanProvider.baidu);
+        expect(links[1].pwdId, '1ZxYwVu9');
+        expect(links[1].passcode, 'm2n4');
+
+        expect(links[2].provider, PanProvider.baidu);
+        expect(links[2].pwdId, '1QrStUv01');
+        expect(links[2].passcode, 'ab12');
+
+        // PanSiteEngine parses Baidu links on both search cards and detail pages.
+        final panEngine = PanSiteEngine();
+        const site = SiteConfig(
+          key: 'pan_baidu_demo',
+          name: '网盘示范',
+          type: SiteType.panHtml,
+          apiUrl: 'https://pan.example.com/',
+        );
+        final searchHtml = '''
+          <div class="module-card-item">
+            <a href="/voddetail/108.html" title="沙丘">沙丘</a>
+            <span>https://pan.baidu.com/s/1SearchBaidu99 提取码: xy78</span>
+          </div>
+        ''';
+        final searchItems = panEngine.parseSearchHtml(searchHtml, site);
+        expect(searchItems, hasLength(1));
+        expect(searchItems.first.playSources, hasLength(1));
+        expect(searchItems.first.playSources.first.name, '百度网盘');
+        expect(searchItems.first.playSources.first.episodes.first.passcode, 'xy78');
+
+        final detailHtml = '''
+          <div class="module-info-heading"><h1>沙丘2</h1></div>
+          <div class="module-row-one">
+            <div class="module-row-title"><h4>百度网盘 4K</h4></div>
+            <a href="https://yun.baidu.com/s/1DetailBd01">转存观看</a> 提取码：q9w8
+          </div>
+          <table>
+            <tr>
+              <td><a href="https://pan.baidu.com/share/init?pwd=mn34&amp;surl=InitTable02" title="杜比视界">百度下载</a></td>
+            </tr>
+          </table>
+          <div class="yunpan-list" style="display:none">
+            <li data-url="https://pan.baidu.com/share/init?surl=1Hidden03" data-pwd="h7k9">隐藏区域</li>
+          </div>
+          <script>
+            var player_aaaa = {
+              "url": "https:\\/\\/pan.baidu.com\\/s\\/1JsEscaped99",
+              "pwd": "k8m2",
+              "next": "https\\u002f\\u002fpan.baidu.com\\u002fshare\\u002finit?surl=JsInit77\\u0026pwd=r3t4"
+            };
+          </script>
+        ''';
+        final detailItem = panEngine.parseDetailHtml(detailHtml, site, '108');
+        expect(detailItem.playSources, hasLength(1));
+        expect(detailItem.playSources.first.name, '百度网盘');
+        final bdEps = detailItem.playSources.first.episodes;
+        expect(bdEps, hasLength(5));
+        expect(bdEps[0].url, 'https://pan.baidu.com/s/1DetailBd01');
+        expect(bdEps[0].passcode, 'q9w8');
+        expect(bdEps[1].url, 'https://pan.baidu.com/s/1InitTable02');
+        expect(bdEps[1].passcode, 'mn34');
+        expect(bdEps[2].url, 'https://pan.baidu.com/s/1Hidden03');
+        expect(bdEps[2].passcode, 'h7k9');
+        expect(bdEps[3].url, 'https://pan.baidu.com/s/1JsEscaped99');
+        expect(bdEps[3].passcode, 'k8m2');
+        expect(bdEps[4].url, 'https://pan.baidu.com/s/1JsInit77');
+        expect(bdEps[4].passcode, 'r3t4');
+
+        // Also test \u002f / \u0026 escaped share/init URL directly.
+        final jsInitLinks = PanResolver.extractPanLinksFromText(
+          r'var link = "https\u002f\u002fpan.baidu.com\u002fshare\u002finit?surl=JsInit77\u0026pwd=r3t4";',
+        );
+        expect(jsInitLinks, hasLength(1));
+        expect(jsInitLinks.first.canonicalUrl, 'https://pan.baidu.com/s/1JsInit77');
+        expect(jsInitLinks.first.passcode, 'r3t4');
+      });
+
+      test('parses vip_type (SVIP=2, VIP=1, Free=0) and selects dual-channel priority', () {
+        final svip = BaiduDriveEngine.parseUinfoResponse({
+          'errno': 0,
+          'baidu_name': 'SvipUser',
+          'vip_type': 2,
+        });
+        expect(svip?.isVip, isTrue);
+        expect(svip?.vipType, 2);
+
+        final free = BaiduDriveEngine.parseUinfoResponse({
+          'errno': 0,
+          'netdisk_name': 'FreeUser',
+          'vip_type': 0,
+        });
+        expect(free?.isVip, isFalse);
+        expect(free?.vipType, 0);
+
+        const hlsList = [
+          (
+            type: 'M3U8_AUTO_1080',
+            label: '1080P(免限速)',
+            url: 'https://pan.baidu.com/api/streaming?path=/CupO_Temp/m.mkv&type=M3U8_AUTO_1080',
+          ),
+          (
+            type: 'M3U8_AUTO_720',
+            label: '720P',
+            url: 'https://pan.baidu.com/api/streaming?path=/CupO_Temp/m.mkv&type=M3U8_AUTO_720',
+          ),
+        ];
+
+        // SVIP -> Original lossless direct URL first + netdisk UA, HLS fallbacks behind.
+        final svipStream = BaiduDriveEngine.buildDualChannelStream(
+          title: 'test.mkv',
+          vipType: 2,
+          originalUrl: 'https://d.pcs.baidu.com/file/orig_dlink',
+          cookie: 'BDUSS=svip_bduss; STOKEN=st1',
+          hlsCandidates: hlsList,
+        );
+        expect(svipStream.qualityLabel, contains('原画'));
+        expect(svipStream.url, 'https://d.pcs.baidu.com/file/orig_dlink');
+        expect(svipStream.headers['User-Agent'], BaiduDriveEngine.netdiskUserAgent);
+        expect(svipStream.useLocalProxy, isTrue);
+        expect(svipStream.variants.map((v) => v.label).toList(), [
+          '自动 · 原画 (SVIP)',
+          '1080P(免限速)',
+          '720P',
+        ]);
+
+        // Free user -> Official rate-limit-free 1080P HLS first, manual 原画 at tail.
+        final freeStream = BaiduDriveEngine.buildDualChannelStream(
+          title: 'test.mkv',
+          vipType: 0,
+          originalUrl: 'https://d.pcs.baidu.com/file/orig_dlink',
+          cookie: 'BDUSS=free_bduss; STOKEN=st2',
+          hlsCandidates: hlsList,
+        );
+        expect(freeStream.qualityLabel, contains('1080P(免限速)'));
+        expect(freeStream.url, contains('type=M3U8_AUTO_1080'));
+        expect(freeStream.headers['Referer'], 'https://pan.baidu.com/disk/home');
+        expect(freeStream.useLocalProxy, isTrue);
+        expect(freeStream.variants.map((v) => v.label).toList(), [
+          '自动 · 1080P(免限速)',
+          '720P',
+          '原画',
+        ]);
+      });
+
+      test('LocalStreamProxy rewrites Baidu M3U8, strips pre-roll ad block, and proxies TS segments with Cookie/Referer/UA', () async {
+        await HttpOverrides.runWithHttpOverrides(() async {
+          const expectedCookie = 'BDUSS=hls_cookie_val; STOKEN=hls_stoken';
+          const expectedReferer = 'https://pan.baidu.com/disk/home';
+          const expectedUa = 'CupO-Test-Agent/1.0';
+          final tsPayload = Uint8List.fromList(List.generate(376, (i) => i % 251));
+
+          final upstream = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+          addTearDown(() => upstream.close(force: true));
+
+          final seenSegmentRanges = <String?>[];
+          upstream.listen((req) async {
+            final hasCookie = req.headers.value('cookie') == expectedCookie;
+            final hasRef = req.headers.value('referer') == expectedReferer;
+            final hasUa = req.headers.value('user-agent') == expectedUa;
+            if (!hasCookie || !hasRef || !hasUa) {
+              req.response.statusCode = HttpStatus.forbidden;
+              await req.response.close();
+              return;
+            }
+
+            if (req.uri.path == '/api/streaming') {
+              seenSegmentRanges.add(req.headers.value(HttpHeaders.rangeHeader));
+              const m3u8 = '''#EXTM3U
+#EXT-X-VERSION:3
+#EXT-X-TARGETDURATION:10
+#EXTINF:5.0,
+https://cdn.example.invalid/ad/preroll.ts
+#EXT-X-DISCONTINUITY
+#EXT-X-KEY:METHOD=AES-128,URI="/key/enc.key"
+#EXTINF:10.0,
+/ts/part_001.ts?sig=abc
+#EXT-X-ENDLIST''';
+              req.response.statusCode = HttpStatus.ok;
+              req.response.headers.set(
+                HttpHeaders.contentTypeHeader,
+                'application/vnd.apple.mpegurl',
+              );
+              req.response.write(m3u8);
+              await req.response.close();
+              return;
+            }
+
+            if (req.uri.path == '/ts/part_001.ts') {
+              req.response.statusCode = HttpStatus.ok;
+              req.response.headers.set(HttpHeaders.contentTypeHeader, 'video/mp2t');
+              req.response.add(tsPayload);
+              await req.response.close();
+              return;
+            }
+
+            if (req.uri.path == '/key/enc.key') {
+              req.response.statusCode = HttpStatus.ok;
+              req.response.add([1, 2, 3, 4]);
+              await req.response.close();
+              return;
+            }
+
+            req.response.statusCode = HttpStatus.notFound;
+            await req.response.close();
+          });
+
+          final proxy = LocalStreamProxy();
+          addTearDown(() => proxy.dispose());
+          final upstreamStreamingUrl =
+              'http://127.0.0.1:${upstream.port}/api/streaming?path=%2FCupO_Temp%2Fa.mkv&type=M3U8_AUTO_1080';
+
+          expect(LocalStreamProxy.isPlaylistUrl(upstreamStreamingUrl), isTrue);
+
+          final proxyUri = await proxy.registerStream(
+            upstreamUrl: upstreamStreamingUrl,
+            headers: const {
+              'Cookie': expectedCookie,
+              'Referer': expectedReferer,
+              'User-Agent': expectedUa,
+            },
+            fileName: 'a.mkv',
+          );
+          expect(proxyUri.path, '/hls.m3u8');
+
+          // Also verify PanResolver.prepareStreamForPlayback routes Baidu HLS through proxy.
+          SharedPreferences.setMockInitialValues({});
+          final tempDir = Directory.systemTemp.createTempSync('cupox_bd_proxy_');
+          addTearDown(() => tempDir.deleteSync(recursive: true));
+          final storage = StorageService(supportDirectory: tempDir);
+          await storage.init();
+          final resolver = PanResolver(storage: storage, streamProxy: proxy);
+          final prepared = await resolver.prepareStreamForPlayback(
+            url: upstreamStreamingUrl,
+            headers: const {
+              'Cookie': expectedCookie,
+              'Referer': expectedReferer,
+              'User-Agent': expectedUa,
+            },
+            qualityLabel: '自动 · 1080P(免限速)',
+            useLocalProxy: true,
+          );
+          expect(prepared.isProxied, isTrue);
+          expect(Uri.parse(prepared.url).path, '/hls.m3u8');
+
+          final client = HttpClient();
+          addTearDown(() => client.close(force: true));
+
+          // 1. Fetch rewritten M3U8 -> must NOT send Range request, must strip ad, must rewrite key & segment.
+          final plReq = await client.getUrl(Uri.parse(prepared.url));
+          final plRes = await plReq.close();
+          expect(plRes.statusCode, HttpStatus.ok);
+          final rewrittenM3u8 = await utf8.decodeStream(plRes);
+
+          expect(seenSegmentRanges.single, isNull);
+          expect(rewrittenM3u8, isNot(contains('preroll.ts')));
+          expect(rewrittenM3u8, isNot(contains('#EXT-X-DISCONTINUITY')));
+          expect(rewrittenM3u8, contains('/hls/seg?token='));
+
+          // 2. Fetch rewritten TS segment URL -> upstream receives Cookie/Referer/UA & returns exact TS bytes.
+          final segUrlLine = rewrittenM3u8
+              .split('\n')
+              .map((l) => l.trim())
+              .firstWhere((l) => l.startsWith('http://127.0.0.1:'));
+          final segReq = await client.getUrl(Uri.parse(segUrlLine));
+          final segRes = await segReq.close();
+          expect(segRes.statusCode, HttpStatus.ok);
+          final gotBytes = await segRes.fold<List<int>>([], (a, b) => a..addAll(b));
+          expect(gotBytes, tsPayload);
+        }, _DirectLoopbackHttpOverrides());
+      });
+
+      test('BaiduDriveEngine executes QR login, share listing, temp transfer/cleanup & Storage/LAN push', () async {
+        final requests = <String>[];
+        final dio = Dio()
+          ..httpClientAdapter = _MockDohAdapter((options) async {
+            final u = options.uri.toString();
+            requests.add(u);
+            if (u.contains('passport.baidu.com/v2/api/getqrcode')) {
+              return ResponseBody.fromString(
+                jsonEncode({
+                  'errno': 0,
+                  'sign': 'bd_sign_001',
+                  'imgurl': 'passport.baidu.com/v2/api/qrcode?sign=bd_sign_001',
+                }),
+                200,
+                headers: {
+                  Headers.contentTypeHeader: ['application/json'],
+                  'set-cookie': ['BAIDUID=test_bid_123:FG=1; Path=/; Domain=.baidu.com'],
+                },
+              );
+            }
+            if (u.contains('channel/unicast')) {
+              return ResponseBody.fromString(
+                jsonEncode({
+                  'errno': 0,
+                  'channel_v': jsonEncode({
+                    'status': 0,
+                    'v': 'bduss_exchange_token_xyz',
+                  }),
+                }),
+                200,
+              );
+            }
+            if (u.contains('qrbdusslogin')) {
+              return ResponseBody.fromString(
+                jsonEncode({'errInfo': {'no': '0'}}),
+                200,
+                headers: {
+                  'set-cookie': [
+                    'BDUSS=mock_bduss_ok; Path=/; Domain=.baidu.com',
+                    'STOKEN=mock_stoken_ok; Path=/; Domain=.pan.baidu.com',
+                  ],
+                },
+              );
+            }
+            if (u.contains('api/gettemplatevariable')) {
+              return ResponseBody.fromString(
+                jsonEncode({
+                  'errno': 0,
+                  'result': {'bdstoken': 'mock_bdstoken_999'},
+                }),
+                200,
+              );
+            }
+            if (u.contains('share/verify')) {
+              return ResponseBody.fromString(
+                jsonEncode({'errno': 0, 'randsk': 'mock_randsk'}),
+                200,
+              );
+            }
+            if (u.contains('share/list')) {
+              return ResponseBody.fromString(
+                jsonEncode({
+                  'errno': 0,
+                  'share_id': 888001,
+                  'uk': 777002,
+                  'list': [
+                    {
+                      'fs_id': 112233,
+                      'server_filename': '第01集.mkv',
+                      'path': '/剧集/第01集.mkv',
+                      'size': 2147483648,
+                      'isdir': 0,
+                    },
+                  ],
+                }),
+                200,
+              );
+            }
+            if (u.contains('api/list')) {
+              final dir = options.uri.queryParameters['dir'] ?? '';
+              if (dir == '/CupO_Temp') {
+                return ResponseBody.fromString(
+                  jsonEncode({
+                    'errno': 0,
+                    'list': [
+                      for (var i = 0; i < 6; i++)
+                        {
+                          'fs_id': 900 + i,
+                          'server_filename': 'old_$i',
+                          'path': '/CupO_Temp/old_$i',
+                          'isdir': 1,
+                        },
+                    ],
+                  }),
+                  200,
+                );
+              }
+              return ResponseBody.fromString(
+                jsonEncode({
+                  'errno': 0,
+                  'list': [
+                    {
+                      'fs_id': 556677,
+                      'server_filename': '第01集.mkv',
+                      'path': '/CupO_Temp/第01集/第01集.mkv',
+                      'size': 2147483648,
+                      'isdir': 0,
+                    },
+                  ],
+                }),
+                200,
+              );
+            }
+            if (u.contains('api/filemanager') || u.contains('share/transfer')) {
+              return ResponseBody.fromString(jsonEncode({'errno': 0}), 200);
+            }
+            if (u.contains('xpan/nas?method=uinfo')) {
+              return ResponseBody.fromString(
+                jsonEncode({
+                  'errno': 0,
+                  'baidu_name': '普通影迷',
+                  'vip_type': 0,
+                }),
+                200,
+              );
+            }
+            if (u.contains('api/quota')) {
+              return ResponseBody.fromString(
+                jsonEncode({'errno': 0, 'total': 2199023255552, 'used': 1024}),
+                200,
+              );
+            }
+            if (u.contains('xpan/multimedia')) {
+              return ResponseBody.fromString(
+                jsonEncode({
+                  'errno': 0,
+                  'list': [
+                    {'fs_id': 556677, 'dlink': 'https://d.pcs.baidu.com/file/mock_orig'},
+                  ],
+                }),
+                200,
+              );
+            }
+            if (u.contains('api/streaming')) {
+              final type = options.uri.queryParameters['type'] ?? '';
+              if (type == 'M3U8_AUTO_1080') {
+                return ResponseBody.fromString('#EXTM3U\n#EXTINF:10.0,\nseg0.ts\n', 200);
+              }
+              return ResponseBody.fromString('{"errno":31024}', 200);
+            }
+            return ResponseBody.fromString(jsonEncode({'errno': 0}), 200);
+          });
+
+        final engine = BaiduDriveEngine(httpClient: cupo_http.HttpClient(dio: dio));
+        final qr = await engine.createQrLoginSession();
+        expect(qr.sign, 'bd_sign_001');
+        expect(qr.qrImageUrl, 'https://passport.baidu.com/v2/api/qrcode?sign=bd_sign_001');
+
+        final poll = await engine.pollQrLogin(qr);
+        expect(poll.status, BaiduQrStatus.confirmed);
+        expect(poll.cookie, contains('BDUSS=mock_bduss_ok'));
+        expect(poll.cookie, contains('STOKEN=mock_stoken_ok'));
+
+        final share = await engine.listShareVideos(
+          '1TestBaiduSurl',
+          passcode: 'ab12',
+          cookie: poll.cookie,
+        );
+        expect(share.shareId, '888001');
+        expect(share.files.single.fileName, '第01集.mkv');
+
+        final stream = await engine.resolveDirectStream(
+          surl: '1TestBaiduSurl',
+          passcode: 'ab12',
+          fsId: share.files.single.fsId,
+          fileName: share.files.single.fileName,
+          cookie: poll.cookie,
+          shareId: share.shareId,
+          uk: share.uk,
+        );
+        // Verified free user (vip_type=0) automatically picks official rate-limit-free 1080P HLS!
+        expect(stream.qualityLabel, contains('1080P(免限速)'));
+        expect(stream.url, contains('type=M3U8_AUTO_1080'));
+        expect(requests.any((u) => u.contains('api/filemanager')), isTrue);
+
+        // Storage persistence + LanPushServer baiduCookie sync
+        SharedPreferences.setMockInitialValues({});
+        final tempDir = Directory.systemTemp.createTempSync('cupox_bd_lan_');
+        addTearDown(() => tempDir.deleteSync(recursive: true));
+        final storage = StorageService(supportDirectory: tempDir);
+        await storage.init();
+        final manager = SourceManager(storage: storage);
+        await manager.init();
+
+        final pushRes = await LanPushServer.applyPayloadToSourceManager(
+          manager,
+          LanPushPayload(type: LanPushType.baiduCookie, value: poll.cookie),
+        );
+        expect(pushRes.ok, isTrue);
+        expect(storage.baiduCookie, contains('BDUSS=mock_bduss_ok'));
+        expect(manager.hasCloudDriveBound, isTrue);
+        expect(LanPushType.parse('baidu_cookie'), LanPushType.baiduCookie);
+        expect(LanPushType.parse('baidu'), LanPushType.baiduCookie);
+      });
+
+      test('BaiduDriveEngine regression: prevents double-encoded BDCLND, harvests BAIDUID/locals, refreshes pan STOKEN on -6 & verifies transfer dir', () async {
+        // 1. Unit checks on randsk/BDCLND/sekey & locals.mset inline HTML parser.
+        const rawEncodedRandsk = '6S8KZRb%2BgZc%2FxU%3D';
+        expect(
+          BaiduDriveEngine.formatBdclndCookieValue(rawEncodedRandsk),
+          rawEncodedRandsk,
+        );
+        expect(
+          BaiduDriveEngine.decodeRandskToSekey(rawEncodedRandsk),
+          '6S8KZRb+gZc/xU=',
+        );
+        const inlineHtml = '''
+          <script>
+            locals.mset({"shareid":"998877","uk":"900000001","share_uk":"665544","loginstate":1,"file_list":[{"fs_id":1001,"server_filename":"Trailer.mp4","path":"/Trailer.mp4","size":1024,"isdir":0}]});
+          </script>
+        ''';
+        final inlineParsed = BaiduDriveEngine.parseInlineSharePageHtml(inlineHtml);
+        expect(inlineParsed.shareId, '998877');
+        expect(inlineParsed.uk, '665544');
+        expect(inlineParsed.files.single.fileName, 'Trailer.mp4');
+
+        // 2. Full regression flow:
+        //    - GET /s/1WarmSurl returns 302 -> /share/init setting BAIDUID
+        //    - POST /share/verify sees BAIDUID & returns percent-encoded randsk
+        //    - /share/list root succeeds ONLY when BDCLND is NOT double-encoded!
+        //    - Subdir /share/list receives shareid + uk + sekey + shorturl
+        //    - First gettemplatevariable returns -6 (passport STOKEN) -> auto-refreshes via auth -> /disk/home sets pan STOKEN -> retry succeeds!
+        //    - /CupO_Temp creation succeeds & verified; subfolder creation fails (-7) -> falls back safely to /CupO_Temp
+        //    - /share/transfer receives sekey + bdstoken + BDCLND + refreshed STOKEN + dest=/CupO_Temp
+        //    - pcs locatedownload returns SVIP baidupcs direct link!
+        var panStokenRefreshed = false;
+        var cupoTempCreated = false;
+        var subdirAttempted = false;
+        String? savedUpdatedCookie;
+        String? capturedTransferSekey;
+        String? capturedTransferPath;
+        String? capturedTransferCookie;
+        String? capturedSubdirShareId;
+        String? capturedSubdirSekey;
+
+        final dio = Dio()
+          ..httpClientAdapter = _MockDohAdapter((options) async {
+            final u = options.uri.toString();
+            final reqCookie = (options.headers['Cookie'] ?? '').toString();
+
+            if (u.contains('pan.baidu.com/s/1WarmSurl')) {
+              return ResponseBody.fromString(
+                '',
+                302,
+                headers: {
+                  'location': ['/share/init?surl=WarmSurl'],
+                  'set-cookie': ['BAIDUID=WARMBID_123:FG=1; Path=/; Domain=.baidu.com'],
+                },
+              );
+            }
+            if (u.contains('pan.baidu.com/share/init')) {
+              return ResponseBody.fromString('<html></html>', 200);
+            }
+            if (u.contains('pan.baidu.com/share/verify')) {
+              expect(reqCookie, contains('BAIDUID=WARMBID_123:FG=1'));
+              return ResponseBody.fromString(
+                jsonEncode({'errno': 0, 'randsk': rawEncodedRandsk}),
+                200,
+                headers: {
+                  'set-cookie': ['BDCLND=$rawEncodedRandsk; Path=/'],
+                },
+              );
+            }
+            if (u.contains('pan.baidu.com/share/list')) {
+              // Reject if BDCLND was double-encoded!
+              if (!reqCookie.contains('BDCLND=$rawEncodedRandsk')) {
+                return ResponseBody.fromString(
+                  jsonEncode({'errno': -9, 'show_msg': '提取码错误'}),
+                  200,
+                );
+              }
+              if (options.uri.queryParameters['root'] == '1') {
+                return ResponseBody.fromString(
+                  jsonEncode({
+                    'errno': 0,
+                    'share_id': 15021348344,
+                    'uk': 13118013,
+                    'list': [
+                      {
+                        'fs_id': 122152,
+                        'isdir': 1,
+                        'server_filename': '电影',
+                        'path': '/电影',
+                      },
+                    ],
+                  }),
+                  200,
+                );
+              }
+              capturedSubdirShareId = options.uri.queryParameters['shareid'];
+              capturedSubdirSekey = options.uri.queryParameters['sekey'];
+              return ResponseBody.fromString(
+                jsonEncode({
+                  'errno': 0,
+                  'list': [
+                    {
+                      'fs_id': 985342147,
+                      'isdir': 0,
+                      'server_filename': 'Movie.2026.2160p.mkv',
+                      'path': '/电影/Movie.2026.2160p.mkv',
+                      'size': 4000000000,
+                    },
+                  ],
+                }),
+                200,
+              );
+            }
+            if (u.contains('passport.baidu.com/v3/login/api/auth')) {
+              return ResponseBody.fromString(
+                '',
+                302,
+                headers: {
+                  'location': ['https://pan.baidu.com/disk/home?stoken=ok'],
+                },
+              );
+            }
+            if (u.contains('pan.baidu.com/disk/home')) {
+              panStokenRefreshed = true;
+              return ResponseBody.fromString(
+                '<html></html>',
+                200,
+                headers: {
+                  'set-cookie': ['STOKEN=PAN_SCOPED_STOKEN_OK; Path=/; Domain=.pan.baidu.com'],
+                },
+              );
+            }
+            if (u.contains('api/gettemplatevariable')) {
+              if (!panStokenRefreshed || !reqCookie.contains('STOKEN=PAN_SCOPED_STOKEN_OK')) {
+                return ResponseBody.fromString(jsonEncode({'errno': -6}), 200);
+              }
+              return ResponseBody.fromString(
+                jsonEncode({
+                  'errno': 0,
+                  'result': {'bdstoken': 'real_bdstoken_32'},
+                }),
+                200,
+              );
+            }
+            if (u.contains('pan.baidu.com/api/list')) {
+              final dir = options.uri.queryParameters['dir'] ?? '';
+              if (dir == '/CupO_Temp') {
+                if (!cupoTempCreated) {
+                  return ResponseBody.fromString(jsonEncode({'errno': -9}), 200);
+                }
+                return ResponseBody.fromString(
+                  jsonEncode({
+                    'errno': 0,
+                    'list': capturedTransferPath == '/CupO_Temp'
+                        ? [
+                            {
+                              'fs_id': 555666,
+                              'isdir': 0,
+                              'server_filename': 'Movie.2026.2160p.mkv',
+                              'path': '/CupO_Temp/Movie.2026.2160p.mkv',
+                            },
+                          ]
+                        : [],
+                  }),
+                  200,
+                );
+              }
+              return ResponseBody.fromString(jsonEncode({'errno': -9}), 200);
+            }
+            if (u.contains('pan.baidu.com/api/create')) {
+              final data = options.data as Map?;
+              final createPath = (data?['path'] ?? '').toString();
+              if (createPath == '/CupO_Temp') {
+                cupoTempCreated = true;
+                return ResponseBody.fromString(jsonEncode({'errno': 0}), 200);
+              }
+              subdirAttempted = true;
+              return ResponseBody.fromString(jsonEncode({'errno': -7}), 200);
+            }
+            if (u.contains('pan.baidu.com/share/transfer')) {
+              capturedTransferSekey = options.uri.queryParameters['sekey'];
+              capturedTransferPath = (options.data as Map?)?['path']?.toString();
+              capturedTransferCookie = reqCookie;
+              return ResponseBody.fromString(jsonEncode({'errno': 0}), 200);
+            }
+            if (u.contains('xpan/nas?method=uinfo')) {
+              return ResponseBody.fromString(
+                jsonEncode({'errno': 0, 'baidu_name': 'SvipHost', 'vip_type': 2}),
+                200,
+              );
+            }
+            if (u.contains('d.pcs.baidu.com/rest/2.0/pcs/file')) {
+              return ResponseBody.fromString(
+                jsonEncode({
+                  'urls': [
+                    {'url': 'https://qdall01.baidupcs.com/file/svip_ok'},
+                  ],
+                }),
+                200,
+              );
+            }
+            return ResponseBody.fromString(jsonEncode({'errno': 0}), 200);
+          });
+
+        final engine = BaiduDriveEngine(httpClient: cupo_http.HttpClient(dio: dio));
+        final listed = await engine.listShareVideos(
+          '1WarmSurl',
+          passcode: '8888',
+        );
+        expect(listed.files.single.fileName, 'Movie.2026.2160p.mkv');
+        expect(capturedSubdirShareId, '15021348344');
+        expect(capturedSubdirSekey, '6S8KZRb+gZc/xU=');
+        expect(listed.shareCookie, contains('BDCLND=$rawEncodedRandsk'));
+        expect(listed.shareCookie, isNot(contains('%252B')));
+
+        final stream = await engine.resolveDirectStream(
+          surl: '1WarmSurl',
+          passcode: '8888',
+          fsId: listed.files.single.fsId,
+          fileName: listed.files.single.fileName,
+          cookie: 'BDUSS=user_bduss; STOKEN=PASSPORT_OLD_STOKEN',
+          shareId: listed.shareId,
+          uk: listed.uk,
+          initialShareCookie: listed.shareCookie,
+          initialSekey: listed.sekey,
+          onCookieUpdated: (c) async => savedUpdatedCookie = c,
+        );
+
+        expect(panStokenRefreshed, isTrue);
+        expect(savedUpdatedCookie, contains('STOKEN=PAN_SCOPED_STOKEN_OK'));
+        expect(cupoTempCreated, isTrue);
+        expect(subdirAttempted, isTrue);
+        expect(capturedTransferPath, '/CupO_Temp');
+        expect(capturedTransferSekey, '6S8KZRb+gZc/xU=');
+        expect(capturedTransferCookie, contains('BDCLND=$rawEncodedRandsk'));
+        expect(capturedTransferCookie, contains('STOKEN=PAN_SCOPED_STOKEN_OK'));
+        expect(stream.url, 'https://qdall01.baidupcs.com/file/svip_ok');
+        expect(stream.qualityLabel, contains('原画'));
+
+        // 3. Explicit step-tagged error checks (`[读取分享列表]` vs `[转存至网盘]`).
+        final failDio = Dio()
+          ..httpClientAdapter = _MockDohAdapter((options) async {
+            final u = options.uri.toString();
+            if (u.contains('pan.baidu.com/s/') || u.contains('share/init')) {
+              return ResponseBody.fromString('<html></html>', 200);
+            }
+            if (u.contains('share/list') || u.contains('share/wxlist')) {
+              return ResponseBody.fromString(
+                jsonEncode({'errno': -9, 'show_msg': '分享已取消'}),
+                200,
+              );
+            }
+            return ResponseBody.fromString(jsonEncode({'errno': 0}), 200);
+          });
+        final failEngine = BaiduDriveEngine(httpClient: cupo_http.HttpClient(dio: failDio));
+        expect(
+          () => failEngine.listShareVideos('1DeadSurl'),
+          throwsA(
+            isA<BaiduDriveException>().having(
+              (e) => e.message,
+              'message',
+              contains('[读取分享列表]'),
+            ),
+          ),
+        );
+      });
+
+      test('BaiduDriveEngine ranks non-qdall CDN mirrors first & LocalStreamProxy stripes across mirrors with 403 circuit-breaker failover', () async {
+        // 1. CDN Mirror Ranking: drops throttled `qdall*`, prioritizes distinct regional nodes over `allall*`.
+        final ranked = BaiduDriveEngine.rankPcsDownloadMirrors([
+          'https://qdall01.baidupcs.com/file/slow',
+          'https://allall02.baidupcs.com/file/bgp1',
+          'https://bd-ct20.baidupcs.com/file/fast1',
+          'https://bd-ct20.baidupcs.com/file/fast1_dup',
+          'https://xad0.baidupcs.com/file/fast2',
+          'https://allall06.baidupcs.com/file/bgp2',
+        ]);
+        expect(ranked.map((u) => Uri.parse(u).host).toList(), [
+          'bd-ct20.baidupcs.com',
+          'xad0.baidupcs.com',
+          'allall02.baidupcs.com',
+          'allall06.baidupcs.com',
+          'bd-ct20.baidupcs.com',
+        ]);
+        expect(ranked.any((u) => u.contains('qdall')), isFalse);
+
+        // Keeps qdall only if no non-qdall node exists.
+        expect(
+          BaiduDriveEngine.rankPcsDownloadMirrors([
+            'https://qdall01.baidupcs.com/file/only',
+          ]),
+          ['https://qdall01.baidupcs.com/file/only'],
+        );
+
+        // 2. Multi-mirror LocalStreamProxy round-robin striping & 403 circuit breaker.
+        await HttpOverrides.runWithHttpOverrides(() async {
+          const totalSize = 1536 * 1024; // 24 chunks of 64KB -> multi-wave across 16 workers
+          final payload = Uint8List.fromList(
+            List<int>.generate(totalSize, (i) => (i * 19 + 7) & 0xFF),
+          );
+          final seenHeaders = <String>{};
+          var hitsA = 0;
+          var hitsB = 0;
+          var hitsC = 0;
+
+          Future<void> serveHealthy(
+            HttpRequest req,
+            void Function() onHit,
+          ) async {
+            seenHeaders.add('${req.headers.value('user-agent')}|${req.headers.value('cookie')}');
+            onHit();
+            final rHeader = req.headers.value(HttpHeaders.rangeHeader) ?? '';
+            final m = RegExp(r'bytes=(\d+)-(\d+)').firstMatch(rHeader);
+            if (m == null) {
+              req.response.statusCode = HttpStatus.badRequest;
+              await req.response.close();
+              return;
+            }
+            final start = int.parse(m.group(1)!);
+            final end = int.parse(m.group(2)!).clamp(0, totalSize - 1);
+            req.response.statusCode = HttpStatus.partialContent;
+            req.response.headers.set(
+              HttpHeaders.contentRangeHeader,
+              'bytes $start-$end/$totalSize',
+            );
+            req.response.headers.set(HttpHeaders.contentTypeHeader, 'video/mp4');
+            req.response.add(Uint8List.sublistView(payload, start, end + 1));
+            await req.response.close();
+          }
+
+          final serverA = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+          final serverB = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+          final serverC = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+          addTearDown(() async {
+            await serverA.close(force: true);
+            await serverB.close(force: true);
+            await serverC.close(force: true);
+          });
+
+          // serverA succeeds initial 64KB probe ONLY, then trips 403 on chunk downloads!
+          serverA.listen((req) async {
+            final r = req.headers.value(HttpHeaders.rangeHeader) ?? '';
+            if (r == 'bytes=0-65535') {
+              await serveHealthy(req, () => hitsA++);
+              return;
+            }
+            hitsA++;
+            req.response.statusCode = HttpStatus.forbidden;
+            await req.response.close();
+          });
+          serverB.listen((req) => serveHealthy(req, () => hitsB++));
+          serverC.listen((req) => serveHealthy(req, () => hitsC++));
+
+          final proxy = LocalStreamProxy(
+            firstChunkSize: 64 * 1024,
+            chunkSize: 64 * 1024,
+            maxConcurrency: 8,
+            multiMirrorConcurrency: 16,
+            maxBufferedChunks: 12,
+            maxMemoryBytes: 4 * 1024 * 1024,
+          );
+          addTearDown(() => proxy.dispose());
+
+          final mirrors = [
+            'http://127.0.0.1:${serverA.port}/media.mp4',
+            'http://127.0.0.1:${serverB.port}/media.mp4',
+            'http://127.0.0.1:${serverC.port}/media.mp4',
+          ];
+
+          final builtStream = BaiduDriveEngine.buildDualChannelStream(
+            title: 'multi_mirror.mp4',
+            vipType: 2,
+            originalUrl: mirrors.first,
+            originalMirrorUrls: mirrors,
+            originalUserAgent: BaiduDriveEngine.svipPcsUserAgent,
+            cookie: 'BDUSS=svip; STOKEN=s1',
+            hlsCandidates: const [],
+          );
+          expect(builtStream.mirrorUrls, mirrors);
+          expect(builtStream.variants.first.mirrorUrls, mirrors);
+
+          final proxyUri = await proxy.registerStream(
+            upstreamUrl: builtStream.url,
+            mirrorUrls: builtStream.mirrorUrls,
+            headers: builtStream.headers,
+            fileName: 'multi_mirror.mp4',
+          );
+
+          final client = HttpClient()..autoUncompress = false;
+          addTearDown(() => client.close(force: true));
+          final req = await client.getUrl(proxyUri);
+          final res = await req.close();
+          expect(res.statusCode, HttpStatus.ok);
+          final gotBytes = await res.fold<List<int>>([], (a, b) => a..addAll(b));
+
+          expect(gotBytes, orderedEquals(payload));
+          // Healthy mirrors B & C absorbed subsequent waves + A retries once A tripped 403 circuit-breaker.
+          expect(hitsB, greaterThanOrEqualTo(10));
+          expect(hitsC, greaterThanOrEqualTo(10));
+          expect(hitsA, lessThan(hitsB));
+          expect(hitsA, lessThan(hitsC));
+          expect(
+            seenHeaders,
+            contains('${BaiduDriveEngine.svipPcsUserAgent}|BDUSS=svip; STOKEN=s1'),
+          );
+          expect(proxy.peakBufferedBytes, lessThanOrEqualTo(proxy.maxMemoryBytes));
+        }, _DirectLoopbackHttpOverrides());
+      });
+    });
   });
 }
 
@@ -3171,4 +4071,6 @@ class _MockDohAdapter implements HttpClientAdapter {
   @override
   void close({bool force = false}) {}
 }
+
+class _DirectLoopbackHttpOverrides extends HttpOverrides {}
 

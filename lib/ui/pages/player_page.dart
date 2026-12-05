@@ -804,12 +804,15 @@ class _PlayerPageState extends State<PlayerPage> {
       final nextIdx = _selectedVariantIndex + 1;
       if (nextIdx < _variants.length) {
         _autoFallbackStep = 2;
+        final nextVariant = _variants[nextIdx];
+        final keepProxyForHls =
+            nextVariant.useLocalProxy && LocalStreamProxy.isPlaylistUrl(nextVariant.url);
         _showHudHint('原画格式兼容异常，已自动切换流畅线路');
         unawaited(
           _openVariantAt(
             nextIdx,
             preservePosition: false,
-            forceBypassProxy: true,
+            forceBypassProxy: !keepProxyForHls,
             isAutoFallback: true,
           ),
         );
@@ -971,8 +974,12 @@ class _PlayerPageState extends State<PlayerPage> {
       _autoFallbackStep = 0;
       _bufferedPosition = Duration.zero;
       _bufferingPercent = 0;
-      _resolvingHint = ep.isPanLink ? '正在解析 4K 原画直链...' : '正在加载视频流...';
-      _qualityLabel = ep.isPanLink ? '4K 原画' : '直链';
+      _resolvingHint = ep.panProvider == 'baidu'
+          ? '正在解析百度网盘 (会员原画 / 1080P 免限速)...'
+          : (ep.isPanLink ? '正在解析 4K 原画直链...' : '正在加载视频流...');
+      _qualityLabel = ep.panProvider == 'baidu'
+          ? '自动'
+          : (ep.isPanLink ? '4K 原画' : '直链');
     });
 
     await _releaseActiveProxy();
@@ -991,6 +998,7 @@ class _PlayerPageState extends State<PlayerPage> {
                 url: stream.url,
                 headers: stream.headers,
                 useLocalProxy: stream.useLocalProxy,
+                mirrorUrls: stream.mirrorUrls,
               ),
             ];
 
@@ -1014,9 +1022,12 @@ class _PlayerPageState extends State<PlayerPage> {
       });
     } catch (e) {
       if (!mounted || seq != _loadSeq) return;
-      final providerLabel = ep.panProvider == 'quark'
-          ? '夸克网盘'
-          : (ep.panProvider == 'uc' ? 'UC 网盘' : '视频源');
+      final providerLabel = switch (ep.panProvider) {
+        'quark' => '夸克网盘',
+        'uc' => 'UC 网盘',
+        'baidu' => '百度网盘',
+        _ => '视频源',
+      };
       setState(() {
         _isResolving = false;
         _errorMessage = PanResolver.formatErrorMessage(
@@ -1070,7 +1081,9 @@ class _PlayerPageState extends State<PlayerPage> {
       _bufferingPercent = 0;
       _activeDoviEngine = ActiveDoviEngine.none;
       _resolvingHint = shouldUseProxy
-          ? '正在启动 8 路并发缓冲 (${variant.label})...'
+          ? (variant.mirrorUrls.length > 1
+              ? '正在启动 16 路多节点极速缓冲 (${variant.label})...'
+              : '正在启动 8 路并发缓冲 (${variant.label})...')
           : (isAutoFallback
               ? '正在自动兼容重连 (${variant.label})...'
               : '正在切换至 ${variant.label}...');
@@ -1091,6 +1104,7 @@ class _PlayerPageState extends State<PlayerPage> {
       qualityLabel: variant.label,
       useLocalProxy: shouldUseProxy,
       fileName: epFileName,
+      mirrorUrls: variant.mirrorUrls,
     );
 
     if (!mounted || activeSeq != _loadSeq) {
@@ -1633,7 +1647,7 @@ class _PlayerPageState extends State<PlayerPage> {
                         ChoiceChip(
                           label: Text(
                             _variants[i].useLocalProxy
-                                ? '${_variants[i].label} · 8路加速'
+                                ? '${_variants[i].label} · ${LocalStreamProxy.isPlaylistUrl(_variants[i].url) ? '免限速代理' : '8路加速'}'
                                 : _variants[i].label,
                           ),
                           selected: i == _selectedVariantIndex,

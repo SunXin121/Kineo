@@ -2,7 +2,9 @@ import 'package:cached_network_image/cached_network_image.dart';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
+import '../../core/cloud/pan_resolver.dart';
 import '../../core/metadata/media_meta_service.dart';
+import '../../core/models/vod_item.dart';
 import '../../core/utils/title_cleaner.dart';
 import '../theme/cupo_theme.dart';
 
@@ -20,6 +22,8 @@ class PosterCard extends StatefulWidget {
     this.siteBadge = '',
     this.subtitle = '',
     this.progress,
+    this.playSources = const [],
+    this.isPanSource,
     this.onTap,
     this.onHighlight,
     this.onLongPress,
@@ -34,11 +38,67 @@ class PosterCard extends StatefulWidget {
   final String siteBadge;
   final String subtitle;
   final double? progress;
+  final List<PlaySource> playSources;
+  final bool? isPanSource;
   final VoidCallback? onTap;
   final VoidCallback? onHighlight;
   final VoidCallback? onLongPress;
   final double? width;
   final FocusNode? focusNode;
+
+  /// Builds a concise corner badge distinguishing `直连` vs `网盘` (including
+  /// concrete drive names like `网盘 · 夸克 / 百度` when [playSources] are known).
+  static ({String text, bool isPan})? resolveSourceBadge({
+    List<PlaySource> playSources = const [],
+    bool? isPanSource,
+  }) {
+    final providers = <String>[];
+    void addProvider(String label) {
+      if (!providers.contains(label)) providers.add(label);
+    }
+
+    for (final src in playSources) {
+      var foundOnSrc = false;
+      for (final ep in src.episodes) {
+        final p = ep.panProvider.isNotEmpty
+            ? switch (ep.panProvider) {
+                'quark' => PanProvider.quark,
+                'uc' => PanProvider.uc,
+                'baidu' => PanProvider.baidu,
+                _ => PanResolver.detectProvider(ep.url),
+              }
+            : PanResolver.detectProvider(ep.url);
+        if (p != null) {
+          foundOnSrc = true;
+          addProvider(switch (p) {
+            PanProvider.quark => '夸克',
+            PanProvider.uc => 'UC',
+            PanProvider.baidu => '百度',
+          });
+        }
+      }
+      if (!foundOnSrc) {
+        final lowerName = src.name.toLowerCase();
+        if (lowerName.contains('夸克')) addProvider('夸克');
+        if (lowerName.contains('uc')) addProvider('UC');
+        if (lowerName.contains('百度')) addProvider('百度');
+      }
+    }
+
+    if (providers.isNotEmpty) {
+      return (text: '网盘 · ${providers.join(' / ')}', isPan: true);
+    }
+    if (playSources.isNotEmpty) {
+      return (text: '直连', isPan: false);
+    }
+    if (isPanSource == true) {
+      return (text: '网盘', isPan: true);
+    }
+    if (isPanSource == false) {
+      return (text: '直连', isPan: false);
+    }
+    return null;
+  }
 
   @override
   State<PosterCard> createState() => _PosterCardState();
@@ -68,6 +128,10 @@ class _PosterCardState extends State<PosterCard> {
     final cleanRemark = TitleCleaner.cleanRemarks(widget.remarks);
     final parsedScore = TitleCleaner.extractScore(widget.score);
     final hasProgress = widget.progress != null && widget.progress! > 0;
+    final sourceBadge = PosterCard.resolveSourceBadge(
+      playSources: widget.playSources,
+      isPanSource: widget.isPanSource,
+    );
 
     return Focus(
       focusNode: widget.focusNode,
@@ -211,26 +275,77 @@ class _PosterCardState extends State<PosterCard> {
                                   ],
                                 ),
                               ),
-                            if (cleanRemark.isNotEmpty)
+                            if (cleanRemark.isNotEmpty || sourceBadge != null)
                               Positioned(
                                 left: 7,
                                 right: 7,
                                 bottom: hasProgress ? 9 : 7,
-                                child: Text(
-                                  cleanRemark,
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: const TextStyle(
-                                    color: CupoColors.textPrimary,
-                                    fontSize: 10.5,
-                                    fontWeight: FontWeight.w600,
-                                    shadows: [
-                                      Shadow(
-                                        color: Colors.black,
-                                        blurRadius: 4,
+                                child: Row(
+                                  mainAxisAlignment:
+                                      MainAxisAlignment.spaceBetween,
+                                  children: [
+                                    if (cleanRemark.isNotEmpty)
+                                      Flexible(
+                                        flex: 2,
+                                        child: Text(
+                                          cleanRemark,
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: const TextStyle(
+                                            color: CupoColors.textPrimary,
+                                            fontSize: 10,
+                                            fontWeight: FontWeight.w600,
+                                            shadows: [
+                                              Shadow(
+                                                color: Colors.black,
+                                                blurRadius: 4,
+                                              ),
+                                            ],
+                                          ),
+                                        ),
+                                      )
+                                    else
+                                      const SizedBox.shrink(),
+                                    if (cleanRemark.isNotEmpty &&
+                                        sourceBadge != null)
+                                      const SizedBox(width: 4),
+                                    if (sourceBadge != null)
+                                      Flexible(
+                                        flex: 3,
+                                        child: Container(
+                                          padding: const EdgeInsets.symmetric(
+                                            horizontal: 4.5,
+                                            vertical: 1.5,
+                                          ),
+                                          decoration: BoxDecoration(
+                                            color: sourceBadge.isPan
+                                                ? const Color(0xDE1B1409)
+                                                : const Color(0xDE0B2019),
+                                            borderRadius:
+                                                BorderRadius.circular(5),
+                                            border: Border.all(
+                                              color: sourceBadge.isPan
+                                                  ? CupoColors.gold
+                                                      .withValues(alpha: 0.78)
+                                                  : const Color(0xCC4ADE80),
+                                              width: 0.75,
+                                            ),
+                                          ),
+                                          child: Text(
+                                            sourceBadge.text,
+                                            maxLines: 1,
+                                            overflow: TextOverflow.ellipsis,
+                                            style: TextStyle(
+                                              color: sourceBadge.isPan
+                                                  ? CupoColors.gold
+                                                  : const Color(0xFF6EE7B7),
+                                              fontSize: 9.0,
+                                              fontWeight: FontWeight.w700,
+                                            ),
+                                          ),
+                                        ),
                                       ),
-                                    ],
-                                  ),
+                                  ],
                                 ),
                               ),
                             if (hasProgress)

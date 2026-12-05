@@ -1000,6 +1000,9 @@ class BrowsePageState extends State<BrowsePage> {
                     posterUrl: item.posterUrl,
                     remarks: item.remarks,
                     score: item.score,
+                    playSources: item.playSources,
+                    isPanSource:
+                        widget.sourceManager.isPanSiteKey(item.siteKey),
                     onHighlight: () => _updatePreview(item),
                     onTap: () => widget.onOpenDetail(item),
                   );

@@ -5,19 +5,22 @@ import '../models/vod_item.dart';
 import '../storage/storage_service.dart';
 import '../utils/http_client.dart';
 import '../utils/title_cleaner.dart';
+import 'baidu_drive.dart';
 import 'local_stream_proxy.dart';
 import 'quark_drive.dart';
 import 'uc_drive.dart';
 
 enum PanProvider {
   quark,
-  uc;
+  uc,
+  baidu;
 
   String get id => name;
 
   String get displayName => switch (this) {
         PanProvider.quark => '夸克网盘',
         PanProvider.uc => 'UC 网盘',
+        PanProvider.baidu => '百度网盘',
       };
 }
 
@@ -65,42 +68,88 @@ class PreparedPlaybackStream {
 }
 
 /// Unified cloud-drive share link recognizer, episode expander, and direct
-/// stream resolver for Quark (`pan.quark.cn`) and UC (`drive.uc.cn`).
+/// stream resolver for Quark (`pan.quark.cn`), UC (`drive.uc.cn`), and
+/// Baidu (`pan.baidu.com` / `yun.baidu.com`).
 class PanResolver {
   PanResolver({
     required this.storage,
     QuarkDriveEngine? quarkDrive,
     UcDriveEngine? ucDrive,
+    BaiduDriveEngine? baiduDrive,
     LocalStreamProxy? streamProxy,
   })  : quark = quarkDrive ?? QuarkDriveEngine(),
         uc = ucDrive ?? UcDriveEngine(),
+        baidu = baiduDrive ?? BaiduDriveEngine(),
         streamProxy = streamProxy ?? LocalStreamProxy();
 
   final StorageService storage;
   final QuarkDriveEngine quark;
   final UcDriveEngine uc;
+  final BaiduDriveEngine baidu;
   final LocalStreamProxy streamProxy;
 
   static final RegExp _anyPanUrlRegex = RegExp(
-    r'https?://(?:pan\.quark\.cn|drive\.uc\.cn)/s/[A-Za-z0-9]+(?:\?[^\s"<>\u4e00-\u9fff]*)?',
+    r'''(?:https?://|//|(?<![A-Za-z0-9.-]))(?:(?:pan\.quark\.cn|drive\.uc\.cn)/s/[A-Za-z0-9]+|(?:pan|yun)\.baidu\.com/(?:s/[A-Za-z0-9_-]+|share/init\?[^\s"'<>)\]\uff09,\uff0c\u4e00-\u9fff\\]*))(?:\?[^\s"'<>)\]\uff09,\uff0c\u4e00-\u9fff\\]*)?(?:#[^\s"'<>)\]\uff09,\uff0c\u4e00-\u9fff\\]*)?''',
     caseSensitive: false,
   );
   static final RegExp _nearbyPasscodeRegex = RegExp(
-    r'(?:提取码|访问码|密码|pwd|code)\s*[:：=]?\s*([A-Za-z0-9]{4,6})',
+    r'''(?:(?:提取码|访问码|密码)\s*[:：=]?\s*|(?:pwd|code)["']?\s*[:：=]\s*["']?)([A-Za-z0-9]{4,8})''',
     caseSensitive: false,
   );
 
+  /// Unescapes common JSON/JS string escapes and HTML entity escapes emitted by
+  /// MacCMS templates (`\/`, `\u002f`, `\u0026`, `&amp;`, etc.).
+  static String normalizeEscapedUrls(String raw) {
+    if (raw.isEmpty) return raw;
+    return raw
+        .replaceAll(r'\/', '/')
+        .replaceAll(r'\u002f', '/')
+        .replaceAll(r'\u002F', '/')
+        .replaceAll('&#x2F;', '/')
+        .replaceAll('&#x2f;', '/')
+        .replaceAll('&#47;', '/')
+        .replaceAll(r'\u0026', '&')
+        .replaceAll('&amp;', '&')
+        .replaceAll(r'\u003f', '?')
+        .replaceAll(r'\u003F', '?')
+        .replaceAll(r'\u003d', '=')
+        .replaceAll(r'\u003D', '=')
+        .replaceAll('%3A', ':')
+        .replaceAll('%3a', ':')
+        .replaceAll('%2F', '/')
+        .replaceAll('%2f', '/')
+        .replaceAll('%3F', '?')
+        .replaceAll('%3f', '?')
+        .replaceAll('%3D', '=')
+        .replaceAll('%3d', '=')
+        .replaceAll('%26', '&');
+  }
+
   static PanProvider? detectProvider(String url) {
-    final lower = url.toLowerCase();
+    final lower = normalizeEscapedUrls(url).toLowerCase();
     if (lower.contains('pan.quark.cn/s/')) return PanProvider.quark;
     if (lower.contains('drive.uc.cn/s/')) return PanProvider.uc;
+    if (lower.contains('pan.baidu.com/s/') ||
+        lower.contains('yun.baidu.com/s/') ||
+        lower.contains('pan.baidu.com/share/init') ||
+        lower.contains('yun.baidu.com/share/init')) {
+      return PanProvider.baidu;
+    }
     return null;
   }
 
   static bool isPanUrl(String url) => detectProvider(url) != null;
 
   static ParsedPanLink? parsePanUrl(String url, {String fallbackPasscode = ''}) {
-    final quarkParsed = QuarkDriveEngine.parseShareUrl(url);
+    var normalized = normalizeEscapedUrls(url).trim();
+    if (normalized.startsWith('//')) {
+      normalized = 'https:$normalized';
+    } else if (!normalized.startsWith('http://') &&
+        !normalized.startsWith('https://')) {
+      normalized = 'https://$normalized';
+    }
+
+    final quarkParsed = QuarkDriveEngine.parseShareUrl(normalized);
     if (quarkParsed != null) {
       final pwd = quarkParsed.passcode.isNotEmpty
           ? quarkParsed.passcode
@@ -113,7 +162,7 @@ class PanResolver {
       );
     }
 
-    final ucParsed = UcDriveEngine.parseShareUrl(url);
+    final ucParsed = UcDriveEngine.parseShareUrl(normalized);
     if (ucParsed != null) {
       final pwd =
           ucParsed.passcode.isNotEmpty ? ucParsed.passcode : fallbackPasscode;
@@ -124,25 +173,40 @@ class PanResolver {
         passcode: pwd,
       );
     }
+
+    final baiduParsed = BaiduDriveEngine.parseShareUrl(normalized);
+    if (baiduParsed != null) {
+      final pwd = baiduParsed.passcode.isNotEmpty
+          ? baiduParsed.passcode
+          : fallbackPasscode;
+      return ParsedPanLink(
+        provider: PanProvider.baidu,
+        pwdId: baiduParsed.surl,
+        canonicalUrl: 'https://pan.baidu.com/s/${baiduParsed.surl}',
+        passcode: pwd,
+      );
+    }
     return null;
   }
 
-  /// Extracts all Quark/UC share links along with nearby passcodes from raw
-  /// HTML/text snippets (deduplicated by `provider + pwdId`).
+  /// Extracts all Quark/UC/Baidu share links along with nearby passcodes from
+  /// raw HTML/text/JS snippets (deduplicated by `provider + pwdId`, merging passcodes).
   static List<ParsedPanLink> extractPanLinksFromText(String text) {
+    final normalizedText = normalizeEscapedUrls(text);
     final results = <ParsedPanLink>[];
-    final seen = <String>{};
+    final indexByKey = <String, int>{};
 
-    for (final match in _anyPanUrlRegex.allMatches(text)) {
+    for (final match in _anyPanUrlRegex.allMatches(normalizedText)) {
       final rawUrl = match.group(0) ?? '';
       var parsed = parsePanUrl(rawUrl);
       if (parsed == null) continue;
 
       if (parsed.passcode.isEmpty) {
         final windowStart = match.end;
-        final windowEnd =
-            (match.end + 60) > text.length ? text.length : (match.end + 60);
-        final trailing = text.substring(windowStart, windowEnd);
+        final windowEnd = (match.end + 100) > normalizedText.length
+            ? normalizedText.length
+            : (match.end + 100);
+        final trailing = normalizedText.substring(windowStart, windowEnd);
         final pwdMatch = _nearbyPasscodeRegex.firstMatch(trailing);
         if (pwdMatch != null) {
           parsed = ParsedPanLink(
@@ -155,8 +219,18 @@ class PanResolver {
       }
 
       final key = '${parsed.provider.id}:${parsed.pwdId}';
-      if (seen.add(key)) {
+      final existingIdx = indexByKey[key];
+      if (existingIdx == null) {
+        indexByKey[key] = results.length;
         results.add(parsed);
+      } else if (results[existingIdx].passcode.isEmpty &&
+          parsed.passcode.isNotEmpty) {
+        results[existingIdx] = ParsedPanLink(
+          provider: parsed.provider,
+          pwdId: parsed.pwdId,
+          canonicalUrl: parsed.canonicalUrl,
+          passcode: parsed.passcode,
+        );
       }
     }
     return results;
@@ -179,6 +253,30 @@ class PanResolver {
       fallbackPasscode: shareEpisode.passcode,
     );
     if (parsed == null) return [shareEpisode];
+
+    if (parsed.provider == PanProvider.baidu) {
+      final res = await baidu.listShareVideos(
+        parsed.pwdId,
+        passcode: parsed.passcode,
+        cookie: storage.baiduCookie,
+      );
+      if (res.files.isEmpty) return [shareEpisode];
+      final metaToken = '${res.shareId}|${res.uk}|${res.sekey}';
+      return res.files
+          .map(
+            (f) => PlayEpisode(
+              name: _stripVideoExtension(f.fileName),
+              url: parsed.canonicalUrl,
+              passcode: parsed.passcode,
+              panProvider: parsed.provider.id,
+              panFid: f.fsId,
+              panFileToken: res.shareCookie,
+              panFileName: f.fileName,
+              panStoken: metaToken,
+            ),
+          )
+          .toList();
+    }
 
     final List<CloudShareFile> files;
     final String stoken;
@@ -271,6 +369,26 @@ class PanResolver {
       );
     }
 
+    if (parsed.provider == PanProvider.baidu) {
+      final parts = targetEpisode.panStoken.split('|');
+      final shareId = parts.isNotEmpty ? parts[0] : '';
+      final uk = parts.length > 1 ? parts[1] : '';
+      final sekey = parts.length > 2 ? parts.sublist(2).join('|') : '';
+      return baidu.resolveDirectStream(
+        surl: parsed.pwdId,
+        passcode: parsed.passcode,
+        fsId: targetEpisode.panFid,
+        fileName: targetFileName,
+        cookie: cookie,
+        shareId: shareId,
+        uk: uk,
+        seriesTitle: targetEpisode.name,
+        initialShareCookie: targetEpisode.panFileToken,
+        initialSekey: sekey,
+        onCookieUpdated: (updated) => storage.setBaiduCookie(updated),
+      );
+    }
+
     return uc.resolveDirectStream(
       pwdId: parsed.pwdId,
       passcode: parsed.passcode,
@@ -284,17 +402,26 @@ class PanResolver {
   }
 
   /// Prepares a resolved [PlayableStream] (or selected [StreamVariant]) for
-  /// `libmpv`: automatically routes non-playlist cloud original streams through
-  /// the 8-way concurrent [LocalStreamProxy] and returns a clean playback target
-  /// plus the proxy token to unregister on switch/exit.
+  /// `libmpv` / Apple `AVPlayer`:
+  /// - When [useLocalProxy] is true for binary direct links, routes through the
+  ///   8-way concurrent [LocalStreamProxy] (`/s/<token>/media.<ext>`).
+  /// - When [useLocalProxy] is true for authenticated HLS playlists (such as
+  ///   Baidu `/api/streaming?...&type=M3U8_AUTO_1080`), routes through
+  ///   `/hls.m3u8?token=<token>` + `/hls/seg` with Cookie/UA/Referer forwarding.
   Future<PreparedPlaybackStream> prepareStreamForPlayback({
     required String url,
     required Map<String, String> headers,
     required String qualityLabel,
     required bool useLocalProxy,
     String? fileName,
+    List<String> mirrorUrls = const [],
   }) async {
-    if (!useLocalProxy || LocalStreamProxy.isPlaylistUrl(url)) {
+    final lowerUrl = url.toLowerCase();
+    final isPlaylist = LocalStreamProxy.isPlaylistUrl(url);
+    final isBaiduHls = isPlaylist &&
+        (lowerUrl.contains('/api/streaming') ||
+            lowerUrl.contains('baidu.com'));
+    if (!useLocalProxy || (isPlaylist && !isBaiduHls)) {
       return PreparedPlaybackStream(
         url: url,
         headers: headers,
@@ -307,6 +434,7 @@ class PanResolver {
         upstreamUrl: url,
         headers: headers,
         fileName: fileName,
+        mirrorUrls: mirrorUrls,
       );
       final token = LocalStreamProxy.tokenFromUrl(proxyUri.toString());
       return PreparedPlaybackStream(
@@ -345,6 +473,7 @@ class PanResolver {
     if (error is PanAuthRequiredException) return error.message;
     if (error is QuarkDriveException) return error.message;
     if (error is UcDriveException) return error.message;
+    if (error is BaiduDriveException) return error.message;
 
     if (error is DioException) {
       if (error.type == DioExceptionType.connectionTimeout ||
@@ -418,6 +547,17 @@ class PanResolver {
         throw const PanAuthRequiredException(
           provider: PanProvider.quark,
           message: '请先前往「设置 → 网盘绑定」扫码登录夸克网盘（或粘贴 Cookie）后再播放 4K 原画资源。',
+        );
+      }
+      return cookie;
+    }
+
+    if (provider == PanProvider.baidu) {
+      final cookie = storage.baiduCookie.trim();
+      if (cookie.isEmpty) {
+        throw const PanAuthRequiredException(
+          provider: PanProvider.baidu,
+          message: '请先前往「设置 → 网盘绑定」扫码登录百度网盘（或粘贴 BDUSS Cookie）后再播放百度网盘资源。',
         );
       }
       return cookie;
