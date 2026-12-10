@@ -1,5 +1,8 @@
 import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
 
+import 'package:file_picker/file_picker.dart';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:qr_flutter/qr_flutter.dart';
@@ -59,8 +62,6 @@ class _SettingsPageState extends State<SettingsPage> {
   bool _isImporting = false;
   bool _isExportingConfig = false;
   bool _isImportingConfig = false;
-  bool _backupIncludeCredentials = true;
-  bool _backupIncludeUserData = true;
   String? _lastExportedConfigPath;
   bool _testingDanmaku = false;
   bool _testingPansou = false;
@@ -311,9 +312,9 @@ class _SettingsPageState extends State<SettingsPage> {
           trimmed,
           subscriptionLoader: widget.sourceManager.subscriptionLoader,
         );
-        await _openConfigImportDialog(
-          initialBundle: bundle,
-          initialRawText: trimmed,
+        await _confirmAndApplyConfigBundle(
+          bundle,
+          sourceLabel: '粘贴的 JSON 配置',
         );
       } catch (e) {
         if (mounted) {
@@ -346,28 +347,63 @@ class _SettingsPageState extends State<SettingsPage> {
   }
 
   // ---------------------------------------------------------------------------
-  // One-Click Configuration Export & Import Actions
+  // Configuration Backup & Restore Actions (File-Based)
   // ---------------------------------------------------------------------------
 
-  ConfigExportOptions get _currentExportOptions => ConfigExportOptions(
-        includeCredentials: _backupIncludeCredentials,
-        includeUserData: _backupIncludeUserData,
-        prettyPrint: true,
-      );
+  static const ConfigExportOptions _fullExportOptions = ConfigExportOptions(
+    includeCredentials: true,
+    includeUserData: true,
+    prettyPrint: true,
+  );
 
   Future<void> _exportConfigToFile() async {
     final storage = widget.sourceManager.storage;
     if (!storage.isInitialized || _isExportingConfig) return;
     setState(() => _isExportingConfig = true);
     try {
-      final file = await widget.sourceManager.configBackupService.exportToFile(
+      final now = DateTime.now();
+      final fileName = ConfigBackupService.buildBackupFileName(now: now);
+      final jsonContent = widget.sourceManager.configBackupService.exportJson(
         storage,
-        options: _currentExportOptions,
+        options: _fullExportOptions,
+        exportedAt: now.toUtc(),
       );
-      if (!mounted) return;
-      setState(() => _lastExportedConfigPath = file.path);
-      final credNote = _backupIncludeCredentials ? '含网盘凭据' : '不含网盘凭据';
-      _toast('配置已导出（$credNote）：${file.path}');
+      final bytes = Uint8List.fromList(utf8.encode(jsonContent));
+
+      String? savedLabel;
+      var userCancelled = false;
+      try {
+        final savedUri = await FilePicker.saveFile(
+          dialogTitle: '导出配置文件',
+          fileName: fileName,
+          bytes: bytes,
+          mimeType: 'application/json',
+          darwinOptions: const DarwinOptions(saveExtensions: ['json']),
+          windowsOptions: const WindowsOptions(saveExtensions: ['json']),
+          linuxOptions: const LinuxOptions(saveExtensions: ['json']),
+        );
+        if (savedUri == null) {
+          userCancelled = true;
+        } else {
+          savedLabel = savedUri.scheme == 'file'
+              ? savedUri.toFilePath()
+              : (savedUri.pathSegments.isNotEmpty
+                  ? savedUri.pathSegments.last
+                  : fileName);
+        }
+      } catch (_) {
+        // Fallback for TV / headless environments without native save dialogs.
+        final file = await widget.sourceManager.configBackupService.exportToFile(
+          storage,
+          options: _fullExportOptions,
+          now: now,
+        );
+        savedLabel = file.path;
+      }
+
+      if (!mounted || userCancelled || savedLabel == null) return;
+      setState(() => _lastExportedConfigPath = savedLabel);
+      _toast('全部配置已导出：$savedLabel');
     } catch (e) {
       if (mounted) _toast('导出配置文件失败：$e');
     } finally {
@@ -375,79 +411,91 @@ class _SettingsPageState extends State<SettingsPage> {
     }
   }
 
-  Future<void> _exportConfigToClipboard() async {
-    final storage = widget.sourceManager.storage;
-    if (!storage.isInitialized) return;
-    try {
-      final jsonStr = widget.sourceManager.configBackupService.exportJson(
-        storage,
-        options: _currentExportOptions,
-      );
-      await Clipboard.setData(ClipboardData(text: jsonStr));
-      if (!mounted) return;
-      final counts = ConfigBackupService.inspectCurrentStorage(storage);
-      final credNote = _backupIncludeCredentials ? '含网盘凭据' : '已脱敏';
-      _toast(
-        '已一键复制配置到剪贴板（${counts.sites} 站源 · ${counts.lives} 直播 · $credNote）',
-      );
-    } catch (e) {
-      if (mounted) _toast('复制配置失败：$e');
-    }
-  }
-
-  Future<void> _importConfigFromClipboard() async {
+  Future<void> _pickAndImportConfigFile() async {
     if (_isImportingConfig) return;
     try {
-      final clip = await Clipboard.getData(Clipboard.kTextPlain);
-      final raw = clip?.text?.trim() ?? '';
-      if (!mounted) return;
-      if (raw.isEmpty) {
-        _toast('剪贴板为空，可先复制配置或在下方选择本地备份文件');
-        await _openConfigImportDialog();
+      final isDesktop =
+          Platform.isMacOS || Platform.isWindows || Platform.isLinux;
+      final picked = await FilePicker.pickFile(
+        dialogTitle: '选择配置文件',
+        type: isDesktop ? FileType.custom : FileType.any,
+        allowedExtensions: isDesktop ? const ['json', 'txt'] : null,
+      );
+      if (!mounted || picked == null) return;
+
+      final size = picked.lengthSync() ?? await picked.length();
+      if (size != null && size > ConfigBackupService.maxBackupBytes) {
+        _toast('配置文件超过 8 MB 大小限制');
         return;
       }
+
+      final bytes = await picked.readAsBytes();
+      if (!mounted) return;
+      if (bytes.isEmpty) {
+        _toast('所选配置文件为空');
+        return;
+      }
+      if (bytes.length > ConfigBackupService.maxBackupBytes) {
+        _toast('配置文件超过 8 MB 大小限制');
+        return;
+      }
+
+      final String rawText;
+      try {
+        rawText = utf8.decode(bytes);
+      } catch (_) {
+        _toast('配置文件不是有效的 UTF-8 文本文件');
+        return;
+      }
+
       final bundle = widget.sourceManager.configBackupService.parseBackupText(
-        raw,
+        rawText,
         subscriptionLoader: widget.sourceManager.subscriptionLoader,
       );
-      await _openConfigImportDialog(
-        initialBundle: bundle,
-        initialRawText: raw,
+      await _confirmAndApplyConfigBundle(
+        bundle,
+        sourceLabel: picked.name.isNotEmpty ? picked.name : '已选配置文件',
       );
+    } on FormatException catch (e) {
+      if (mounted) {
+        _toast('配置解析失败：${e.message}');
+      }
     } catch (e) {
       if (!mounted) return;
-      _toast(
-        '剪贴板配置解析失败：${e.toString().replaceFirst('FormatException: ', '')}',
-      );
+      if (e is MissingPluginException ||
+          e is UnsupportedError ||
+          e is PlatformException) {
+        _toast('当前设备暂不支持系统文件选择器，请使用「局域网扫码上传」导入配置文件');
+      } else {
+        _toast('读取配置文件失败：$e');
+      }
     }
   }
 
-  Future<void> _openConfigImportDialog({
-    ConfigBackupBundle? initialBundle,
-    String initialRawText = '',
+  Future<void> _confirmAndApplyConfigBundle(
+    ConfigBackupBundle bundle, {
+    required String sourceLabel,
   }) async {
     if (_isImportingConfig) return;
-    final selection =
-        await showDialog<({ConfigBackupBundle bundle, ConfigImportOptions options})>(
+    final selectedMode = await showDialog<ConfigImportMode>(
       context: context,
-      builder: (_) => _ConfigImportDialog(
-        sourceManager: widget.sourceManager,
-        initialBundle: initialBundle,
-        initialRawText: initialRawText,
+      builder: (_) => _ConfigImportConfirmDialog(
+        bundle: bundle,
+        sourceLabel: sourceLabel,
       ),
     );
-    if (!mounted || selection == null) return;
+    if (!mounted || selectedMode == null) return;
 
     setState(() => _isImportingConfig = true);
     try {
       final result = await widget.sourceManager.configBackupService.applyBackup(
         widget.sourceManager,
-        selection.bundle,
+        bundle,
         options: ConfigImportOptions(
-          mode: selection.options.mode,
-          importCredentials: selection.options.importCredentials,
-          importUserData: selection.options.importUserData,
-          refreshHome: (selection.bundle.sites?.isNotEmpty ?? false),
+          mode: selectedMode,
+          importCredentials: true,
+          importUserData: true,
+          refreshHome: (bundle.sites?.isNotEmpty ?? false),
         ),
       );
       if (!mounted) return;
@@ -775,8 +823,6 @@ class _SettingsPageState extends State<SettingsPage> {
     final activeKey = widget.sourceManager.activeSite?.key ?? '';
     final lives = widget.sourceManager.liveSources;
     final currentThemeMode = widget.sourceManager.themeMode;
-
-    final quarkBound = initialized && storage.quarkCookie.trim().isNotEmpty;
     final viewPadding = MediaQuery.paddingOf(context);
 
     return Focus(
@@ -806,22 +852,14 @@ class _SettingsPageState extends State<SettingsPage> {
                 ),
                 const SizedBox(height: 16),
 
-                // 0. Top TV / Quick Actions card (first D-Pad focus landing target!)
-                _buildTvQuickActionsCard(
-                  p: p,
-                  quarkBound: quarkBound,
-                  quarkAccount: _quarkAccount,
-                ),
-                const SizedBox(height: 18),
-
-                // 0.5 Appearance / Theme Mode Switcher
+                // 0. Appearance / Theme Mode Switcher
                 _buildThemeSection(
                   p: p,
                   currentThemeMode: currentThemeMode,
                 ),
                 const SizedBox(height: 18),
 
-                // 0.8 One-Click Configuration Import / Export
+                // 0.5 Configuration Backup & Restore
                 _buildConfigBackupSection(
                   p: p,
                   initialized: initialized,
@@ -1422,7 +1460,7 @@ class _SettingsPageState extends State<SettingsPage> {
                         const SizedBox(width: 12),
                         Expanded(
                           child: Text(
-                            'Kineo v1.0.18 · 跨平台原生 4K 影院',
+                            'Kineo v1.0.19 · 跨平台原生 4K 影院',
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
                             textAlign: TextAlign.end,
@@ -1561,8 +1599,8 @@ class _SettingsPageState extends State<SettingsPage> {
         '${counts.watchHistory} 历史 · ${counts.favorites} 收藏';
 
     return _SettingsSection(
-      title: '一键导入导出配置',
-      subtitle: '打包备份或恢复全部站源、直播、EPG、PanSou、弹幕、去广告、主题、网盘凭据及观影历史',
+      title: '配置备份与恢复',
+      subtitle: '默认导出全部配置为 .json 配置文件，导入时直接选择配置文件恢复',
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
@@ -1572,49 +1610,6 @@ class _SettingsPageState extends State<SettingsPage> {
               color: p.textSecondary,
               fontSize: 12.5,
             ),
-          ),
-          const SizedBox(height: 10),
-          Wrap(
-            spacing: 8,
-            runSpacing: 8,
-            children: [
-              KineoFocusPill(
-                key: const ValueKey('settings_backup_toggle_credentials'),
-                label: _backupIncludeCredentials
-                    ? '导出含网盘 Cookie / 密钥'
-                    : '导出不含网盘 Cookie / 密钥',
-                selected: _backupIncludeCredentials,
-                showSelectedCheck: true,
-                fontSize: 12,
-                borderRadius: 10,
-                backgroundColor: p.surfaceElevated,
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 11,
-                  vertical: 6,
-                ),
-                onSelect: () => setState(
-                  () => _backupIncludeCredentials = !_backupIncludeCredentials,
-                ),
-              ),
-              KineoFocusPill(
-                key: const ValueKey('settings_backup_toggle_userdata'),
-                label: _backupIncludeUserData
-                    ? '导出含观影历史与收藏'
-                    : '导出不含观影历史与收藏',
-                selected: _backupIncludeUserData,
-                showSelectedCheck: true,
-                fontSize: 12,
-                borderRadius: 10,
-                backgroundColor: p.surfaceElevated,
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 11,
-                  vertical: 6,
-                ),
-                onSelect: () => setState(
-                  () => _backupIncludeUserData = !_backupIncludeUserData,
-                ),
-              ),
-            ],
           ),
           const SizedBox(height: 12),
           Wrap(
@@ -1636,29 +1631,24 @@ class _SettingsPageState extends State<SettingsPage> {
                         ),
                       )
                     : const Icon(Icons.file_upload_outlined, size: 18),
-                label: const Text('一键导出文件'),
-              ),
-              FilledButton.tonalIcon(
-                key: const ValueKey('settings_config_export_clipboard_btn'),
-                onPressed: initialized ? _exportConfigToClipboard : null,
-                icon: const Icon(Icons.copy_all_rounded, size: 18),
-                label: const Text('一键复制配置'),
+                label: const Text('导出配置'),
               ),
               OutlinedButton.icon(
-                key: const ValueKey('settings_config_import_clipboard_btn'),
+                key: const ValueKey('settings_config_import_file_btn'),
                 onPressed: (!initialized || _isImportingConfig)
                     ? null
-                    : _importConfigFromClipboard,
-                icon: const Icon(Icons.content_paste_go_rounded, size: 18),
-                label: const Text('从剪贴板导入'),
-              ),
-              OutlinedButton.icon(
-                key: const ValueKey('settings_config_import_dialog_btn'),
-                onPressed: (!initialized || _isImportingConfig)
-                    ? null
-                    : () => _openConfigImportDialog(),
-                icon: const Icon(Icons.file_download_outlined, size: 18),
-                label: const Text('导入文件 / 粘贴'),
+                    : _pickAndImportConfigFile,
+                icon: _isImportingConfig
+                    ? SizedBox(
+                        width: 15,
+                        height: 15,
+                        child: CircularProgressIndicator(
+                          strokeWidth: 2,
+                          color: p.red,
+                        ),
+                      )
+                    : const Icon(Icons.file_download_outlined, size: 18),
+                label: const Text('导入配置'),
               ),
               OutlinedButton.icon(
                 key: const ValueKey('settings_config_lan_sync_btn'),
@@ -1666,7 +1656,7 @@ class _SettingsPageState extends State<SettingsPage> {
                     ? () => _showLanPushQrDialog(initialTabHash: 'backup')
                     : null,
                 icon: const Icon(Icons.qr_code_2_rounded, size: 18),
-                label: const Text('局域网扫码互传'),
+                label: const Text('局域网扫码上传'),
               ),
             ],
           ),
@@ -1699,16 +1689,6 @@ class _SettingsPageState extends State<SettingsPage> {
                         fontSize: 12,
                       ),
                     ),
-                  ),
-                  const SizedBox(width: 6),
-                  TextButton(
-                    onPressed: () {
-                      Clipboard.setData(
-                        ClipboardData(text: _lastExportedConfigPath!),
-                      );
-                      _toast('已复制配置文件路径');
-                    },
-                    child: const Text('复制路径'),
                   ),
                 ],
               ),
@@ -1921,7 +1901,10 @@ class _SettingsPageState extends State<SettingsPage> {
     required StorageService storage,
   }) {
     final ps = initialized ? storage.getPansouSettings() : PansouSettings.defaults;
-    final enabledClouds = ps.enabledCloudTypes.toSet();
+    final enabledClouds = ps.enabledCloudTypes
+        .map(PansouCloudCatalog.normalizeCloudCode)
+        .where(PansouCloudCatalog.supportedCloudCodes.contains)
+        .toSet();
 
     return _SettingsSection(
       title: 'PanSou 盘搜配置',
@@ -2030,7 +2013,7 @@ class _SettingsPageState extends State<SettingsPage> {
           ),
           const SizedBox(height: 12),
           Text(
-            '搜索网盘范围（已选 ${enabledClouds.length} 个 · 夸克/UC/百度支持应用内 4K 直播）',
+            '搜索网盘范围（已选 ${enabledClouds.length} 个 · 夸克 / UC / 百度支持应用内 4K 直链播放）',
             style: TextStyle(
               color: p.textSecondary,
               fontSize: 12.5,
@@ -2045,9 +2028,7 @@ class _SettingsPageState extends State<SettingsPage> {
               for (final cloud in PansouCloudCatalog.selectableClouds)
                 KineoFocusPill(
                   key: ValueKey('settings_pansou_cloud_${cloud.code}'),
-                  label: cloud.nativelyPlayable
-                      ? '${cloud.label} · 直播'
-                      : cloud.label,
+                  label: cloud.label,
                   selected: enabledClouds.contains(cloud.code),
                   showSelectedCheck: true,
                   fontSize: 12,
@@ -2288,205 +2269,6 @@ class _SettingsPageState extends State<SettingsPage> {
     );
   }
 
-  Widget _buildTvQuickActionsCard({
-    required KineoPalette p,
-    required bool quarkBound,
-    required CloudAccountInfo? quarkAccount,
-  }) {
-    final quarkSubtitle = quarkBound
-        ? (quarkAccount != null
-            ? '已绑定：${quarkAccount.nickname} · 按确定重新扫码'
-            : '已绑定夸克网盘 · 按确定刷新或重新扫码')
-        : '手机夸克扫码 · 免填 Cookie 秒开 4K 无损原画';
-
-    return _SettingsSection(
-      title: 'TV / 快捷操作',
-      subtitle: '遥控器进设置首屏直达，按确定即可呼出大屏二维码',
-      child: LayoutBuilder(
-        builder: (_, constraints) {
-          final sideBySide = constraints.maxWidth >= 520;
-          final leftCard = _TvQuickActionTile(
-            key: const ValueKey('settings_quick_quark_qr'),
-            icon: quarkBound
-                ? Icons.verified_rounded
-                : Icons.qr_code_scanner_rounded,
-            accentColor: quarkBound ? p.success : p.red,
-            badgeText: quarkBound ? '已绑定' : '4K 推荐',
-            title: '夸克扫码登录（4K 原盘）',
-            subtitle: quarkSubtitle,
-            onTap: _showQuarkQrLoginDialog,
-          );
-          final rightCard = _TvQuickActionTile(
-            key: const ValueKey('settings_quick_lan_push'),
-            icon: Icons.qr_code_2_rounded,
-            accentColor: p.gold,
-            badgeText: 'TV 导源',
-            title: '手机扫码推送配置（TV 导源）',
-            subtitle: '手机浏览器扫码 · 一键备份导出 / 恢复整机配置、订阅或 Cookie',
-            onTap: _showLanPushQrDialog,
-          );
-
-          if (sideBySide) {
-            return Row(
-              children: [
-                Expanded(child: leftCard),
-                const SizedBox(width: 14),
-                Expanded(child: rightCard),
-              ],
-            );
-          }
-          return Column(
-            children: [
-              leftCard,
-              const SizedBox(height: 12),
-              rightCard,
-            ],
-          );
-        },
-      ),
-    );
-  }
-}
-
-class _TvQuickActionTile extends StatelessWidget {
-  const _TvQuickActionTile({
-    super.key,
-    required this.icon,
-    required this.accentColor,
-    required this.badgeText,
-    required this.title,
-    required this.subtitle,
-    required this.onTap,
-  });
-
-  final IconData icon;
-  final Color accentColor;
-  final String badgeText;
-  final String title;
-  final String subtitle;
-  final VoidCallback onTap;
-
-  @override
-  Widget build(BuildContext context) {
-    final p = context.kineo;
-    return KineoFocusableBox(
-      onTap: onTap,
-      builder: (_, focused, hovered) => AnimatedScale(
-        scale: focused ? 1.02 : 1.0,
-        duration: const Duration(milliseconds: 140),
-        curve: Curves.easeOutCubic,
-        child: AnimatedContainer(
-          duration: const Duration(milliseconds: 150),
-          padding: const EdgeInsets.all(16),
-          decoration: BoxDecoration(
-            gradient: LinearGradient(
-              begin: Alignment.topLeft,
-              end: Alignment.bottomRight,
-              colors: [
-                accentColor.withValues(
-                  alpha: focused
-                      ? (p.isDark ? 0.26 : 0.16)
-                      : (p.isDark ? 0.14 : 0.08),
-                ),
-                p.surfaceElevated,
-              ],
-            ),
-            borderRadius: BorderRadius.circular(15),
-            border: Border.all(
-              color: focused
-                  ? p.focusBorder
-                  : accentColor.withValues(alpha: hovered ? 0.72 : 0.42),
-              width: focused ? 2.2 : 1.2,
-            ),
-            boxShadow: focused
-                ? [
-                    BoxShadow(
-                      color: p.focusGlow,
-                      blurRadius: 14,
-                    ),
-                  ]
-                : const [],
-          ),
-          child: Row(
-            children: [
-              Container(
-                width: 46,
-                height: 46,
-                decoration: BoxDecoration(
-                  color: accentColor.withValues(alpha: p.isDark ? 0.2 : 0.14),
-                  borderRadius: BorderRadius.circular(12),
-                  border: Border.all(
-                    color: accentColor.withValues(alpha: 0.45),
-                  ),
-                ),
-                child: Icon(icon, color: accentColor, size: 24),
-              ),
-              const SizedBox(width: 14),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Row(
-                      children: [
-                        Expanded(
-                          child: Text(
-                            title,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: TextStyle(
-                              color: p.textPrimary,
-                              fontSize: 14.5,
-                              fontWeight: FontWeight.w800,
-                            ),
-                          ),
-                        ),
-                        const SizedBox(width: 6),
-                        Container(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 7,
-                            vertical: 2,
-                          ),
-                          decoration: BoxDecoration(
-                            color: accentColor.withValues(
-                              alpha: p.isDark ? 0.22 : 0.14,
-                            ),
-                            borderRadius: BorderRadius.circular(6),
-                            border: Border.all(
-                              color: accentColor.withValues(alpha: 0.55),
-                            ),
-                          ),
-                          child: Text(
-                            badgeText,
-                            style: TextStyle(
-                              color: accentColor,
-                              fontSize: 10.5,
-                              fontWeight: FontWeight.w700,
-                            ),
-                          ),
-                        ),
-                      ],
-                    ),
-                    const SizedBox(height: 5),
-                    Text(
-                      subtitle,
-                      maxLines: 2,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
-                        color: p.textSecondary,
-                        fontSize: 12,
-                        height: 1.35,
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-            ],
-          ),
-        ),
-      ),
-    );
-  }
 }
 
 class _TvSwitchTile extends StatelessWidget {
@@ -3366,8 +3148,8 @@ class _LanPushQrDialogState extends State<_LanPushQrDialog> {
         _pushUrl = url;
         _starting = false;
         _statusText = hash == 'backup'
-            ? '手机或电脑连同一 Wi-Fi 扫码，即可一键下载整机配置备份或上传恢复'
-            : '手机连同一 Wi-Fi 扫码，即可推送订阅链接、整机备份、JSON 或网盘 Cookie';
+            ? '手机或电脑连同一 Wi-Fi 扫码，即可上传配置文件恢复或下载全部配置'
+            : '手机连同一 Wi-Fi 扫码，即可推送订阅链接、配置文件、JSON 或网盘 Cookie';
       });
     } catch (e) {
       if (!mounted) return;
@@ -3410,10 +3192,12 @@ class _LanPushQrDialogState extends State<_LanPushQrDialog> {
         children: [
           Icon(Icons.qr_code_2_rounded, color: p.red, size: 22),
           const SizedBox(width: 8),
-          const Expanded(
+          Expanded(
             child: Text(
-              '手机扫码局域网推送',
-              style: TextStyle(fontSize: 17, fontWeight: FontWeight.w700),
+              widget.initialTabHash.trim() == 'backup'
+                  ? '局域网扫码上传配置'
+                  : '手机扫码局域网推送',
+              style: const TextStyle(fontSize: 17, fontWeight: FontWeight.w700),
             ),
           ),
         ],
@@ -3636,191 +3420,30 @@ class _PasteJsonImportDialogState extends State<_PasteJsonImportDialog> {
   }
 }
 
-/// Unified one-click configuration import modal supporting:
-/// - Auto-discovered local `kineo_config_*.json` backup files
-/// - Direct file path loading
-/// - Clipboard / manual JSON or Base64 paste
-/// - Live parsed summary preview, Merge vs Replace mode, and credential/userData toggles
-class _ConfigImportDialog extends StatefulWidget {
-  const _ConfigImportDialog({
-    required this.sourceManager,
-    this.initialBundle,
-    this.initialRawText = '',
+/// Clean file-based configuration import confirmation modal showing the parsed
+/// summary and Merge vs Replace selection after picking a `.json` config file.
+class _ConfigImportConfirmDialog extends StatefulWidget {
+  const _ConfigImportConfirmDialog({
+    required this.bundle,
+    required this.sourceLabel,
   });
 
-  final SourceManager sourceManager;
-  final ConfigBackupBundle? initialBundle;
-  final String initialRawText;
+  final ConfigBackupBundle bundle;
+  final String sourceLabel;
 
   @override
-  State<_ConfigImportDialog> createState() => _ConfigImportDialogState();
+  State<_ConfigImportConfirmDialog> createState() =>
+      _ConfigImportConfirmDialogState();
 }
 
-class _ConfigImportDialogState extends State<_ConfigImportDialog> {
-  final TextEditingController _pathCtrl = TextEditingController();
-  late final TextEditingController _rawCtrl;
-
-  List<LocalBackupFileInfo> _localFiles = const [];
-  bool _loadingFiles = true;
-  ConfigBackupBundle? _parsedBundle;
-  String _selectedSourceLabel = '';
-  String _errorText = '';
+class _ConfigImportConfirmDialogState
+    extends State<_ConfigImportConfirmDialog> {
   ConfigImportMode _mode = ConfigImportMode.merge;
-  bool _importCredentials = true;
-  bool _importUserData = true;
-
-  @override
-  void initState() {
-    super.initState();
-    _rawCtrl = TextEditingController(text: widget.initialRawText);
-    _parsedBundle = widget.initialBundle;
-    if (widget.initialBundle != null) {
-      _selectedSourceLabel = '已从剪贴板解析';
-    }
-    _loadLocalBackupFiles();
-  }
-
-  @override
-  void dispose() {
-    _pathCtrl.dispose();
-    _rawCtrl.dispose();
-    super.dispose();
-  }
-
-  Future<void> _loadLocalBackupFiles() async {
-    try {
-      final files = await widget.sourceManager.configBackupService
-          .listLocalBackupFiles(storage: widget.sourceManager.storage);
-      if (!mounted) return;
-      setState(() {
-        _localFiles = files;
-        _loadingFiles = false;
-      });
-    } catch (_) {
-      if (!mounted) return;
-      setState(() => _loadingFiles = false);
-    }
-  }
-
-  Future<void> _loadFromFilePath(String path, {String? label}) async {
-    try {
-      final bundle = await widget.sourceManager.configBackupService
-          .readBackupFile(
-        path,
-        subscriptionLoader: widget.sourceManager.subscriptionLoader,
-      );
-      if (!mounted) return;
-      setState(() {
-        _parsedBundle = bundle;
-        _selectedSourceLabel = label ?? path;
-        _errorText = '';
-      });
-    } catch (e) {
-      if (!mounted) return;
-      setState(() {
-        _errorText = e.toString().replaceFirst('FormatException: ', '');
-      });
-    }
-  }
-
-  Future<void> _pasteFromClipboard() async {
-    final clip = await Clipboard.getData(Clipboard.kTextPlain);
-    final raw = clip?.text?.trim() ?? '';
-    if (!mounted) return;
-    if (raw.isEmpty) {
-      setState(() => _errorText = '剪贴板为空');
-      return;
-    }
-    _rawCtrl.text = raw;
-    _parseRawText(raw, sourceLabel: '剪贴板内容');
-  }
-
-  bool _parseRawText(String raw, {String sourceLabel = '粘贴内容'}) {
-    final trimmed = raw.trim();
-    if (trimmed.isEmpty) {
-      setState(() {
-        _parsedBundle = null;
-        _errorText = '请先选择备份文件、读取文件路径或粘贴配置 JSON';
-      });
-      return false;
-    }
-    try {
-      final bundle = widget.sourceManager.configBackupService.parseBackupText(
-        trimmed,
-        subscriptionLoader: widget.sourceManager.subscriptionLoader,
-      );
-      setState(() {
-        _parsedBundle = bundle;
-        _selectedSourceLabel = sourceLabel;
-        _errorText = '';
-      });
-      return true;
-    } catch (e) {
-      setState(() {
-        _parsedBundle = null;
-        _errorText = e.toString().replaceFirst('FormatException: ', '');
-      });
-      return false;
-    }
-  }
-
-  void _trySilentAutoParse(String raw) {
-    final trimmed = raw.trim();
-    if (trimmed.isEmpty) {
-      if (_parsedBundle != null || _errorText.isNotEmpty) {
-        setState(() {
-          _parsedBundle = null;
-          _selectedSourceLabel = '';
-          _errorText = '';
-        });
-      }
-      return;
-    }
-    try {
-      final bundle = widget.sourceManager.configBackupService.parseBackupText(
-        trimmed,
-        subscriptionLoader: widget.sourceManager.subscriptionLoader,
-      );
-      setState(() {
-        _parsedBundle = bundle;
-        _selectedSourceLabel = '粘贴内容';
-        _errorText = '';
-      });
-    } catch (_) {
-      if (_errorText.isNotEmpty) {
-        setState(() => _errorText = '');
-      }
-    }
-  }
-
-  void _apply() {
-    if (_parsedBundle == null) {
-      if (!_parseRawText(_rawCtrl.text)) return;
-    }
-    final bundle = _parsedBundle;
-    if (bundle == null) return;
-    Navigator.of(context).pop((
-      bundle: bundle,
-      options: ConfigImportOptions(
-        mode: _mode,
-        importCredentials: _importCredentials,
-        importUserData: _importUserData,
-      ),
-    ));
-  }
-
-  String _formatDateTime(DateTime dt) {
-    final local = dt.toLocal();
-    String two(int n) => n.toString().padLeft(2, '0');
-    return '${local.year}-${two(local.month)}-${two(local.day)} '
-        '${two(local.hour)}:${two(local.minute)}';
-  }
 
   @override
   Widget build(BuildContext context) {
     final p = context.kineo;
-    final bundle = _parsedBundle;
-    final summary = bundle?.summary;
+    final summary = widget.bundle.summary;
 
     return AlertDialog(
       backgroundColor: p.surface,
@@ -3830,360 +3453,153 @@ class _ConfigImportDialogState extends State<_ConfigImportDialog> {
           const SizedBox(width: 8),
           const Expanded(
             child: Text(
-              '一键导入配置',
+              '确认导入配置',
               style: TextStyle(fontSize: 17, fontWeight: FontWeight.w700),
             ),
           ),
         ],
       ),
       content: SizedBox(
-        width: 540,
+        width: 460,
         child: SingleChildScrollView(
           child: Column(
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              // 1. Auto-discovered local backups
-              if (_loadingFiles)
-                Padding(
-                  padding: const EdgeInsets.only(bottom: 10),
-                  child: Text(
-                    '正在扫描本地备份文件...',
-                    style: TextStyle(color: p.textMuted, fontSize: 12),
-                  ),
-                )
-              else if (_localFiles.isNotEmpty) ...[
-                Text(
-                  '本地备份文件（点击一键加载）',
-                  style: TextStyle(
-                    color: p.textSecondary,
-                    fontSize: 12.5,
-                    fontWeight: FontWeight.w600,
+              Container(
+                key: const ValueKey('config_import_preview_card'),
+                width: double.infinity,
+                padding: const EdgeInsets.all(12),
+                decoration: BoxDecoration(
+                  color: p.surfaceElevated,
+                  borderRadius: BorderRadius.circular(12),
+                  border: Border.all(
+                    color: p.success.withValues(alpha: 0.45),
                   ),
                 ),
-                const SizedBox(height: 8),
-                for (final info in _localFiles.take(5))
-                  Padding(
-                    padding: const EdgeInsets.only(bottom: 6),
-                    child: KineoFocusableBox(
-                      key: ValueKey('config_backup_file_${info.fileName}'),
-                      onTap: () {
-                        _pathCtrl.text = info.path;
-                        unawaited(
-                          _loadFromFilePath(info.path, label: info.fileName),
-                        );
-                      },
-                      builder: (_, focused, hovered) {
-                        final selected = _selectedSourceLabel == info.fileName;
-                        return Container(
-                          width: double.infinity,
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Wrap(
+                      spacing: 8,
+                      runSpacing: 6,
+                      crossAxisAlignment: WrapCrossAlignment.center,
+                      children: [
+                        Container(
                           padding: const EdgeInsets.symmetric(
-                            horizontal: 12,
-                            vertical: 8,
+                            horizontal: 7,
+                            vertical: 2,
                           ),
                           decoration: BoxDecoration(
-                            color: selected
-                                ? p.red.withValues(alpha: p.isDark ? 0.16 : 0.1)
-                                : (focused || hovered
-                                    ? p.surfaceHover
-                                    : p.surfaceElevated),
-                            borderRadius: BorderRadius.circular(10),
-                            border: Border.all(
-                              color: focused
-                                  ? p.focusBorder
-                                  : (selected ? p.red : p.hairline),
-                              width: focused ? 1.8 : 1.0,
-                            ),
-                          ),
-                          child: Row(
-                            children: [
-                              Icon(
-                                selected
-                                    ? Icons.check_circle_rounded
-                                    : Icons.description_outlined,
-                                size: 17,
-                                color: selected ? p.red : p.textSecondary,
-                              ),
-                              const SizedBox(width: 8),
-                              Expanded(
-                                child: Column(
-                                  crossAxisAlignment: CrossAxisAlignment.start,
-                                  children: [
-                                    Text(
-                                      info.fileName,
-                                      maxLines: 1,
-                                      overflow: TextOverflow.ellipsis,
-                                      style: TextStyle(
-                                        color: p.textPrimary,
-                                        fontSize: 12.5,
-                                        fontWeight: FontWeight.w600,
-                                      ),
-                                    ),
-                                    Text(
-                                      '${_formatDateTime(info.modifiedAt)} · '
-                                      '${formatBytes(info.sizeBytes)}',
-                                      style: TextStyle(
-                                        color: p.textMuted,
-                                        fontSize: 11,
-                                      ),
-                                    ),
-                                  ],
-                                ),
-                              ),
-                            ],
-                          ),
-                        );
-                      },
-                    ),
-                  ),
-                const SizedBox(height: 8),
-              ],
-
-              // 2. Direct file path input
-              Row(
-                children: [
-                  Expanded(
-                    child: TextField(
-                      key: const ValueKey('config_import_path_field'),
-                      controller: _pathCtrl,
-                      style: const TextStyle(fontSize: 12.5),
-                      decoration: const InputDecoration(
-                        labelText: '本地配置文件路径（可选）',
-                        hintText: '/path/to/kineo_config_xxx.json',
-                        isDense: true,
-                      ),
-                      onSubmitted: (v) => _loadFromFilePath(v),
-                    ),
-                  ),
-                  const SizedBox(width: 8),
-                  OutlinedButton(
-                    key: const ValueKey('config_import_load_path_btn'),
-                    onPressed: () => _loadFromFilePath(_pathCtrl.text),
-                    child: const Text('读取'),
-                  ),
-                ],
-              ),
-              const SizedBox(height: 12),
-
-              // 3. Raw JSON / Base64 paste area
-              Row(
-                children: [
-                  Expanded(
-                    child: Text(
-                      '或直接粘贴配置 JSON / Base64（也兼容 TVBox 订阅 JSON）',
-                      style: TextStyle(
-                        color: p.textSecondary,
-                        fontSize: 12,
-                      ),
-                    ),
-                  ),
-                  TextButton.icon(
-                    key: const ValueKey('config_import_paste_btn'),
-                    onPressed: _pasteFromClipboard,
-                    icon: const Icon(Icons.content_paste_rounded, size: 15),
-                    label: const Text('粘贴剪贴板'),
-                  ),
-                ],
-              ),
-              const SizedBox(height: 4),
-              TextField(
-                key: const ValueKey('config_import_raw_field'),
-                controller: _rawCtrl,
-                maxLines: 5,
-                style: const TextStyle(
-                  fontSize: 12,
-                  fontFamily: 'monospace',
-                  height: 1.35,
-                ),
-                decoration: InputDecoration(
-                  hintText:
-                      '{"format": "kineo_config_backup", "config": { ... }}',
-                  errorText: _errorText.isNotEmpty ? _errorText : null,
-                ),
-                onChanged: _trySilentAutoParse,
-              ),
-
-              // 4. Live parsed preview & import options
-              if (bundle != null && summary != null) ...[
-                const SizedBox(height: 14),
-                Container(
-                  key: const ValueKey('config_import_preview_card'),
-                  width: double.infinity,
-                  padding: const EdgeInsets.all(12),
-                  decoration: BoxDecoration(
-                    color: p.surfaceElevated,
-                    borderRadius: BorderRadius.circular(12),
-                    border: Border.all(
-                      color: p.success.withValues(alpha: 0.45),
-                    ),
-                  ),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Wrap(
-                        spacing: 8,
-                        runSpacing: 6,
-                        crossAxisAlignment: WrapCrossAlignment.center,
-                        children: [
-                          Container(
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 7,
-                              vertical: 2,
-                            ),
-                            decoration: BoxDecoration(
-                              color: (summary.isLegacySubscriptionOnly
-                                      ? p.gold
-                                      : p.success)
-                                  .withValues(alpha: 0.18),
-                              borderRadius: BorderRadius.circular(6),
-                            ),
-                            child: Text(
-                              summary.isLegacySubscriptionOnly
-                                  ? '兼容订阅 JSON'
-                                  : 'Kineo 整机配置备份 v${summary.schemaVersion}',
-                              style: TextStyle(
-                                color: summary.isLegacySubscriptionOnly
+                            color: (summary.isLegacySubscriptionOnly
                                     ? p.gold
-                                    : p.success,
-                                fontSize: 11,
-                                fontWeight: FontWeight.w700,
-                              ),
-                            ),
+                                    : p.success)
+                                .withValues(alpha: 0.18),
+                            borderRadius: BorderRadius.circular(6),
                           ),
-                          if (_selectedSourceLabel.isNotEmpty)
-                            Text(
-                              _selectedSourceLabel,
-                              style: TextStyle(
-                                color: p.textMuted,
-                                fontSize: 11.5,
-                              ),
-                            ),
-                        ],
-                      ),
-                      const SizedBox(height: 8),
-                      Text(
-                        summary.toCompactSummary(),
-                        style: TextStyle(
-                          color: p.textPrimary,
-                          fontSize: 12.5,
-                          fontWeight: FontWeight.w600,
-                          height: 1.4,
-                        ),
-                      ),
-                      if (summary.exportedAt.isNotEmpty) ...[
-                        const SizedBox(height: 4),
-                        Text(
-                          '导出时间：${summary.exportedAt}',
-                          style: TextStyle(
-                            color: p.textMuted,
-                            fontSize: 11,
-                          ),
-                        ),
-                      ],
-                      if (summary.warnings.isNotEmpty) ...[
-                        const SizedBox(height: 6),
-                        for (final w in summary.warnings)
-                          Text(
-                            '提示：$w',
+                          child: Text(
+                            summary.isLegacySubscriptionOnly
+                                ? '兼容订阅 JSON'
+                                : 'Kineo 配置备份 v${summary.schemaVersion}',
                             style: TextStyle(
-                              color: p.gold,
+                              color: summary.isLegacySubscriptionOnly
+                                  ? p.gold
+                                  : p.success,
+                              fontSize: 11,
+                              fontWeight: FontWeight.w700,
+                            ),
+                          ),
+                        ),
+                        if (widget.sourceLabel.isNotEmpty)
+                          Text(
+                            widget.sourceLabel,
+                            style: TextStyle(
+                              color: p.textMuted,
                               fontSize: 11.5,
                             ),
                           ),
                       ],
+                    ),
+                    const SizedBox(height: 8),
+                    Text(
+                      summary.toCompactSummary(),
+                      style: TextStyle(
+                        color: p.textPrimary,
+                        fontSize: 12.5,
+                        fontWeight: FontWeight.w600,
+                        height: 1.4,
+                      ),
+                    ),
+                    if (summary.exportedAt.isNotEmpty) ...[
+                      const SizedBox(height: 4),
+                      Text(
+                        '导出时间：${summary.exportedAt}',
+                        style: TextStyle(
+                          color: p.textMuted,
+                          fontSize: 11,
+                        ),
+                      ),
                     ],
-                  ),
-                ),
-                const SizedBox(height: 12),
-                Text(
-                  '导入方式',
-                  style: TextStyle(
-                    color: p.textSecondary,
-                    fontSize: 12.5,
-                    fontWeight: FontWeight.w600,
-                  ),
-                ),
-                const SizedBox(height: 6),
-                Wrap(
-                  spacing: 8,
-                  runSpacing: 8,
-                  children: [
-                    KineoFocusPill(
-                      key: const ValueKey('config_import_mode_merge'),
-                      label: '合并导入（保留现有，推荐）',
-                      selected: _mode == ConfigImportMode.merge,
-                      showSelectedCheck: true,
-                      fontSize: 12,
-                      borderRadius: 10,
-                      backgroundColor: p.surfaceElevated,
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 11,
-                        vertical: 6,
-                      ),
-                      onSelect: () =>
-                          setState(() => _mode = ConfigImportMode.merge),
-                    ),
-                    KineoFocusPill(
-                      key: const ValueKey('config_import_mode_replace'),
-                      label: '覆盖导入（完全替换）',
-                      selected: _mode == ConfigImportMode.replace,
-                      showSelectedCheck: true,
-                      fontSize: 12,
-                      borderRadius: 10,
-                      backgroundColor: p.surfaceElevated,
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 11,
-                        vertical: 6,
-                      ),
-                      onSelect: () =>
-                          setState(() => _mode = ConfigImportMode.replace),
-                    ),
+                    if (summary.warnings.isNotEmpty) ...[
+                      const SizedBox(height: 6),
+                      for (final w in summary.warnings)
+                        Text(
+                          '提示：$w',
+                          style: TextStyle(
+                            color: p.gold,
+                            fontSize: 11.5,
+                          ),
+                        ),
+                    ],
                   ],
                 ),
-                if (bundle.hasCredentialsSection || bundle.hasUserDataSection) ...[
-                  const SizedBox(height: 10),
-                  Wrap(
-                    spacing: 8,
-                    runSpacing: 8,
-                    children: [
-                      if (bundle.hasCredentialsSection)
-                        KineoFocusPill(
-                          key: const ValueKey('config_import_toggle_credentials'),
-                          label: '导入网盘 Cookie / 密钥',
-                          selected: _importCredentials,
-                          showSelectedCheck: true,
-                          fontSize: 12,
-                          borderRadius: 10,
-                          backgroundColor: p.surfaceElevated,
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 11,
-                            vertical: 6,
-                          ),
-                          onSelect: () => setState(
-                            () => _importCredentials = !_importCredentials,
-                          ),
-                        ),
-                      if (bundle.hasUserDataSection)
-                        KineoFocusPill(
-                          key: const ValueKey('config_import_toggle_userdata'),
-                          label: '导入观影历史与收藏',
-                          selected: _importUserData,
-                          showSelectedCheck: true,
-                          fontSize: 12,
-                          borderRadius: 10,
-                          backgroundColor: p.surfaceElevated,
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 11,
-                            vertical: 6,
-                          ),
-                          onSelect: () => setState(
-                            () => _importUserData = !_importUserData,
-                          ),
-                        ),
-                    ],
+              ),
+              const SizedBox(height: 14),
+              Text(
+                '导入方式',
+                style: TextStyle(
+                  color: p.textSecondary,
+                  fontSize: 12.5,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+              const SizedBox(height: 8),
+              Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                children: [
+                  KineoFocusPill(
+                    key: const ValueKey('config_import_mode_merge'),
+                    label: '合并导入（保留现有，推荐）',
+                    selected: _mode == ConfigImportMode.merge,
+                    showSelectedCheck: true,
+                    fontSize: 12,
+                    borderRadius: 10,
+                    backgroundColor: p.surfaceElevated,
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 11,
+                      vertical: 6,
+                    ),
+                    onSelect: () =>
+                        setState(() => _mode = ConfigImportMode.merge),
+                  ),
+                  KineoFocusPill(
+                    key: const ValueKey('config_import_mode_replace'),
+                    label: '覆盖导入（完全替换）',
+                    selected: _mode == ConfigImportMode.replace,
+                    showSelectedCheck: true,
+                    fontSize: 12,
+                    borderRadius: 10,
+                    backgroundColor: p.surfaceElevated,
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 11,
+                      vertical: 6,
+                    ),
+                    onSelect: () =>
+                        setState(() => _mode = ConfigImportMode.replace),
                   ),
                 ],
-              ],
+              ),
             ],
           ),
         ),
@@ -4193,16 +3609,11 @@ class _ConfigImportDialogState extends State<_ConfigImportDialog> {
           onPressed: () => Navigator.of(context).pop(),
           child: const Text('取消'),
         ),
-        if (bundle == null)
-          OutlinedButton(
-            onPressed: () => _parseRawText(_rawCtrl.text),
-            child: const Text('解析预览'),
-          ),
         FilledButton.icon(
           key: const ValueKey('config_import_apply_btn'),
-          onPressed: _apply,
+          onPressed: () => Navigator.of(context).pop(_mode),
           icon: const Icon(Icons.check_rounded, size: 18),
-          label: const Text('一键应用配置'),
+          label: const Text('确认导入'),
         ),
       ],
     );

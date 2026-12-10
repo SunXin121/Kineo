@@ -35,7 +35,6 @@ import '../widgets/player_comments_section.dart';
 import '../widgets/player_media_showcase.dart';
 import '../widgets/player_recommendations_section.dart';
 import '../widgets/player_right_panel.dart';
-import 'detail_page.dart';
 
 /// Native `media_kit` (`libmpv`) 4K hardware-accelerated cinema player.
 ///
@@ -3828,17 +3827,7 @@ class _PlayerPageState extends State<PlayerPage> {
     final currentSrc = _currentSource;
     final currentEp = _currentEpisode;
     final totalEpisodes = currentSrc?.episodes.length ?? 0;
-    final epLabel = currentEp == null
-        ? ''
-        : DetailPage.formatEpisodeChipLabel(
-            currentEp,
-            source: currentSrc,
-            index: _episodeIndex,
-            maxLen: 28,
-          );
-    final sourceLabel = vod.siteName.isNotEmpty
-        ? vod.siteName
-        : (currentSrc?.name ?? '');
+    final sourceLabel = _resolveHeaderSourceLabel(vod, currentSrc, currentEp);
     final mediaType = _meta?.mediaType.isNotEmpty == true
         ? _meta!.mediaType
         : (totalEpisodes > 1 ? 'tv' : 'movie');
@@ -3963,16 +3952,11 @@ class _PlayerPageState extends State<PlayerPage> {
                   key: const ValueKey('player_embedded_content'),
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
-                    // Row 1: MoonTV Title Header (`影片标题 > 第 X 集`) + Collapse Control
+                    // Row 1: Minimal Title Header (`剧名` + `来源`)
                     _buildEmbeddedHeaderRow(
                       p,
                       displayTitle: displayTitle,
-                      epLabel: epLabel,
                       sourceLabel: sourceLabel,
-                      activeRouteName: (vod.playSources.length > 1)
-                          ? (currentSrc?.name ?? '')
-                          : '',
-                      statusBadge: _resolveStatusBadge(vod, totalEpisodes),
                       isWide: isWide,
                     ),
                     const SizedBox(height: 10),
@@ -4021,6 +4005,7 @@ class _PlayerPageState extends State<PlayerPage> {
                                       _buildEmbeddedUtilityBar(
                                         p,
                                         totalEpisodes: totalEpisodes,
+                                        isWide: true,
                                       ),
                                     ],
                                   ),
@@ -4053,7 +4038,11 @@ class _PlayerPageState extends State<PlayerPage> {
                         ),
                       ),
                       const SizedBox(height: 8),
-                      _buildEmbeddedUtilityBar(p, totalEpisodes: totalEpisodes),
+                      _buildEmbeddedUtilityBar(
+                        p,
+                        totalEpisodes: totalEpisodes,
+                        isWide: false,
+                      ),
                       const SizedBox(height: 12),
                       SizedBox(
                         height: 410,
@@ -4125,26 +4114,48 @@ class _PlayerPageState extends State<PlayerPage> {
     );
   }
 
-  String _resolveStatusBadge(VodItem vod, int totalEpisodes) {
-    final status = _meta?.status.trim() ?? '';
-    if (status == 'Ended' && totalEpisodes > 1) return '已完结';
-    if ((status == 'Returning Series' || status == 'In Production') &&
-        totalEpisodes > 1) {
-      return '连载中';
+  String _resolveHeaderSourceLabel(
+    VodItem vod,
+    PlaySource? currentSrc,
+    PlayEpisode? currentEp,
+  ) {
+    final siteName = vod.siteName.trim();
+    final provider = currentEp?.panProvider.trim().isNotEmpty == true
+        ? currentEp!.panProvider.trim().toLowerCase()
+        : (currentSrc?.episodes.isNotEmpty == true
+            ? currentSrc!.episodes.first.panProvider.trim().toLowerCase()
+            : '');
+    final driveName = switch (provider) {
+      'quark' => '夸克网盘',
+      'uc' => 'UC网盘',
+      'baidu' => '百度网盘',
+      _ => '',
+    };
+    if (siteName.isEmpty) {
+      return driveName.isNotEmpty
+          ? driveName
+          : (currentSrc?.name.trim() ?? '');
     }
-    return TitleCleaner.cleanRemarks(vod.remarks);
+    if (driveName.isNotEmpty) {
+      final lowerSite = siteName.toLowerCase();
+      final hasDrive = (provider == 'quark' && lowerSite.contains('夸克')) ||
+          (provider == 'uc' && lowerSite.contains('uc')) ||
+          (provider == 'baidu' && lowerSite.contains('百度'));
+      if (!hasDrive) {
+        return '$siteName $driveName';
+      }
+    }
+    return siteName;
   }
 
   Widget _buildEmbeddedHeaderRow(
     KineoPalette p, {
     required String displayTitle,
-    required String epLabel,
     required String sourceLabel,
-    required String activeRouteName,
-    required String statusBadge,
     required bool isWide,
   }) {
     return Row(
+      key: const ValueKey('player_embedded_header_row'),
       crossAxisAlignment: CrossAxisAlignment.center,
       children: [
         InkWell(
@@ -4181,155 +4192,52 @@ class _PlayerPageState extends State<PlayerPage> {
         ),
         const SizedBox(width: 12),
         Expanded(
-          child: Wrap(
-            spacing: 8,
-            runSpacing: 6,
-            crossAxisAlignment: WrapCrossAlignment.center,
+          child: Row(
             children: [
-              Text.rich(
-                TextSpan(
-                  children: [
-                    TextSpan(
-                      text: displayTitle,
-                      style: TextStyle(
-                        color: p.textPrimary,
-                        fontSize: isWide ? 18 : 15.5,
-                        fontWeight: FontWeight.w700,
-                      ),
-                    ),
-                    if (epLabel.isNotEmpty)
-                      TextSpan(
-                        text: '  >  $epLabel',
-                        style: TextStyle(
-                          color: p.textSecondary,
-                          fontSize: isWide ? 15 : 13.5,
-                          fontWeight: FontWeight.w500,
-                        ),
-                      ),
-                  ],
+              Flexible(
+                child: Text(
+                  displayTitle,
+                  key: const ValueKey('player_header_title'),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    color: p.textPrimary,
+                    fontSize: isWide ? 18 : 15.5,
+                    fontWeight: FontWeight.w700,
+                  ),
                 ),
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
               ),
-              if (statusBadge.isNotEmpty)
-                Container(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 8,
-                    vertical: 2,
-                  ),
-                  decoration: BoxDecoration(
-                    color: statusBadge == '已完结'
-                        ? p.success.withValues(alpha: 0.16)
-                        : p.surfaceElevated,
-                    borderRadius: BorderRadius.circular(12),
-                    border: Border.all(
-                      color: statusBadge == '已完结'
-                          ? p.success.withValues(alpha: 0.35)
-                          : p.hairline,
+              if (sourceLabel.isNotEmpty) ...[
+                const SizedBox(width: 8),
+                ConstrainedBox(
+                  constraints: BoxConstraints(maxWidth: isWide ? 240 : 150),
+                  child: Container(
+                    key: const ValueKey('player_header_source_badge'),
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 8,
+                      vertical: 2.5,
                     ),
-                  ),
-                  child: Text(
-                    statusBadge,
-                    style: TextStyle(
-                      color: statusBadge == '已完结'
-                          ? p.success
-                          : p.textSecondary,
-                      fontSize: 11,
-                      fontWeight: FontWeight.w600,
+                    decoration: BoxDecoration(
+                      color: p.red.withValues(alpha: p.isDark ? 0.18 : 0.10),
+                      borderRadius: BorderRadius.circular(12),
+                      border: Border.all(color: p.red.withValues(alpha: 0.35)),
                     ),
-                  ),
-                ),
-              if (sourceLabel.isNotEmpty)
-                Container(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 8,
-                    vertical: 2,
-                  ),
-                  decoration: BoxDecoration(
-                    color: p.red.withValues(alpha: p.isDark ? 0.18 : 0.10),
-                    borderRadius: BorderRadius.circular(12),
-                    border: Border.all(color: p.red.withValues(alpha: 0.35)),
-                  ),
-                  child: Text(
-                    sourceLabel,
-                    style: TextStyle(
-                      color: p.isDark ? Colors.white : p.red,
-                      fontSize: 11,
-                      fontWeight: FontWeight.w600,
+                    child: Text(
+                      sourceLabel,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        color: p.isDark ? Colors.white : p.red,
+                        fontSize: 11,
+                        fontWeight: FontWeight.w600,
+                      ),
                     ),
                   ),
                 ),
-              if (activeRouteName.isNotEmpty)
-                Container(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 8,
-                    vertical: 2,
-                  ),
-                  decoration: BoxDecoration(
-                    color: p.surfaceElevated,
-                    borderRadius: BorderRadius.circular(12),
-                    border: Border.all(color: p.hairline),
-                  ),
-                  child: Text(
-                    activeRouteName,
-                    style: TextStyle(
-                      color: p.textSecondary,
-                      fontSize: 11,
-                      fontWeight: FontWeight.w500,
-                    ),
-                  ),
-                ),
+              ],
             ],
           ),
         ),
-        if (isWide) ...[
-          const SizedBox(width: 10),
-          InkWell(
-            key: const ValueKey('player_toggle_right_panel_btn'),
-            borderRadius: BorderRadius.circular(20),
-            onTap: () => setState(
-              () => _isRightPanelCollapsed = !_isRightPanelCollapsed,
-            ),
-            child: Container(
-              padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 6),
-              decoration: BoxDecoration(
-                color: p.surface,
-                borderRadius: BorderRadius.circular(20),
-                border: Border.all(color: p.hairlineStrong),
-              ),
-              child: Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Icon(
-                    _isRightPanelCollapsed
-                        ? Icons.chevron_left_rounded
-                        : Icons.chevron_right_rounded,
-                    size: 16,
-                    color: p.textSecondary,
-                  ),
-                  const SizedBox(width: 3),
-                  Text(
-                    _isRightPanelCollapsed ? '显示' : '隐藏',
-                    style: TextStyle(
-                      color: p.textPrimary,
-                      fontSize: 12,
-                      fontWeight: FontWeight.w600,
-                    ),
-                  ),
-                  const SizedBox(width: 6),
-                  Container(
-                    width: 7,
-                    height: 7,
-                    decoration: BoxDecoration(
-                      color: _isRightPanelCollapsed ? p.warning : p.success,
-                      shape: BoxShape.circle,
-                    ),
-                  ),
-                ],
-              ),
-            ),
-          ),
-        ],
       ],
     );
   }
@@ -4339,6 +4247,7 @@ class _PlayerPageState extends State<PlayerPage> {
   Widget _buildEmbeddedUtilityBar(
     KineoPalette p, {
     required int totalEpisodes,
+    required bool isWide,
   }) {
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
@@ -4438,6 +4347,19 @@ class _PlayerPageState extends State<PlayerPage> {
                 setState(() => _autoNextEpisode = !_autoNextEpisode);
                 _showHudHint(_autoNextEpisode ? '已开启自动连播' : '已关闭自动连播');
               },
+            ),
+          ],
+          if (isWide) ...[
+            const SizedBox(width: 6),
+            _UtilityBarButton(
+              key: const ValueKey('player_toggle_right_panel_btn'),
+              icon: _isRightPanelCollapsed
+                  ? Icons.chevron_left_rounded
+                  : Icons.chevron_right_rounded,
+              label: _isRightPanelCollapsed ? '显示' : '隐藏',
+              onTap: () => setState(
+                () => _isRightPanelCollapsed = !_isRightPanelCollapsed,
+              ),
             ),
           ],
         ],

@@ -612,6 +612,114 @@ void main() {
         expect(find.byKey(const ValueKey('player_tab_sources')), findsOneWidget);
         expect(find.byKey(const ValueKey('player_tab_danmaku')), findsOneWidget);
         expect(find.byKey(const ValueKey('osd_more_btn')), findsOneWidget);
+
+        // Top header row shows only title + source (no episode/status/route clutter)
+        final headerFinder =
+            find.byKey(const ValueKey('player_embedded_header_row'));
+        expect(headerFinder, findsOneWidget);
+        expect(
+          find.descendant(of: headerFinder, matching: find.text('三体')),
+          findsOneWidget,
+        );
+        expect(
+          find.descendant(of: headerFinder, matching: find.text('极速影院')),
+          findsOneWidget,
+        );
+        expect(
+          find.descendant(of: headerFinder, matching: find.text('已完结')),
+          findsNothing,
+        );
+        expect(
+          find.descendant(of: headerFinder, matching: find.text('主线直连')),
+          findsNothing,
+        );
+        expect(
+          find.descendant(
+            of: headerFinder,
+            matching: find.textContaining('第01集'),
+          ),
+          findsNothing,
+        );
+      },
+    );
+
+    testWidgets(
+      'top header shows clean drama title + PanSou cloud source without extra badges',
+      (tester) async {
+        tester.view.physicalSize = const Size(390, 844);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.resetPhysicalSize);
+        addTearDown(tester.view.resetDevicePixelRatio);
+
+        final fx = await buildFixture();
+        const pansouVod = VodItem(
+          id: 'quark_abc',
+          siteKey: 'pansou',
+          siteName: '盘搜 · 夸克网盘',
+          title: '三体',
+          remarks: '共 30 集',
+          playSources: [
+            PlaySource(
+              name: '夸克网盘 · 4K原盘',
+              episodes: [
+                PlayEpisode(
+                  name: 'S01E01.2160p.mkv',
+                  url: 'https://pan.quark.cn/s/abc',
+                  panProvider: 'quark',
+                ),
+              ],
+            ),
+            PlaySource(
+              name: '夸克网盘 · 1080P',
+              episodes: [
+                PlayEpisode(
+                  name: 'S01E01.1080p.mkv',
+                  url: 'https://pan.quark.cn/s/abc',
+                  panProvider: 'quark',
+                ),
+              ],
+            ),
+          ],
+        );
+
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: KineoTheme.dark(),
+            home: PlayerPage.vod(
+              sourceManager: fx.manager,
+              vod: pansouVod,
+              debugDisableNativePlayer: true,
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        final headerFinder =
+            find.byKey(const ValueKey('player_embedded_header_row'));
+        expect(headerFinder, findsOneWidget);
+        expect(
+          find.descendant(of: headerFinder, matching: find.text('三体')),
+          findsOneWidget,
+        );
+        expect(
+          find.descendant(
+            of: headerFinder,
+            matching: find.text('盘搜 · 夸克网盘'),
+          ),
+          findsOneWidget,
+        );
+        expect(
+          find.descendant(of: headerFinder, matching: find.text('共 30 集')),
+          findsNothing,
+        );
+        expect(
+          find.descendant(
+            of: headerFinder,
+            matching: find.text('夸克网盘 · 4K原盘'),
+          ),
+          findsNothing,
+        );
+        expect(tester.takeException(), isNull);
       },
     );
   });

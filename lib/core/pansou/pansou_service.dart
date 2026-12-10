@@ -140,7 +140,7 @@ class PansouService {
     final baseUrl = normalizeBaseUrl(cfg.apiUrl);
     final enabledSet = cfg.enabledCloudTypes
         .map(PansouCloudCatalog.normalizeCloudCode)
-        .where((c) => c.isNotEmpty)
+        .where(PansouCloudCatalog.supportedCloudCodes.contains)
         .toSet();
     if (enabledSet.isEmpty) {
       throw const PansouException('尚未启用任何网盘，请先在「设置 → PanSou 盘搜」中启用至少一个网盘');

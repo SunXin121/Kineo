@@ -1,6 +1,7 @@
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:file_picker/file_picker.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:kineo/core/cloud/baidu_drive.dart';
@@ -36,6 +37,93 @@ class _OfflineUcDrive extends UcDriveEngine {
 class _OfflineBaiduDrive extends BaiduDriveEngine {
   @override
   Future<CloudAccountInfo?> verifyCookie(String cookie) async => null;
+}
+
+final class _FakePlatformFile extends PlatformFile {
+  _FakePlatformFile({
+    required this.name,
+    required this.bytes,
+  }) : uri = Uri.file('/tmp/$name');
+
+  @override
+  final String name;
+
+  @override
+  final Uri uri;
+
+  final Uint8List bytes;
+
+  @override
+  Never get xFile => throw UnimplementedError();
+
+  @override
+  int? lengthSync() => bytes.length;
+
+  @override
+  Future<int?> length() async => bytes.length;
+
+  @override
+  Future<Uint8List> readAsBytes() async => bytes;
+
+  @override
+  Stream<Uint8List> readAsByteStream() => Stream.value(bytes);
+}
+
+class _FakeFilePickerPlatform extends FilePickerPlatform {
+  _FakeFilePickerPlatform({
+    required this.saveDir,
+  });
+
+  final Directory saveDir;
+  PlatformFile? nextPickedFile;
+  bool throwOnSave = false;
+  int saveCalls = 0;
+  int pickCalls = 0;
+  String? lastSavedFileName;
+  Uint8List? lastSavedBytes;
+
+  @override
+  Future<Uri?> saveFile({
+    required String fileName,
+    required Uint8List bytes,
+    required String mimeType,
+    String? dialogTitle,
+    String? initialDirectory,
+    List<String>? allowedExtensions,
+    Function(FilePickerStatus)? onFileSaving,
+    DarwinOptions darwinOptions = const DarwinOptions(),
+    WindowsOptions windowsOptions = const WindowsOptions(),
+    LinuxOptions linuxOptions = const LinuxOptions(),
+    WebOptions webOptions = const WebOptions(),
+  }) async {
+    saveCalls++;
+    if (throwOnSave) {
+      throw MissingPluginException('No native save dialog');
+    }
+    lastSavedFileName = fileName;
+    lastSavedBytes = bytes;
+    final out = File('${saveDir.path}/$fileName');
+    await out.writeAsBytes(bytes, flush: true);
+    return out.uri;
+  }
+
+  @override
+  Future<PlatformFile?> pickFile({
+    String? dialogTitle,
+    String? initialDirectory,
+    FileType type = FileType.any,
+    List<String>? allowedExtensions,
+    Function(FilePickerStatus)? onFileLoading,
+    int compressionQuality = 0,
+    AndroidOptions androidOptions = const AndroidOptions(),
+    DarwinOptions darwinOptions = const DarwinOptions(),
+    WindowsOptions windowsOptions = const WindowsOptions(),
+    LinuxOptions linuxOptions = const LinuxOptions(),
+    WebOptions webOptions = const WebOptions(),
+  }) async {
+    pickCalls++;
+    return nextPickedFile;
+  }
 }
 
 Future<void> _settleIo(WidgetTester tester) async {
@@ -115,7 +203,7 @@ Future<void> _seedRichConfig(StorageService storage, SourceManager manager) asyn
       keywordBlacklist: ['枪版', '预告'],
       prioritizeConfigured: false,
       autoCheck: false,
-      enabledCloudTypes: ['quark', 'baidu', '115'],
+      enabledCloudTypes: ['quark', 'baidu'],
     ),
   );
   await storage.saveDanmakuSettings(
@@ -266,7 +354,13 @@ void main() {
       expect(ps.username, 'alice');
       expect(ps.password, 'secret-password');
       expect(ps.keywordBlacklist, ['枪版', '预告']);
-      expect(ps.enabledCloudTypes, ['quark', 'baidu', '115']);
+      expect(ps.enabledCloudTypes, ['quark', 'baidu']);
+
+      // Legacy unsupported clouds (e.g. 115/aliyun) are filtered to quark/uc/baidu only
+      final sanitizedLegacyPs = PansouSettings.fromJson({
+        'enabledCloudTypes': ['quark', '115', 'aliyun', 'uc', 'xunlei'],
+      });
+      expect(sanitizedLegacyPs.enabledCloudTypes, ['quark', 'uc']);
 
       final dm = envB.storage.getDanmakuSettings();
       expect(dm.sourceType, 'custom');
@@ -547,13 +641,18 @@ void main() {
       final client = HttpClient();
       addTearDown(() => client.close(force: true));
 
-      // 1. GET / serves 4-tab UI with 整机备份
+      // 1. GET / serves file-upload-only backup UI without paste textarea or checkboxes
       final homeReq = await client.getUrl(Uri.parse('http://127.0.0.1:$port/'));
       final homeRes = await homeReq.close();
       final html = await utf8.decodeStream(homeRes);
       expect(homeRes.statusCode, HttpStatus.ok);
-      expect(html, contains('整机备份'));
+      expect(html, contains('配置备份'));
+      expect(html, contains('选择配置文件 (.json)'));
+      expect(html, contains('下载全部配置文件 (.json)'));
       expect(html, contains('/api/export'));
+      expect(html, isNot(contains('id="backupText"')));
+      expect(html, isNot(contains('id="expCreds"')));
+      expect(html, isNot(contains('id="impCreds"')));
 
       // 2. GET /api/export?credentials=0&userdata=0 returns sanitized JSON attachment
       final sanitizedReq = await client.getUrl(
@@ -603,194 +702,211 @@ void main() {
     });
   });
 
-  group('SettingsPage one-click import/export UI', () {
-    testWidgets('exports file & sanitized clipboard, imports from clipboard and local file with zero overflow', (tester) async {
-      final rootA = Directory.systemTemp.createTempSync('kineo_ui_bak_a_');
-      final rootB = Directory.systemTemp.createTempSync('kineo_ui_bak_b_');
-      addTearDown(() {
-        rootA.deleteSync(recursive: true);
-        rootB.deleteSync(recursive: true);
-      });
+  group('SettingsPage file-based backup & cloud selector UI', () {
+    testWidgets(
+      'exports full config via platform file picker, imports via platform picker with zero clipboard/paste UI, and restricts cloud selector to Quark/UC/Baidu',
+      (tester) async {
+        final rootA = Directory.systemTemp.createTempSync('kineo_ui_bak_a_');
+        final rootB = Directory.systemTemp.createTempSync('kineo_ui_bak_b_');
+        final rootC = Directory.systemTemp.createTempSync('kineo_ui_bak_c_');
+        final pickerSaveDir =
+            Directory.systemTemp.createTempSync('kineo_ui_picker_');
+        addTearDown(() {
+          rootA.deleteSync(recursive: true);
+          rootB.deleteSync(recursive: true);
+          rootC.deleteSync(recursive: true);
+          pickerSaveDir.deleteSync(recursive: true);
+        });
 
-      // Mock system clipboard channel deterministically
-      String clipboardText = '';
-      tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
-        SystemChannels.platform,
-        (MethodCall call) async {
-          if (call.method == 'Clipboard.setData') {
-            final args = call.arguments as Map<dynamic, dynamic>;
-            clipboardText = (args['text'] ?? '').toString();
-            return null;
-          }
-          if (call.method == 'Clipboard.getData') {
-            return <String, dynamic>{'text': clipboardText};
-          }
-          return null;
-        },
-      );
-      addTearDown(
-        () => tester.binding.defaultBinaryMessenger
-            .setMockMethodCallHandler(SystemChannels.platform, null),
-      );
+        final origPicker = FilePickerPlatform.instance;
+        final fakePicker = _FakeFilePickerPlatform(saveDir: pickerSaveDir);
+        FilePickerPlatform.instance = fakePicker;
+        addTearDown(() => FilePickerPlatform.instance = origPicker);
 
-      final envA = (await tester.runAsync(() async {
-        final env = await _createEnv(rootDir: rootA);
-        await _seedRichConfig(env.storage, env.manager);
-        return env;
-      }))!;
+        final envA = (await tester.runAsync(() async {
+          final env = await _createEnv(rootDir: rootA);
+          await _seedRichConfig(env.storage, env.manager);
+          return env;
+        }))!;
 
-      // 1. Desktop viewport (1280x800): export to file & sanitized clipboard
-      tester.view.physicalSize = const Size(1280, 800);
-      tester.view.devicePixelRatio = 1.0;
-      addTearDown(tester.view.resetPhysicalSize);
-      addTearDown(tester.view.resetDevicePixelRatio);
+        // 1. Desktop viewport (1280x800): verify simplified UI + cloud drive selector
+        tester.view.physicalSize = const Size(1280, 800);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.resetPhysicalSize);
+        addTearDown(tester.view.resetDevicePixelRatio);
 
-      await tester.pumpWidget(
-        MaterialApp(
-          theme: KineoTheme.dark(),
-          home: Scaffold(body: SettingsPage(sourceManager: envA.manager)),
-        ),
-      );
-      await tester.pumpAndSettle();
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: KineoTheme.dark(),
+            home: Scaffold(body: SettingsPage(sourceManager: envA.manager)),
+          ),
+        );
+        await tester.pumpAndSettle();
 
-      expect(find.text('一键导入导出配置'), findsOneWidget);
+        // Renamed section; no TV Quick Actions, no export toggles, no clipboard buttons
+        expect(find.text('TV / 快捷操作'), findsNothing);
+        expect(find.text('配置备份与恢复'), findsOneWidget);
+        expect(find.text('一键导入导出配置'), findsNothing);
+        expect(find.text('一键复制配置'), findsNothing);
+        expect(find.text('从剪贴板导入'), findsNothing);
+        expect(
+          find.byKey(const ValueKey('settings_backup_toggle_credentials')),
+          findsNothing,
+        );
+        expect(
+          find.byKey(const ValueKey('settings_backup_toggle_userdata')),
+          findsNothing,
+        );
 
-      // Export full config to file
-      final exportFileBtn =
-          find.byKey(const ValueKey('settings_config_export_file_btn'));
-      await tester.ensureVisible(exportFileBtn);
-      await tester.tap(exportFileBtn);
-      await _settleIo(tester);
+        // Cloud drive selector only contains Quark, UC, Baidu
+        expect(
+          find.byKey(const ValueKey('settings_pansou_cloud_quark')),
+          findsOneWidget,
+        );
+        expect(
+          find.byKey(const ValueKey('settings_pansou_cloud_uc')),
+          findsOneWidget,
+        );
+        expect(
+          find.byKey(const ValueKey('settings_pansou_cloud_baidu')),
+          findsOneWidget,
+        );
+        for (final removed in const [
+          'tianyi',
+          '123',
+          'mobile',
+          '115',
+          'aliyun',
+          'xunlei',
+        ]) {
+          expect(
+            find.byKey(ValueKey('settings_pansou_cloud_$removed')),
+            findsNothing,
+          );
+        }
+        expect(find.text('天翼云盘'), findsNothing);
+        expect(find.text('123云盘'), findsNothing);
+        expect(find.text('移动云盘'), findsNothing);
+        expect(find.text('115网盘'), findsNothing);
+        expect(find.text('阿里云盘'), findsNothing);
+        expect(find.text('迅雷云盘'), findsNothing);
 
-      final exportedFiles = envA.backupDir
-          .listSync()
-          .whereType<File>()
-          .where((f) => f.path.endsWith('.json'))
-          .toList();
-      expect(exportedFiles, hasLength(1));
-      expect(find.textContaining('最近导出：'), findsOneWidget);
+        // Export full config via native save picker
+        final exportFileBtn =
+            find.byKey(const ValueKey('settings_config_export_file_btn'));
+        await tester.ensureVisible(exportFileBtn);
+        await tester.tap(exportFileBtn);
+        await _settleIo(tester);
 
-      // Toggle credentials OFF and copy to clipboard -> verify stripped JSON
-      final credToggle =
-          find.byKey(const ValueKey('settings_backup_toggle_credentials'));
-      await tester.ensureVisible(credToggle);
-      await tester.tap(credToggle);
-      await tester.pumpAndSettle();
+        expect(fakePicker.saveCalls, 1);
+        expect(fakePicker.lastSavedBytes, isNotNull);
+        final exportedJson = utf8.decode(fakePicker.lastSavedBytes!);
+        expect(exportedJson, contains('"format": "kineo_config_backup"'));
+        expect(exportedJson, contains('quark_secret_123'));
+        expect(exportedJson, contains('星际穿越'));
+        expect(find.textContaining('最近导出：'), findsOneWidget);
+        expect(tester.takeException(), isNull);
 
-      final copyBtn =
-          find.byKey(const ValueKey('settings_config_export_clipboard_btn'));
-      await tester.ensureVisible(copyBtn);
-      await tester.tap(copyBtn);
-      await tester.pumpAndSettle();
+        // 2. Fresh device on narrow mobile viewport (390x844): import directly via platform picker
+        final envB = (await tester.runAsync(() async {
+          return _createEnv(rootDir: rootB);
+        }))!;
 
-      expect(clipboardText, contains('"format": "kineo_config_backup"'));
-      expect(clipboardText, isNot(contains('quark_secret_123')));
+        fakePicker.nextPickedFile = _FakePlatformFile(
+          name: fakePicker.lastSavedFileName ?? 'kineo_config_test.json',
+          bytes: fakePicker.lastSavedBytes!,
+        );
 
-      // Toggle credentials back ON and copy full config to clipboard
-      await tester.ensureVisible(credToggle);
-      await tester.tap(credToggle);
-      await tester.pumpAndSettle();
-      await tester.ensureVisible(copyBtn);
-      await tester.tap(copyBtn);
-      await tester.pumpAndSettle();
-      expect(clipboardText, contains('quark_secret_123'));
-      expect(tester.takeException(), isNull);
+        tester.view.physicalSize = const Size(390, 844);
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: KineoTheme.dark(),
+            home: Scaffold(body: SettingsPage(sourceManager: envB.manager)),
+          ),
+        );
+        await tester.pumpAndSettle();
 
-      // 2. Fresh device on narrow mobile viewport (390x844): import from clipboard
-      final envB = (await tester.runAsync(() async {
-        final env = await _createEnv(rootDir: rootB);
-        // Copy exported file into envB's backup dir so local discovery works too
-        final srcFile = exportedFiles.single;
-        final dstName = srcFile.uri.pathSegments.last;
-        srcFile.copySync('${env.backupDir.path}/$dstName');
-        return env;
-      }))!;
+        final importFileBtn =
+            find.byKey(const ValueKey('settings_config_import_file_btn'));
+        await tester.ensureVisible(importFileBtn);
+        await tester.tap(importFileBtn);
+        await _settleIo(tester);
 
-      tester.view.physicalSize = const Size(390, 844);
-      await tester.pumpWidget(
-        MaterialApp(
-          theme: KineoTheme.dark(),
-          home: Scaffold(body: SettingsPage(sourceManager: envB.manager)),
-        ),
-      );
-      await tester.pumpAndSettle();
+        expect(fakePicker.pickCalls, 1);
 
-      final importClipBtn =
-          find.byKey(const ValueKey('settings_config_import_clipboard_btn'));
-      await tester.ensureVisible(importClipBtn);
-      await tester.tap(importClipBtn);
-      await _settleIo(tester);
+        // Clean confirmation dialog: preview card + mode selection, NO paste/path fields
+        expect(
+          find.byKey(const ValueKey('config_import_preview_card')),
+          findsOneWidget,
+        );
+        expect(
+          find.byKey(const ValueKey('config_import_raw_field')),
+          findsNothing,
+        );
+        expect(
+          find.byKey(const ValueKey('config_import_path_field')),
+          findsNothing,
+        );
+        expect(find.textContaining('2 个站源'), findsOneWidget);
 
-      // Preview card should show parsed backup & local file list
-      expect(
-        find.byKey(const ValueKey('config_import_preview_card')),
-        findsOneWidget,
-      );
-      expect(find.textContaining('2 个站源'), findsOneWidget);
+        // Switch to Replace mode and apply
+        final replaceModePill =
+            find.byKey(const ValueKey('config_import_mode_replace'));
+        await tester.ensureVisible(replaceModePill);
+        await tester.tap(replaceModePill);
+        await tester.pumpAndSettle();
 
-      // Switch to Replace mode and apply
-      final replaceModePill =
-          find.byKey(const ValueKey('config_import_mode_replace'));
-      await tester.ensureVisible(replaceModePill);
-      await tester.tap(replaceModePill);
-      await tester.pumpAndSettle();
+        final applyBtn = find.byKey(const ValueKey('config_import_apply_btn'));
+        await tester.tap(applyBtn);
+        await _settleIo(tester);
 
-      final applyBtn = find.byKey(const ValueKey('config_import_apply_btn'));
-      await tester.tap(applyBtn);
-      await _settleIo(tester);
+        // Verify ALL state restored cleanly on mobile viewport with zero overflow
+        expect(envB.manager.sites, hasLength(2));
+        expect(envB.manager.themeMode, KineoThemeMode.light);
+        expect(envB.storage.quarkCookie, '__pus=quark_secret_123');
+        expect(
+          envB.storage.defaultEpgUrl,
+          'https://epg.example.com/default.xml.gz',
+        );
+        expect(
+          envB.storage.getPansouSettings().apiUrl,
+          'https://pansou.example.com',
+        );
+        expect(envB.storage.getWatchHistory(), hasLength(1));
+        expect(envB.storage.getFavorites(), hasLength(1));
+        expect(tester.takeException(), isNull);
 
-      // Verify state restored & controllers updated immediately with zero overflow
-      expect(envB.manager.sites, hasLength(2));
-      expect(envB.manager.themeMode, KineoThemeMode.light);
-      expect(envB.storage.quarkCookie, '__pus=quark_secret_123');
-      expect(envB.storage.defaultEpgUrl, 'https://epg.example.com/default.xml.gz');
-      expect(envB.storage.getPansouSettings().apiUrl, 'https://pansou.example.com');
-      expect(envB.storage.getWatchHistory(), hasLength(1));
-      expect(envB.storage.getFavorites(), hasLength(1));
-      expect(tester.takeException(), isNull);
+        // 3. Verify export fallback when native save picker is unavailable (e.g. Android TV)
+        final envC = (await tester.runAsync(() async {
+          final env = await _createEnv(rootDir: rootC);
+          await _seedRichConfig(env.storage, env.manager);
+          return env;
+        }))!;
+        fakePicker.throwOnSave = true;
 
-      // 3. Verify local backup file 1-click discovery & restore through dialog
-      final rootC = Directory.systemTemp.createTempSync('kineo_ui_bak_c_');
-      addTearDown(() => rootC.deleteSync(recursive: true));
-      final backupFileName = exportedFiles.single.uri.pathSegments.last;
-      final envC = (await tester.runAsync(() async {
-        final env = await _createEnv(rootDir: rootC);
-        exportedFiles.single.copySync('${env.backupDir.path}/$backupFileName');
-        return env;
-      }))!;
+        tester.view.physicalSize = const Size(1280, 800);
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: KineoTheme.dark(),
+            home: Scaffold(body: SettingsPage(sourceManager: envC.manager)),
+          ),
+        );
+        await tester.pumpAndSettle();
 
-      tester.view.physicalSize = const Size(1280, 800);
-      await tester.pumpWidget(
-        MaterialApp(
-          theme: KineoTheme.dark(),
-          home: Scaffold(body: SettingsPage(sourceManager: envC.manager)),
-        ),
-      );
-      await tester.pumpAndSettle();
+        final exportBtnC =
+            find.byKey(const ValueKey('settings_config_export_file_btn'));
+        await tester.ensureVisible(exportBtnC);
+        await tester.tap(exportBtnC);
+        await _settleIo(tester);
 
-      final importDialogBtn =
-          find.byKey(const ValueKey('settings_config_import_dialog_btn'));
-      await tester.ensureVisible(importDialogBtn);
-      await tester.tap(importDialogBtn);
-      await _settleIo(tester);
-
-      final fileTile =
-          find.byKey(ValueKey('config_backup_file_$backupFileName'));
-      expect(fileTile, findsOneWidget);
-      await tester.tap(fileTile);
-      await _settleIo(tester);
-
-      expect(
-        find.byKey(const ValueKey('config_import_preview_card')),
-        findsOneWidget,
-      );
-      await tester.tap(find.byKey(const ValueKey('config_import_apply_btn')));
-      await _settleIo(tester);
-
-      expect(envC.manager.sites, hasLength(2));
-      expect(envC.manager.themeMode, KineoThemeMode.light);
-      expect(envC.storage.tmdbToken, 'tmdb_bearer_secret');
-      expect(tester.takeException(), isNull);
-    });
+        final fallbackFiles = envC.backupDir
+            .listSync()
+            .whereType<File>()
+            .where((f) => f.path.endsWith('.json'))
+            .toList();
+        expect(fallbackFiles, hasLength(1));
+        expect(tester.takeException(), isNull);
+      },
+    );
   });
 }

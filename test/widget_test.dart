@@ -157,10 +157,11 @@ void main() {
     await tester.pump(const Duration(milliseconds: 300));
 
     expect(find.text('影院设置'), findsOneWidget);
-    expect(find.text('TV / 快捷操作'), findsOneWidget);
+    expect(find.text('TV / 快捷操作'), findsNothing);
+    expect(find.text('配置备份与恢复'), findsOneWidget);
     expect(find.text('站源与订阅'), findsOneWidget);
     expect(find.text('网盘绑定 (夸克 / UC / 百度)'), findsOneWidget);
-    expect(find.text('Kineo v1.0.18 · 跨平台原生 4K 影院'), findsOneWidget);
+    expect(find.text('Kineo v1.0.19 · 跨平台原生 4K 影院'), findsOneWidget);
   });
 
   testWidgets('KineoApp renders mobile bottom bar on narrow screen',
@@ -230,7 +231,8 @@ void main() {
     await tester.tap(find.text('设置'));
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 200));
-    expect(find.text('TV / 快捷操作'), findsOneWidget);
+    expect(find.text('TV / 快捷操作'), findsNothing);
+    expect(find.text('配置备份与恢复'), findsOneWidget);
     expect(find.text('默认倍速'), findsOneWidget);
     expect(find.text('默认画面比例'), findsOneWidget);
   });
@@ -487,7 +489,7 @@ void main() {
   });
 
   testWidgets(
-      'TV D-Pad Test 4: Settings top TV Quick Actions receives first focus on right-arrow entry',
+      'TV D-Pad Test 4: Settings omits TV Quick Actions and focuses first theme option on right-arrow entry',
       (WidgetTester tester) async {
     final env = await _createSeededTvEnv(tester);
     addTearDown(() => env.tempDir.deleteSync(recursive: true));
@@ -515,36 +517,39 @@ void main() {
       5,
     );
 
-    // Press arrowRight to close rail and land directly on Settings first focusable card.
+    // Press arrowRight to close rail and land directly on Settings first focusable item.
     await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 260));
     expect(_railWidth(tester), closeTo(72.0, 1.0));
 
-    final quarkFinder = find.byKey(const ValueKey('settings_quick_quark_qr'));
-    final lanFinder = find.byKey(const ValueKey('settings_quick_lan_push'));
-    expect(quarkFinder, findsOneWidget);
-    expect(lanFinder, findsOneWidget);
+    expect(find.byKey(const ValueKey('settings_quick_quark_qr')), findsNothing);
+    expect(find.byKey(const ValueKey('settings_quick_lan_push')), findsNothing);
 
-    // First focus in Settings must be inside the left quick-action card (夸克扫码登录).
+    final darkThemeFinder = find.byKey(const ValueKey('settings_theme_dark'));
+    final lightThemeFinder = find.byKey(const ValueKey('settings_theme_light'));
+    expect(darkThemeFinder, findsOneWidget);
+    expect(lightThemeFinder, findsOneWidget);
+
+    // First focus in Settings lands on the first theme option (深色).
     final primaryCtx = FocusManager.instance.primaryFocus?.context;
     expect(primaryCtx, isNotNull);
-    final focusedInsideQuark = find.descendant(
-      of: quarkFinder,
+    final focusedInsideDark = find.descendant(
+      of: darkThemeFinder,
       matching: find.byElementPredicate((e) => e == primaryCtx),
     );
-    expect(focusedInsideQuark, findsOneWidget);
+    expect(focusedInsideDark, findsOneWidget);
 
-    // Pressing arrowRight moves focus cleanly to the right quick-action card (手机扫码推送).
+    // Pressing arrowRight moves focus cleanly to the second theme option (亮色).
     await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
     await tester.pump(const Duration(milliseconds: 120));
     final secondCtx = FocusManager.instance.primaryFocus?.context;
     expect(secondCtx, isNotNull);
-    final focusedInsideLan = find.descendant(
-      of: lanFinder,
+    final focusedInsideLight = find.descendant(
+      of: lightThemeFinder,
       matching: find.byElementPredicate((e) => e == secondCtx),
     );
-    expect(focusedInsideLan, findsOneWidget);
+    expect(focusedInsideLight, findsOneWidget);
     expect(_railWidth(tester), closeTo(72.0, 1.0));
   });
 

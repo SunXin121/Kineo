@@ -77,8 +77,9 @@ class PansouSettings {
     final rawClouds = json['enabledCloudTypes'];
     final clouds = rawClouds is List
         ? rawClouds
-            .map((e) => e.toString().trim().toLowerCase())
-            .where((e) => e.isNotEmpty)
+            .map((e) => PansouCloudCatalog.normalizeCloudCode(e.toString()))
+            .where(PansouCloudCatalog.supportedCloudCodes.contains)
+            .toSet()
             .toList()
         : defaults.enabledCloudTypes;
 
@@ -128,7 +129,8 @@ class PansouCloudInfo {
   final bool checkable;
 }
 
-/// Canonical cloud-drive catalog matching `moontv-desktop` (`format.ts` / `netdisk.rs`).
+/// Canonical cloud-drive catalog (restricted to Kineo's natively playable
+/// drives: Quark, UC, and Baidu).
 abstract final class PansouCloudCatalog {
   static const List<PansouCloudInfo> selectableClouds = [
     PansouCloudInfo(
@@ -152,45 +154,17 @@ abstract final class PansouCloudCatalog {
       accentHex: 0xFF3B82F6,
       nativelyPlayable: true,
     ),
-    PansouCloudInfo(
-      code: 'tianyi',
-      checkKind: 'tianyi',
-      label: '天翼云盘',
-      accentHex: 0xFFEF4444,
-    ),
-    PansouCloudInfo(
-      code: '123',
-      checkKind: 'pan123',
-      label: '123云盘',
-      accentHex: 0xFF06B6D4,
-    ),
-    PansouCloudInfo(
-      code: 'mobile',
-      checkKind: 'cmcc',
-      label: '移动云盘',
-      accentHex: 0xFF10B981,
-    ),
-    PansouCloudInfo(
-      code: '115',
-      checkKind: 'pan115',
-      label: '115网盘',
-      accentHex: 0xFF0EA5E9,
-    ),
-    PansouCloudInfo(
-      code: 'aliyun',
-      checkKind: 'aliyun',
-      label: '阿里云盘',
-      accentHex: 0xFF6366F1,
-    ),
-    PansouCloudInfo(
-      code: 'xunlei',
-      checkKind: 'xunlei',
-      label: '迅雷云盘',
-      accentHex: 0xFFF59E0B,
-    ),
   ];
 
+  static const Set<String> supportedCloudCodes = {'quark', 'uc', 'baidu'};
+
   static const Map<String, String> extraLabels = {
+    'tianyi': '天翼云盘',
+    '123': '123云盘',
+    'mobile': '移动云盘',
+    '115': '115网盘',
+    'aliyun': '阿里云盘',
+    'xunlei': '迅雷云盘',
     'pikpak': 'PikPak',
     'magnet': '磁力',
     'ed2k': '电驴',

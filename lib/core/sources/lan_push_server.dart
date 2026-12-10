@@ -904,7 +904,7 @@ class LanPushServer {
     <button id="tab-url" class="tab active" onclick="switchTab('url', this)">订阅链接</button>
     <button id="tab-json" class="tab" onclick="switchTab('json', this)">传 JSON</button>
     <button id="tab-auth" class="tab" onclick="switchTab('auth', this)">网盘/TMDB</button>
-    <button id="tab-backup" class="tab" onclick="switchTab('backup', this)">整机备份</button>
+    <button id="tab-backup" class="tab" onclick="switchTab('backup', this)">配置备份</button>
   </div>
 
   <div class="card">
@@ -956,35 +956,26 @@ class LanPushServer {
     </div>
 
     <div id="panel-backup" class="panel">
-      <h2>整机配置一键备份与恢复</h2>
-      <p class="desc">可将当前设备的全部站源、直播源、PanSou、弹幕、去广告、主题、网盘 Cookie 及观影历史打包为 .json 下载保存，或一键恢复到此设备。</p>
+      <h2>配置文件备份与恢复</h2>
+      <p class="desc">默认导出本设备全部配置（站源、直播、PanSou、弹幕、去广告、主题、网盘凭据及观影记录）为 .json 文件，或上传配置文件恢复到此设备。</p>
       <div class="mini-group">
-        <label style="margin-top:0;">导出当前设备配置</label>
-        <div class="check-row">
-          <label class="check-item"><input id="expCreds" type="checkbox" checked /> 包含网盘 Cookie / 密钥</label>
-          <label class="check-item"><input id="expUser" type="checkbox" checked /> 包含观影历史与收藏</label>
-        </div>
-        <button class="secondary" onclick="downloadBackup()">一键下载整机配置文件 (.json)</button>
+        <label style="margin-top:0;">导出当前设备全部配置</label>
+        <button class="secondary" onclick="downloadBackup()">下载全部配置文件 (.json)</button>
       </div>
       <div class="mini-group">
-        <label style="margin-top:0;">恢复整机配置到此设备</label>
+        <label style="margin-top:0;">上传配置文件恢复到此设备</label>
         <div class="file-row">
           <label class="file-btn" style="margin:0;">
-            选择配置备份 .json
-            <input id="backupFile" type="file" accept=".json,.txt,application/json,text/plain" style="display:none;" onchange="loadBackupFile(this)" />
+            选择配置文件 (.json)
+            <input id="backupFile" type="file" accept=".json,application/json" style="display:none;" onchange="loadBackupFile(this)" />
           </label>
           <span id="backupFileName" class="file-name">未选择文件</span>
         </div>
-        <textarea id="backupText" class="code" placeholder='{"format":"kineo_config_backup", ...}'></textarea>
         <div class="mode-row">
           <button id="modeMerge" class="mode-btn active" type="button" onclick="setBackupMode('merge')">合并导入（推荐）</button>
           <button id="modeReplace" class="mode-btn" type="button" onclick="setBackupMode('replace')">覆盖导入（替换）</button>
         </div>
-        <div class="check-row">
-          <label class="check-item"><input id="impCreds" type="checkbox" checked /> 导入网盘 Cookie / 密钥</label>
-          <label class="check-item"><input id="impUser" type="checkbox" checked /> 导入观影历史与收藏</label>
-        </div>
-        <button class="primary" onclick="pushBackup(this)">一键恢复配置到此设备</button>
+        <button class="primary" onclick="pushBackup(this)">上传配置文件并恢复</button>
       </div>
     </div>
 
@@ -995,6 +986,7 @@ class LanPushServer {
 <script>
 let currentFileName = '';
 let currentBackupFileName = '';
+let selectedBackupContent = '';
 let backupMode = 'merge';
 function switchTab(id, btn) {
   document.querySelectorAll('.tab').forEach(b => b.classList.remove('active'));
@@ -1008,15 +1000,16 @@ function setBackupMode(mode) {
   document.getElementById('modeReplace').classList.toggle('active', mode === 'replace');
 }
 function downloadBackup() {
-  const c = document.getElementById('expCreds').checked ? '1' : '0';
-  const u = document.getElementById('expUser').checked ? '1' : '0';
-  window.location.href = '/api/export?credentials=' + c + '&userdata=' + u;
-  showStatus(true, '已开始下载设备配置备份文件 (.json)');
+  window.location.href = '/api/export';
+  showStatus(true, '已开始下载设备全部配置文件 (.json)');
 }
 function loadBackupFile(input) {
   const file = input.files && input.files[0];
   if (!file) return;
   if (file.size > 8 * 1024 * 1024) {
+    selectedBackupContent = '';
+    currentBackupFileName = '';
+    document.getElementById('backupFileName').textContent = '未选择文件';
     showStatus(false, '配置文件超过 8 MB 上限');
     return;
   }
@@ -1024,23 +1017,24 @@ function loadBackupFile(input) {
   document.getElementById('backupFileName').textContent = currentBackupFileName;
   const reader = new FileReader();
   reader.onload = function(e) {
-    document.getElementById('backupText').value = String(e.target.result || '');
-    showStatus(true, '已读取备份文件「' + currentBackupFileName + '」，请点击下方按钮一键恢复');
+    selectedBackupContent = String(e.target.result || '');
+    showStatus(true, '已选择配置文件「' + currentBackupFileName + '」，请点击下方按钮上传并恢复');
   };
   reader.onerror = function() {
-    showStatus(false, '读取本地备份文件失败');
+    selectedBackupContent = '';
+    showStatus(false, '读取本地配置文件失败');
   };
   reader.readAsText(file, 'utf-8');
 }
 async function pushBackup(btn) {
-  const val = (document.getElementById('backupText').value || '').trim();
+  const val = (selectedBackupContent || '').trim();
   if (!val) {
-    showStatus(false, '请先选择配置备份文件或粘贴配置 JSON');
+    showStatus(false, '请先选择需要上传的配置文件 (.json)');
     return;
   }
   const origText = btn.textContent;
   btn.disabled = true;
-  btn.textContent = '恢复中...';
+  btn.textContent = '上传恢复中...';
   try {
     const res = await fetch('/api/push', {
       method: 'POST',
@@ -1050,8 +1044,8 @@ async function pushBackup(btn) {
         value: val,
         fileName: currentBackupFileName,
         mode: backupMode,
-        importCredentials: document.getElementById('impCreds').checked,
-        importUserData: document.getElementById('impUser').checked
+        importCredentials: true,
+        importUserData: true
       })
     });
     const data = await res.json().catch(() => ({ ok: false, message: '设备返回了非 JSON 响应' }));

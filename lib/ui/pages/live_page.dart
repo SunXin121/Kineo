@@ -405,84 +405,85 @@ class _LivePageState extends State<LivePage> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          // Live source selector + EPG & batch probe controls
-          Row(
-            children: [
-              Text(
-                '直播频道',
-                style: TextStyle(
-                  color: p.textPrimary,
-                  fontSize: 20,
-                  fontWeight: FontWeight.w800,
+          // Live source selector + EPG & batch probe controls (responsive for mobile)
+          LayoutBuilder(
+            builder: (_, headerConstraints) {
+              final useSingleRow = headerConstraints.maxWidth >= 820;
+              final compactBtnStyle = OutlinedButton.styleFrom(
+                visualDensity: VisualDensity.compact,
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 10,
+                  vertical: 6,
                 ),
-              ),
-              const SizedBox(width: 14),
-              Expanded(
-                child: SingleChildScrollView(
-                  scrollDirection: Axis.horizontal,
-                  padding: const EdgeInsets.symmetric(vertical: 4),
-                  child: Row(
-                    children: [
-                      for (var i = 0; i < sources.length; i++) ...[
-                        if (i > 0) const SizedBox(width: 8),
-                        KineoFocusPill(
-                          key: ValueKey('live_src_$i'),
-                          label: sources[i].name,
-                          selected: i == _selectedSourceIndex,
-                          autoSelectOnFocus: false,
-                          fontSize: 12.5,
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 14,
-                            vertical: 7,
-                          ),
-                          onSelect: () => _loadSource(i, sources[i]),
+                minimumSize: const Size(0, 32),
+              );
+
+              final sourceStrip = SingleChildScrollView(
+                scrollDirection: Axis.horizontal,
+                padding: const EdgeInsets.symmetric(vertical: 4),
+                child: Row(
+                  children: [
+                    for (var i = 0; i < sources.length; i++) ...[
+                      if (i > 0) const SizedBox(width: 8),
+                      KineoFocusPill(
+                        key: ValueKey('live_src_$i'),
+                        label: sources[i].name,
+                        selected: i == _selectedSourceIndex,
+                        autoSelectOnFocus: false,
+                        fontSize: 12.5,
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 14,
+                          vertical: 7,
                         ),
-                      ],
+                        onSelect: () => _loadSource(i, sources[i]),
+                      ),
                     ],
-                  ),
+                  ],
                 ),
-              ),
-              if (currentGroup != null) ...[
-                const SizedBox(width: 8),
-                OutlinedButton.icon(
-                  key: const ValueKey('live_batch_probe_btn'),
-                  onPressed: () => _toggleBatchProbe(currentGroup),
-                  icon: _isProbing
-                      ? SizedBox(
-                          width: 14,
-                          height: 14,
-                          child: CircularProgressIndicator(
-                            strokeWidth: 2,
-                            color: p.red,
-                          ),
-                        )
-                      : const Icon(Icons.speed_rounded, size: 16),
-                  label: Text(
-                    _isProbing
-                        ? '测速 $_probedCount/$_probeTotal'
-                        : '批量测速',
-                    style: const TextStyle(fontSize: 12),
-                  ),
-                ),
-                if (hasGroupProbes) ...[
-                  const SizedBox(width: 6),
-                  KineoFocusPill(
-                    key: const ValueKey('live_sort_latency_pill'),
-                    label: _sortByLatency ? '延迟排序中' : '按延迟排序',
-                    selected: _sortByLatency,
-                    fontSize: 12,
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 10,
-                      vertical: 6,
-                    ),
-                    onSelect: () =>
-                        setState(() => _sortByLatency = !_sortByLatency),
-                  ),
-                ],
-              ],
-              const SizedBox(width: 6),
-              OutlinedButton.icon(
+              );
+
+              final probeBtn = currentGroup == null
+                  ? null
+                  : OutlinedButton.icon(
+                      key: const ValueKey('live_batch_probe_btn'),
+                      style: useSingleRow ? null : compactBtnStyle,
+                      onPressed: () => _toggleBatchProbe(currentGroup),
+                      icon: _isProbing
+                          ? SizedBox(
+                              width: 14,
+                              height: 14,
+                              child: CircularProgressIndicator(
+                                strokeWidth: 2,
+                                color: p.red,
+                              ),
+                            )
+                          : const Icon(Icons.speed_rounded, size: 16),
+                      label: Text(
+                        _isProbing
+                            ? '测速 $_probedCount/$_probeTotal'
+                            : '批量测速',
+                        style: const TextStyle(fontSize: 12),
+                      ),
+                    );
+
+              final sortPill = (currentGroup != null && hasGroupProbes)
+                  ? KineoFocusPill(
+                      key: const ValueKey('live_sort_latency_pill'),
+                      label: _sortByLatency ? '延迟排序中' : '按延迟排序',
+                      selected: _sortByLatency,
+                      fontSize: 12,
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 10,
+                        vertical: 6,
+                      ),
+                      onSelect: () =>
+                          setState(() => _sortByLatency = !_sortByLatency),
+                    )
+                  : null;
+
+              final epgBtn = OutlinedButton.icon(
                 key: const ValueKey('live_epg_btn'),
+                style: useSingleRow ? null : compactBtnStyle,
                 onPressed: _showEpgConfigDialog,
                 icon: _isLoadingEpg
                     ? SizedBox(
@@ -502,8 +503,9 @@ class _LivePageState extends State<LivePage> {
                   _epgMap.isNotEmpty ? 'EPG 已连' : 'EPG',
                   style: const TextStyle(fontSize: 12),
                 ),
-              ),
-              IconButton(
+              );
+
+              final refreshBtn = IconButton(
                 onPressed: () {
                   final safeIdx =
                       _selectedSourceIndex.clamp(0, sources.length - 1);
@@ -511,8 +513,73 @@ class _LivePageState extends State<LivePage> {
                 },
                 icon: const Icon(Icons.refresh_rounded, size: 20),
                 tooltip: '刷新直播列表',
-              ),
-            ],
+              );
+
+              if (useSingleRow) {
+                return Row(
+                  children: [
+                    Text(
+                      '直播频道',
+                      style: TextStyle(
+                        color: p.textPrimary,
+                        fontSize: 20,
+                        fontWeight: FontWeight.w800,
+                      ),
+                    ),
+                    const SizedBox(width: 14),
+                    Expanded(child: sourceStrip),
+                    if (probeBtn != null) ...[
+                      const SizedBox(width: 8),
+                      probeBtn,
+                    ],
+                    if (sortPill != null) ...[
+                      const SizedBox(width: 6),
+                      sortPill,
+                    ],
+                    const SizedBox(width: 6),
+                    epgBtn,
+                    refreshBtn,
+                  ],
+                );
+              }
+
+              return Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    children: [
+                      Expanded(
+                        child: Text(
+                          '直播频道',
+                          style: TextStyle(
+                            color: p.textPrimary,
+                            fontSize: 20,
+                            fontWeight: FontWeight.w800,
+                          ),
+                        ),
+                      ),
+                      refreshBtn,
+                    ],
+                  ),
+                  const SizedBox(height: 6),
+                  SizedBox(
+                    width: double.infinity,
+                    child: sourceStrip,
+                  ),
+                  const SizedBox(height: 8),
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 8,
+                    crossAxisAlignment: WrapCrossAlignment.center,
+                    children: [
+                      ?probeBtn,
+                      ?sortPill,
+                      epgBtn,
+                    ],
+                  ),
+                ],
+              );
+            },
           ),
 
           if (_groups.isNotEmpty) ...[

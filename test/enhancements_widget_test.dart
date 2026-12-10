@@ -214,4 +214,90 @@ void main() {
     expect(find.text('42ms'), findsOneWidget);
     expect(find.byKey(const ValueKey('live_sort_latency_pill')), findsOneWidget);
   });
+
+  testWidgets(
+      'Mobile LivePage places source/route switcher on dedicated row unobstructed by batch probe and EPG buttons',
+      (tester) async {
+    tester.view.physicalSize = const Size(390, 844);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    SharedPreferences.setMockInitialValues({});
+    final tempDir = Directory.systemTemp.createTempSync('kineo_live_mobile_');
+    addTearDown(() => tempDir.deleteSync(recursive: true));
+    final storage = StorageService(supportDirectory: tempDir);
+    await storage.init();
+
+    final manager = SourceManager(
+      storage: storage,
+      liveEngine: _StubLiveEngine(),
+      epgService: _StubEpgService(storage: storage),
+    );
+    await manager.init();
+    await manager.addCustomLiveSource(
+      const LiveSourceConfig(
+        name: '电信高清线路',
+        url: 'https://live.stub/line1.m3u',
+      ),
+    );
+    await manager.addCustomLiveSource(
+      const LiveSourceConfig(
+        name: '联通备用线路',
+        url: 'https://live.stub/line2.m3u',
+      ),
+    );
+    await manager.addCustomLiveSource(
+      const LiveSourceConfig(
+        name: '移动极速线路',
+        url: 'https://live.stub/line3.m3u',
+      ),
+    );
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: KineoTheme.dark(),
+        home: Scaffold(
+          body: LivePage(
+            sourceManager: manager,
+            onGoSettings: () {},
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    final src0 = find.byKey(const ValueKey('live_src_0'));
+    final src1 = find.byKey(const ValueKey('live_src_1'));
+    final probeBtn = find.byKey(const ValueKey('live_batch_probe_btn'));
+    final epgBtn = find.byKey(const ValueKey('live_epg_btn'));
+
+    expect(src0, findsOneWidget);
+    expect(src1, findsOneWidget);
+    expect(probeBtn, findsOneWidget);
+    expect(epgBtn, findsOneWidget);
+
+    final src0Rect = tester.getRect(src0);
+    final src1Rect = tester.getRect(src1);
+    final probeRect = tester.getRect(probeBtn);
+    final epgRect = tester.getRect(epgBtn);
+
+    // Source/route pills have full width & live cleanly above action buttons with zero overlap.
+    expect(src0Rect.width, greaterThan(60));
+    expect(src1Rect.width, greaterThan(60));
+    expect(src0Rect.overlaps(probeRect), isFalse);
+    expect(src0Rect.overlaps(epgRect), isFalse);
+    expect(src1Rect.overlaps(probeRect), isFalse);
+    expect(src1Rect.overlaps(epgRect), isFalse);
+    expect(src0Rect.bottom, lessThanOrEqualTo(probeRect.top));
+    expect(src0Rect.bottom, lessThanOrEqualTo(epgRect.top));
+
+    // Switching route and triggering batch probe both work cleanly with zero overflow.
+    await tester.tap(src1);
+    await tester.pumpAndSettle();
+    await tester.tap(probeBtn);
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('live_sort_latency_pill')), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
 }
