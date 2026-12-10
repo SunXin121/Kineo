@@ -1,4 +1,4 @@
-package com.cupo.cupo_x
+package com.kineo.app
 
 import android.os.Build
 import android.view.View

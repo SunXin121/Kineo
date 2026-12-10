@@ -4,7 +4,7 @@ import UIKit
 
 @main
 @objc class AppDelegate: FlutterAppDelegate, FlutterImplicitEngineDelegate {
-  private var nativeEdrController: CupoNativeEdrController?
+  private var nativeEdrController: KineoNativeEdrController?
 
   override func application(
     _ application: UIApplication,
@@ -16,18 +16,18 @@ import UIKit
   func didInitializeImplicitFlutterEngine(_ engineBridge: FlutterImplicitEngineBridge) {
     GeneratedPluginRegistrant.register(with: engineBridge.pluginRegistry)
 
-    if let registrar = engineBridge.pluginRegistry.registrar(forPlugin: "CupoNativeEdrPlugin") {
-      let controller = CupoNativeEdrController(messenger: registrar.messenger())
+    if let registrar = engineBridge.pluginRegistry.registrar(forPlugin: "KineoNativeEdrPlugin") {
+      let controller = KineoNativeEdrController(messenger: registrar.messenger())
       self.nativeEdrController = controller
       registrar.register(
-        CupoNativeEdrViewFactory(controller: controller),
-        withId: "com.cupox.player/native_edr_view"
+        KineoNativeEdrViewFactory(controller: controller),
+        withId: "com.kineo.app/native_edr_view"
       )
     }
   }
 }
 
-private final class CupoNativeEdrPlayerView: UIView {
+private final class KineoNativeEdrPlayerView: UIView {
   let playerLayer = AVPlayerLayer()
 
   override init(frame: CGRect) {
@@ -53,11 +53,11 @@ private final class CupoNativeEdrPlayerView: UIView {
   }
 }
 
-private final class CupoNativeEdrPlatformView: NSObject, FlutterPlatformView {
-  private let containerView: CupoNativeEdrPlayerView
+private final class KineoNativeEdrPlatformView: NSObject, FlutterPlatformView {
+  private let containerView: KineoNativeEdrPlayerView
 
-  init(frame: CGRect, controller: CupoNativeEdrController) {
-    self.containerView = CupoNativeEdrPlayerView(frame: frame)
+  init(frame: CGRect, controller: KineoNativeEdrController) {
+    self.containerView = KineoNativeEdrPlayerView(frame: frame)
     super.init()
     controller.attach(layer: containerView.playerLayer)
   }
@@ -67,10 +67,10 @@ private final class CupoNativeEdrPlatformView: NSObject, FlutterPlatformView {
   }
 }
 
-private final class CupoNativeEdrViewFactory: NSObject, FlutterPlatformViewFactory {
-  private weak var controller: CupoNativeEdrController?
+private final class KineoNativeEdrViewFactory: NSObject, FlutterPlatformViewFactory {
+  private weak var controller: KineoNativeEdrController?
 
-  init(controller: CupoNativeEdrController) {
+  init(controller: KineoNativeEdrController) {
     self.controller = controller
     super.init()
   }
@@ -80,11 +80,11 @@ private final class CupoNativeEdrViewFactory: NSObject, FlutterPlatformViewFacto
     viewIdentifier viewId: Int64,
     arguments args: Any?
   ) -> FlutterPlatformView {
-    return CupoNativeEdrPlatformView(frame: frame, controller: controller!)
+    return KineoNativeEdrPlatformView(frame: frame, controller: controller!)
   }
 }
 
-private final class CupoNativeEdrController: NSObject {
+private final class KineoNativeEdrController: NSObject {
   private let channel: FlutterMethodChannel
   private let player = AVPlayer()
   private weak var attachedLayer: AVPlayerLayer?
@@ -104,7 +104,7 @@ private final class CupoNativeEdrController: NSObject {
 
   init(messenger: FlutterBinaryMessenger) {
     self.channel = FlutterMethodChannel(
-      name: "com.cupox.player/native_edr_channel",
+      name: "com.kineo.app/native_edr_channel",
       binaryMessenger: messenger
     )
     super.init()

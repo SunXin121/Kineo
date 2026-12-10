@@ -14,26 +14,23 @@ import 'core/sources/default_subscription_bootstrap.dart';
 import 'core/sources/source_manager.dart';
 import 'core/storage/storage_service.dart';
 import 'core/utils/http_client.dart';
-import 'ui/shell/cupo_shell.dart';
-import 'ui/theme/cupo_theme.dart';
+import 'ui/shell/kineo_shell.dart';
+import 'ui/theme/kineo_theme.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
   MediaKit.ensureInitialized();
 
-  // Configure obsidian system chrome on mobile & desktop window on macOS/Windows.
-  SystemChrome.setSystemUIOverlayStyle(
-    const SystemUiOverlayStyle(
-      statusBarColor: Colors.transparent,
-      statusBarIconBrightness: Brightness.light,
-      statusBarBrightness: Brightness.dark,
-      systemNavigationBarColor: CupoColors.canvas,
-      systemNavigationBarIconBrightness: Brightness.light,
-    ),
-  );
-
   final storage = StorageService();
   await storage.init();
+
+  final platformBrightness =
+      WidgetsBinding.instance.platformDispatcher.platformBrightness;
+  final initialBrightness =
+      storage.themeMode.resolveBrightness(platformBrightness);
+  SystemChrome.setSystemUIOverlayStyle(
+    KineoTheme.systemOverlayStyleFor(initialBrightness),
+  );
 
   final httpClient = HttpClient();
   final mediaMetaService = MediaMetaService(
@@ -71,33 +68,45 @@ Future<void> main() async {
     );
   }
 
-  runApp(CupoXApp(sourceManager: sourceManager));
+  runApp(KineoApp(sourceManager: sourceManager));
 
   if (!kIsWeb && (Platform.isMacOS || Platform.isWindows || Platform.isLinux)) {
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      _configureDesktopWindow(retryOnNull: true);
+      _configureDesktopWindow(
+        brightness: sourceManager.themeMode.resolveBrightness(
+          WidgetsBinding.instance.platformDispatcher.platformBrightness,
+        ),
+        retryOnNull: true,
+      );
     });
   }
 }
 
-void _configureDesktopWindow({bool retryOnNull = false}) {
+void _configureDesktopWindow({
+  required Brightness brightness,
+  bool retryOnNull = false,
+}) {
   try {
     final win = WindowManager.instance.getCurrent();
     if (win == null) {
       if (retryOnNull) {
         Future<void>.delayed(
           const Duration(milliseconds: 150),
-          () => _configureDesktopWindow(retryOnNull: false),
+          () => _configureDesktopWindow(
+            brightness: brightness,
+            retryOnNull: false,
+          ),
         );
       }
       return;
     }
-    win.title = 'CupO-X';
+    final palette = KineoPalette.forBrightness(brightness);
+    win.title = 'Kineo';
     win.minimumSize = const Size(960, 620).toNative();
     win.setSize(const Size(1280, 780).toNative(), false);
     win.setTitleBarColors(
-      CupoColors.canvas.toNative(),
-      CupoColors.textPrimary.toNative(),
+      palette.canvas.toNative(),
+      palette.textPrimary.toNative(),
     );
     win.center();
   } catch (_) {
@@ -105,8 +114,25 @@ void _configureDesktopWindow({bool retryOnNull = false}) {
   }
 }
 
-class CupoXApp extends StatelessWidget {
-  const CupoXApp({
+void _syncDesktopTitleBarColors(Brightness brightness) {
+  if (kIsWeb || !(Platform.isMacOS || Platform.isWindows || Platform.isLinux)) {
+    return;
+  }
+  try {
+    final win = WindowManager.instance.getCurrent();
+    if (win == null) return;
+    final palette = KineoPalette.forBrightness(brightness);
+    win.setTitleBarColors(
+      palette.canvas.toNative(),
+      palette.textPrimary.toNative(),
+    );
+  } catch (_) {
+    // Gracefully skip in headless/test environments or before window attach.
+  }
+}
+
+class KineoApp extends StatefulWidget {
+  const KineoApp({
     super.key,
     required this.sourceManager,
   });
@@ -114,12 +140,78 @@ class CupoXApp extends StatelessWidget {
   final SourceManager sourceManager;
 
   @override
+  State<KineoApp> createState() => _KineoAppState();
+}
+
+class _KineoAppState extends State<KineoApp> with WidgetsBindingObserver {
+  KineoThemeMode _lastThemeMode = KineoThemeMode.dark;
+  Brightness? _lastAppliedBrightness;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    _lastThemeMode = widget.sourceManager.themeMode;
+    widget.sourceManager.addListener(_onSourceManagerChanged);
+    _syncSystemChrome();
+  }
+
+  @override
+  void didUpdateWidget(covariant KineoApp oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.sourceManager != widget.sourceManager) {
+      oldWidget.sourceManager.removeListener(_onSourceManagerChanged);
+      widget.sourceManager.addListener(_onSourceManagerChanged);
+      _lastThemeMode = widget.sourceManager.themeMode;
+      _syncSystemChrome();
+    }
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    widget.sourceManager.removeListener(_onSourceManagerChanged);
+    super.dispose();
+  }
+
+  @override
+  void didChangePlatformBrightness() {
+    _syncSystemChrome();
+  }
+
+  void _onSourceManagerChanged() {
+    final nextMode = widget.sourceManager.themeMode;
+    if (nextMode != _lastThemeMode) {
+      _lastThemeMode = nextMode;
+      _syncSystemChrome();
+      if (mounted) setState(() {});
+    }
+  }
+
+  void _syncSystemChrome() {
+    final platformBrightness =
+        WidgetsBinding.instance.platformDispatcher.platformBrightness;
+    final resolved =
+        widget.sourceManager.themeMode.resolveBrightness(platformBrightness);
+    if (_lastAppliedBrightness == resolved) return;
+    _lastAppliedBrightness = resolved;
+    SystemChrome.setSystemUIOverlayStyle(
+      KineoTheme.systemOverlayStyleFor(resolved),
+    );
+    _syncDesktopTitleBarColors(resolved);
+  }
+
+  @override
   Widget build(BuildContext context) {
     return MaterialApp(
-      title: 'CupO-X',
+      title: 'Kineo',
       debugShowCheckedModeBanner: false,
-      theme: CupoTheme.build(),
-      home: CupoShell(sourceManager: sourceManager),
+      theme: KineoTheme.light(),
+      darkTheme: KineoTheme.dark(),
+      themeMode: widget.sourceManager.themeMode.toFlutterThemeMode(),
+      themeAnimationDuration: const Duration(milliseconds: 220),
+      themeAnimationCurve: Curves.easeOutCubic,
+      home: KineoShell(sourceManager: widget.sourceManager),
     );
   }
 }

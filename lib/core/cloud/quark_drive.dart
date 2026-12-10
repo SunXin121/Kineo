@@ -1,10 +1,12 @@
 import 'dart:math';
+import 'dart:typed_data';
 
 import 'package:dio/dio.dart';
 
 import '../models/playback_models.dart';
 import '../utils/http_client.dart';
 import '../utils/title_cleaner.dart';
+import 'cloud_subtitle_matcher.dart';
 import 'local_stream_proxy.dart';
 
 class CloudShareFile {
@@ -14,6 +16,8 @@ class CloudShareFile {
     required this.shareFidToken,
     this.size = 0,
     this.isDir = false,
+    this.pdir = '',
+    this.folderPath = '',
   });
 
   final String fid;
@@ -21,6 +25,8 @@ class CloudShareFile {
   final String shareFidToken;
   final int size;
   final bool isDir;
+  final String pdir;
+  final String folderPath;
 }
 
 class CloudAccountInfo {
@@ -78,13 +84,13 @@ class QuarkDriveException implements Exception {
 }
 
 /// Official Quark Cloud Drive QR login, Cookie verification, recursive share
-/// video enumeration, `/CupO-X_Temp` auto-managed save, and 4K lossless direct
+/// video enumeration, `/Kineo_Temp` auto-managed save, and 4K lossless direct
 /// stream engine.
 class QuarkDriveEngine {
   QuarkDriveEngine({HttpClient? httpClient})
       : _http = httpClient ?? HttpClient();
 
-  static const String tempFolderName = 'CupO-X_Temp';
+  static const String tempFolderName = 'Kineo_Temp';
   static const int _maxTempFiles = 8;
   static const int _maxDirDepth = 6;
   static const int _maxVisitedDirs = 40;
@@ -367,31 +373,48 @@ class QuarkDriveEngine {
     String stoken, {
     String cookie = '',
   }) async {
+    final media = await listShareMedia(pwdId, stoken, cookie: cookie);
+    return media.videos;
+  }
+
+  /// Recursively enumerates both video files and external subtitle files in a
+  /// Quark share folder, recording each file's parent folder ID (`pdir`).
+  Future<({List<CloudShareFile> videos, List<CloudShareFile> subtitles})>
+      listShareMedia(
+    String pwdId,
+    String stoken, {
+    String cookie = '',
+  }) async {
     final videos = <CloudShareFile>[];
+    final subtitles = <CloudShareFile>[];
     final visitedFids = <String>{};
     await _listShareDirRecursive(
       pwdId: pwdId,
       stoken: stoken,
       pdirFid: '0',
+      currentPath: '',
       cookie: cookie,
       depth: 0,
       visitedFids: visitedFids,
       out: videos,
+      outSubtitles: subtitles,
     );
     videos.sort(
       (a, b) => TitleCleaner.naturalEpisodeCompare(a.fileName, b.fileName),
     );
-    return videos;
+    return (videos: videos, subtitles: subtitles);
   }
 
   Future<void> _listShareDirRecursive({
     required String pwdId,
     required String stoken,
     required String pdirFid,
+    required String currentPath,
     required String cookie,
     required int depth,
     required Set<String> visitedFids,
     required List<CloudShareFile> out,
+    List<CloudShareFile>? outSubtitles,
   }) async {
     if (depth > _maxDirDepth || visitedFids.length >= _maxVisitedDirs) return;
     if (!visitedFids.add(pdirFid)) return;
@@ -418,18 +441,20 @@ class QuarkDriveEngine {
       final list = data['list'];
       if (list is! List || list.isEmpty) break;
 
-      final subDirs = <String>[];
+      final subDirs = <({String fid, String name})>[];
       for (final item in list) {
         if (item is! Map) continue;
         final fid = (item['fid'] ?? '').toString().trim();
         final fileName = (item['file_name'] ?? '').toString().trim();
         final token = (item['share_fid_token'] ?? '').toString().trim();
         final size = _toInt(item['size']);
-        final isDir = item['dir'] == true || _toInt(item['file_type']) == 0;
+        final isDir = item['dir'] is bool
+            ? item['dir'] == true
+            : (item['file_type'] != null && _toInt(item['file_type']) == 0);
         if (fid.isEmpty) continue;
 
         if (isDir) {
-          subDirs.add(fid);
+          subDirs.add((fid: fid, name: fileName));
         } else if (isVideoFileName(fileName)) {
           out.add(
             CloudShareFile(
@@ -437,21 +462,40 @@ class QuarkDriveEngine {
               fileName: fileName,
               shareFidToken: token,
               size: size,
+              pdir: pdirFid,
+              folderPath: currentPath,
+            ),
+          );
+        } else if (outSubtitles != null &&
+            CloudSubtitleMatcher.isSubtitleFileName(fileName)) {
+          outSubtitles.add(
+            CloudShareFile(
+              fid: fid,
+              fileName: fileName,
+              shareFidToken: token,
+              size: size,
+              pdir: pdirFid,
+              folderPath: currentPath,
             ),
           );
         }
       }
 
-      for (final dirFid in subDirs) {
+      for (final dir in subDirs) {
         if (visitedFids.length >= _maxVisitedDirs) break;
+        final nextPath = dir.name.isEmpty
+            ? currentPath
+            : (currentPath.isEmpty ? dir.name : '$currentPath/${dir.name}');
         await _listShareDirRecursive(
           pwdId: pwdId,
           stoken: stoken,
-          pdirFid: dirFid,
+          pdirFid: dir.fid,
+          currentPath: nextPath,
           cookie: cookie,
           depth: depth + 1,
           visitedFids: visitedFids,
           out: out,
+          outSubtitles: outSubtitles,
         );
       }
 
@@ -465,8 +509,146 @@ class QuarkDriveEngine {
     }
   }
 
+  /// Saves top-level items from a Quark share URL into `/Kineo_Temp`, skipping
+  /// items already present by name (used by PanSou "转存" button).
+  Future<({int savedCount, int skippedCount, String targetPath})> transferShare({
+    required String shareUrl,
+    String passcode = '',
+    required String cookie,
+  }) async {
+    final activeCookie = cookie.trim();
+    if (activeCookie.isEmpty) {
+      throw const QuarkDriveException('请先在「设置 → 网盘绑定」扫码登录夸克网盘后再转存');
+    }
+    final parsed = parseShareUrl(shareUrl);
+    if (parsed == null) {
+      throw const QuarkDriveException('夸克分享链接格式无效');
+    }
+    final pwd = passcode.trim().isNotEmpty ? passcode.trim() : parsed.passcode;
+    final stoken = await getShareStoken(
+      parsed.pwdId,
+      passcode: pwd,
+      cookie: activeCookie,
+    );
+
+    final headers = playbackHeadersFor(activeCookie);
+    final detailJson = await _http.getJson(
+      'https://drive-h.quark.cn/1/clouddrive/share/sharepage/detail'
+      '?pr=ucpro&fr=pc&pwd_id=${Uri.encodeQueryComponent(parsed.pwdId)}'
+      '&stoken=${Uri.encodeQueryComponent(stoken)}'
+      '&pdir_fid=0&force=0&_page=1&_size=100&_fetch_banner=0&_fetch_share=0&_fetch_total=1',
+      headers: headers,
+    );
+    if (detailJson is! Map || detailJson['data'] is! Map) {
+      throw const QuarkDriveException('获取夸克分享目录失败');
+    }
+    final list = (detailJson['data'] as Map)['list'];
+    if (list is! List || list.isEmpty) {
+      throw const QuarkDriveException('该夸克分享链接内无文件可转存');
+    }
+
+    final tempDirFid = await _ensureTempDirAndCleanup(activeCookie);
+    final existingNames = <String>{};
+    try {
+      final existingJson = await _http.getJson(
+        'https://drive-pc.quark.cn/1/clouddrive/file/sort'
+        '?pr=ucpro&fr=pc&pdir_fid=${Uri.encodeQueryComponent(tempDirFid)}'
+        '&_page=1&_size=100&_sort=updated_at:desc',
+        headers: headers,
+      );
+      if (existingJson is Map && existingJson['data'] is Map) {
+        final exList = (existingJson['data'] as Map)['list'];
+        if (exList is List) {
+          for (final it in exList) {
+            if (it is Map) {
+              final n = (it['file_name'] ?? '').toString().trim();
+              if (n.isNotEmpty) existingNames.add(n);
+            }
+          }
+        }
+      }
+    } catch (_) {}
+
+    final fidList = <String>[];
+    final tokenList = <String>[];
+    var skipped = 0;
+    for (final it in list) {
+      if (it is! Map) continue;
+      final fid = (it['fid'] ?? '').toString().trim();
+      final tok = (it['share_fid_token'] ?? '').toString().trim();
+      final name = (it['file_name'] ?? '').toString().trim();
+      if (fid.isEmpty || tok.isEmpty) continue;
+      if (name.isNotEmpty && existingNames.contains(name)) {
+        skipped++;
+        continue;
+      }
+      fidList.add(fid);
+      tokenList.add(tok);
+    }
+
+    const targetPath = '/$tempFolderName';
+    if (fidList.isEmpty) {
+      return (savedCount: 0, skippedCount: skipped, targetPath: targetPath);
+    }
+
+    final saveRes = await _http.postResponse(
+      'https://drive-pc.quark.cn/1/clouddrive/share/sharepage/save?pr=ucpro&fr=pc&uc_param_str=',
+      headers: headers,
+      data: {
+        'fid_list': fidList,
+        'fid_token_list': tokenList,
+        'to_pdir_fid': tempDirFid,
+        'pwd_id': parsed.pwdId,
+        'stoken': stoken,
+        'pdir_fid': '0',
+        'scene': 'link',
+      },
+    );
+    final saveJson = HttpClient.decodeLenientJson(saveRes.data ?? '');
+    if (saveJson is! Map) {
+      throw const QuarkDriveException('夸克转存响应格式异常');
+    }
+    final taskId = _readNestedString(saveJson, ['data', 'task_id']);
+    if (taskId.isEmpty) {
+      final msg = (saveJson['message'] ?? '夸克转存失败，请检查网盘容量或重新登录').toString();
+      throw QuarkDriveException(msg);
+    }
+
+    for (var retry = 0; retry < 15; retry++) {
+      if (retry > 0) {
+        await Future<void>.delayed(const Duration(milliseconds: 500));
+      }
+      final taskJson = await _http.getJson(
+        'https://drive-pc.quark.cn/1/clouddrive/task'
+        '?pr=ucpro&fr=pc&task_id=${Uri.encodeQueryComponent(taskId)}'
+        '&retry_index=$retry',
+        headers: headers,
+      );
+      if (taskJson is! Map || taskJson['data'] is! Map) continue;
+      final data = taskJson['data'] as Map;
+      final status = _toInt(data['status']);
+      if (status == 2) {
+        return (
+          savedCount: fidList.length,
+          skippedCount: skipped,
+          targetPath: targetPath,
+        );
+      }
+      if (status == 3) {
+        final msg = (data['message'] ?? '夸克转存任务执行失败').toString();
+        throw QuarkDriveException(msg);
+      }
+    }
+
+    return (
+      savedCount: fidList.length,
+      skippedCount: skipped,
+      targetPath: targetPath,
+    );
+  }
+
   // ---------------------------------------------------------------------------
-  // 3. `/CupO-X_Temp` Management, Save Task & 4K Direct Stream Resolution
+  // 3. `/Kineo_Temp` Management, Save Task & 4K Direct Stream Resolution
   // ---------------------------------------------------------------------------
 
   Future<PlayableStream> resolveDirectStream({
@@ -522,7 +704,7 @@ class QuarkDriveEngine {
 
     final tempDirFid = await _ensureTempDirAndCleanup(activeCookie);
 
-    // Reuse an already saved copy in `/CupO-X_Temp` when present.
+    // Reuse an already saved copy in `/Kineo_Temp` when present.
     var savedFid = await _findFileInDir(tempDirFid, fileName, activeCookie);
     if (savedFid.isEmpty) {
       try {
@@ -622,6 +804,114 @@ class QuarkDriveEngine {
     throw const QuarkDriveException('夸克网盘未能获取有效直链，请检查登录状态或文件权限');
   }
 
+  /// Lazily saves (or reuses) a subtitle file from a Quark share in
+  /// `/Kineo_Temp` and downloads its raw bytes (max 32 MiB).
+  Future<Uint8List?> downloadShareSubtitle({
+    required String pwdId,
+    required String passcode,
+    required String fid,
+    required String shareFidToken,
+    required String fileName,
+    required String cookie,
+    String stoken = '',
+    Future<void> Function(String updatedCookie)? onCookieUpdated,
+  }) async {
+    var activeCookie = cookie.trim();
+    if (activeCookie.isEmpty || fid.trim().isEmpty) return null;
+
+    Future<void> absorbSetCookies(List<String>? setCookies) async {
+      if (setCookies == null || setCookies.isEmpty) return;
+      final merged = HttpClient.mergeSetCookieHeaders(
+        setCookies,
+        existingCookie: activeCookie,
+      );
+      if (merged.isNotEmpty && merged != activeCookie) {
+        activeCookie = merged;
+        if (onCookieUpdated != null) {
+          await onCookieUpdated(activeCookie);
+        }
+      }
+    }
+
+    var effectiveStoken = stoken.trim();
+    var effectiveFid = fid.trim();
+    var effectiveFidToken = shareFidToken.trim();
+    if (effectiveStoken.isEmpty || effectiveFidToken.isEmpty) {
+      effectiveStoken = await getShareStoken(
+        pwdId,
+        passcode: passcode,
+        cookie: activeCookie,
+      );
+      final media = await listShareMedia(
+        pwdId,
+        effectiveStoken,
+        cookie: activeCookie,
+      );
+      final matched =
+          _matchShareFile(media.subtitles, effectiveFid, fileName);
+      if (matched != null) {
+        effectiveFid = matched.fid;
+        effectiveFidToken = matched.shareFidToken;
+      }
+    }
+
+    final tempDirFid = await _ensureTempDirAndCleanup(activeCookie);
+    var savedFid = await _findFileInDir(tempDirFid, fileName, activeCookie);
+    if (savedFid.isEmpty) {
+      try {
+        savedFid = await _saveShareFileToTemp(
+          pwdId: pwdId,
+          stoken: effectiveStoken,
+          fid: effectiveFid,
+          shareFidToken: effectiveFidToken,
+          toPdirFid: tempDirFid,
+          cookie: activeCookie,
+          onSetCookies: absorbSetCookies,
+        );
+      } on DioException catch (e) {
+        if (!_isTokenMismatchError(e)) return null;
+        effectiveStoken = await getShareStoken(
+          pwdId,
+          passcode: passcode,
+          cookie: activeCookie,
+        );
+        final media = await listShareMedia(
+          pwdId,
+          effectiveStoken,
+          cookie: activeCookie,
+        );
+        final matched =
+            _matchShareFile(media.subtitles, effectiveFid, fileName);
+        if (matched == null) return null;
+        savedFid = await _saveShareFileToTemp(
+          pwdId: pwdId,
+          stoken: effectiveStoken,
+          fid: matched.fid,
+          shareFidToken: matched.shareFidToken,
+          toPdirFid: tempDirFid,
+          cookie: activeCookie,
+          onSetCookies: absorbSetCookies,
+        );
+      }
+    }
+
+    final download = await _fetchDownloadUrl(
+      savedFid: savedFid,
+      title: fileName,
+      cookie: activeCookie,
+      onSetCookies: absorbSetCookies,
+    );
+    if (download == null || download.url.isEmpty) return null;
+
+    final bytes = await _http.getBytes(
+      download.url,
+      headers: download.headers,
+      receiveTimeout: const Duration(seconds: 15),
+      maxBytes: 32 * 1024 * 1024,
+    );
+    return bytes.isEmpty ? null : bytes;
+  }
+
   static CloudShareFile? _matchShareFile(
     List<CloudShareFile> files,
     String targetFid,
@@ -644,7 +934,7 @@ class QuarkDriveEngine {
     return raw.contains('41020') || raw.contains('token');
   }
 
-  /// Deletes all files currently stored inside `/CupO-X_Temp` and returns how
+  /// Deletes all files currently stored inside `/Kineo_Temp` and returns how
   /// many entries were cleaned.
   Future<int> clearTempFolder(String cookie) async {
     final trimmed = cookie.trim();
@@ -749,7 +1039,7 @@ class QuarkDriveEngine {
         tempFid = _readNestedString(createJson, ['data', 'fid']);
       }
       if (tempFid.isEmpty) {
-        throw const QuarkDriveException('创建夸克临时转存目录 /CupO-X_Temp 失败');
+        throw const QuarkDriveException('创建夸克临时转存目录 /Kineo_Temp 失败');
       }
       return tempFid;
     }

@@ -4,6 +4,8 @@ import 'dart:ui';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
+import '../../core/cloud/pan_resolver.dart';
+import '../../core/history/play_record_matcher.dart';
 import '../../core/models/playback_models.dart';
 import '../../core/models/vod_item.dart';
 import '../../core/sources/douban_discovery_engine.dart';
@@ -11,14 +13,80 @@ import '../../core/sources/source_manager.dart';
 import '../../core/utils/title_cleaner.dart';
 import '../pages/browse_page.dart';
 import '../pages/detail_page.dart';
+import '../pages/duanju_page.dart';
 import '../pages/home_page.dart';
 import '../pages/library_page.dart';
 import '../pages/live_page.dart';
 import '../pages/player_page.dart';
 import '../pages/search_page.dart';
 import '../pages/settings_page.dart';
-import '../theme/cupo_theme.dart';
+import '../theme/kineo_theme.dart';
 import '../widgets/tv_focusable.dart';
+
+/// Ambient scope exposed by [KineoShell] so nested routes (such as
+/// [PlayerPage]) can toggle immersive full-bleed fullscreen mode without
+/// duplicating shell state.
+class KineoShellScope extends InheritedWidget {
+  const KineoShellScope({
+    super.key,
+    required this.setPlayerImmersive,
+    required super.child,
+  });
+
+  final ValueChanged<bool> setPlayerImmersive;
+
+  static KineoShellScope? maybeOf(BuildContext context) {
+    return context.getInheritedWidgetOfExactType<KineoShellScope>();
+  }
+
+  @override
+  bool updateShouldNotify(KineoShellScope oldWidget) => false;
+}
+
+class _KineoShellTabsScope extends InheritedWidget {
+  const _KineoShellTabsScope({
+    required this.childBody,
+    required super.child,
+  });
+
+  final Widget childBody;
+
+  @override
+  bool updateShouldNotify(_KineoShellTabsScope oldWidget) => true;
+}
+
+class _ShellPageRouteObserver extends NavigatorObserver {
+  _ShellPageRouteObserver({required this.onDepthChanged});
+
+  final ValueChanged<int> onDepthChanged;
+  int _pageDepth = 0;
+
+  void _notify() => onDepthChanged(_pageDepth);
+
+  @override
+  void didPush(Route<dynamic> route, Route<dynamic>? previousRoute) {
+    if (previousRoute != null && route is PageRoute) {
+      _pageDepth++;
+      _notify();
+    }
+  }
+
+  @override
+  void didPop(Route<dynamic> route, Route<dynamic>? previousRoute) {
+    if (previousRoute != null && route is PageRoute && _pageDepth > 0) {
+      _pageDepth--;
+      _notify();
+    }
+  }
+
+  @override
+  void didRemove(Route<dynamic> route, Route<dynamic>? previousRoute) {
+    if (previousRoute != null && route is PageRoute && _pageDepth > 0) {
+      _pageDepth--;
+      _notify();
+    }
+  }
+}
 
 class _NavDestination {
   const _NavDestination({
@@ -40,19 +108,21 @@ class _NavDestination {
 ///   Android TV / desktop back-button state machine.
 /// - Mobile (`width < 840`: iPhone / Android phone): slim cinema top bar with
 ///   quick site capsule + frosted bottom bar with `SafeArea`.
-class CupoShell extends StatefulWidget {
-  const CupoShell({
+class KineoShell extends StatefulWidget {
+  const KineoShell({
     super.key,
     required this.sourceManager,
+    @visibleForTesting this.debugDisableNativePlayer = false,
   });
 
   final SourceManager sourceManager;
+  final bool debugDisableNativePlayer;
 
   @override
-  State<CupoShell> createState() => _CupoShellState();
+  State<KineoShell> createState() => _KineoShellState();
 }
 
-class _CupoShellState extends State<CupoShell> {
+class _KineoShellState extends State<KineoShell> {
   static const List<_NavDestination> _destinations = [
     _NavDestination(
       label: '首页',
@@ -89,18 +159,26 @@ class _CupoShellState extends State<CupoShell> {
   static const Duration _railAutoSwitchDelay = Duration(milliseconds: 120);
 
   final FocusScopeNode _railScopeNode =
-      FocusScopeNode(debugLabel: 'CupoRailScope');
+      FocusScopeNode(debugLabel: 'KineoRailScope');
   final FocusScopeNode _contentScopeNode =
-      FocusScopeNode(debugLabel: 'CupoContentScope');
+      FocusScopeNode(debugLabel: 'KineoContentScope');
   late final List<FocusNode> _railItemNodes = List<FocusNode>.generate(
     _destinations.length,
-    (i) => FocusNode(debugLabel: 'CupoRailTab_$i'),
+    (i) => FocusNode(debugLabel: 'KineoRailTab_$i'),
   );
+  final FocusNode _themeToggleNode =
+      FocusNode(debugLabel: 'KineoRailThemeToggle');
   final FocusNode _siteSwitchNode =
-      FocusNode(debugLabel: 'CupoRailSiteSwitch');
+      FocusNode(debugLabel: 'KineoRailSiteSwitch');
 
   final GlobalKey<BrowsePageState> _browsePageKey =
       GlobalKey<BrowsePageState>();
+  final GlobalKey<NavigatorState> _contentNavigatorKey =
+      GlobalKey<NavigatorState>(debugLabel: 'KineoContentNavigator');
+  late final _ShellPageRouteObserver _contentRouteObserver =
+      _ShellPageRouteObserver(onDepthChanged: _handleNestedPageDepthChanged);
+  int _nestedPageDepth = 0;
+  bool _isPlayerImmersive = false;
   int _selectedIndex = 0;
   int? _searchReturnTab;
   bool _railHovered = false;
@@ -122,13 +200,14 @@ class _CupoShellState extends State<CupoShell> {
 
   List<FocusNode> get _railOrderNodes => [
         ..._railItemNodes,
+        _themeToggleNode,
         _siteSwitchNode,
       ];
 
   @override
   void initState() {
     super.initState();
-    CupoFocusNavigationTracker.ensureInitialized();
+    KineoFocusNavigationTracker.ensureInitialized();
     _syncRailFocusLock();
     widget.sourceManager.addListener(_onManagerChanged);
     WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -156,10 +235,55 @@ class _CupoShellState extends State<CupoShell> {
     for (final node in _railItemNodes) {
       node.dispose();
     }
+    _themeToggleNode.dispose();
     _siteSwitchNode.dispose();
     _railScopeNode.dispose();
     _contentScopeNode.dispose();
     super.dispose();
+  }
+
+  void _handleNestedPageDepthChanged(int depth) {
+    if (!mounted) return;
+    void apply() {
+      if (!mounted) return;
+      final nextImmersive = depth == 0 ? false : _isPlayerImmersive;
+      if (_nestedPageDepth != depth || _isPlayerImmersive != nextImmersive) {
+        setState(() {
+          _nestedPageDepth = depth;
+          _isPlayerImmersive = nextImmersive;
+        });
+      }
+    }
+
+    // NavigatorObserver callbacks can fire synchronously during build/pop;
+    // defer setState to post-frame to avoid mutating widgets mid-layout.
+    WidgetsBinding.instance.addPostFrameCallback((_) => apply());
+  }
+
+  void _setPlayerImmersive(bool immersive) {
+    if (!mounted) return;
+    if (_isPlayerImmersive == immersive) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || _isPlayerImmersive == immersive) return;
+      setState(() {
+        _isPlayerImmersive = immersive;
+        if (immersive) {
+          _railHovered = false;
+          _railFocused = false;
+          _syncRailFocusLock();
+        }
+      });
+    });
+  }
+
+  void _popNestedPagesToRoot() {
+    final nav = _contentNavigatorKey.currentState;
+    if (nav != null && nav.canPop()) {
+      nav.popUntil((route) => route.isFirst);
+    }
+    if (_isPlayerImmersive) {
+      _isPlayerImmersive = false;
+    }
   }
 
   void _onManagerChanged() {
@@ -168,8 +292,8 @@ class _CupoShellState extends State<CupoShell> {
     // During cold boot, HomePage initially renders only a loading spinner while
     // loadHome() fetches Douban / site posters. Pull initial focus onto the
     // first content CTA only once on boot; never re-pull focus later while the
-    // user is scrolled down browsing pages.
-    if (!_railFocused && !_initialContentFocused) {
+    // user is scrolled down browsing pages or inside a pushed detail/player page.
+    if (!_railFocused && !_initialContentFocused && _nestedPageDepth == 0) {
       final primary = FocusManager.instance.primaryFocus;
       if (primary == null ||
           primary == _contentScopeNode ||
@@ -202,8 +326,8 @@ class _CupoShellState extends State<CupoShell> {
 
   void _focusContentFirst({FocusNode? preferredNode}) {
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted || _railFocused) return;
-      if (!CupoBreakpoints.isWide(context)) return;
+      if (!mounted || _railFocused || _nestedPageDepth > 0) return;
+      if (!KineoBreakpoints.isWide(context)) return;
       final route = ModalRoute.of(context);
       if (route != null && !route.isCurrent) return;
 
@@ -218,6 +342,7 @@ class _CupoShellState extends State<CupoShell> {
 
       final candidates = _contentScopeNode.traversalDescendants.where(
         (node) =>
+            node is! FocusScopeNode &&
             node.canRequestFocus &&
             !node.skipTraversal &&
             node.context != null &&
@@ -291,11 +416,11 @@ class _CupoShellState extends State<CupoShell> {
   }
 
   void _scheduleTabAutoSwitch(int index) {
-    if (!_railFocused) return;
+    if (!_railFocused || _nestedPageDepth > 0) return;
     _tabFocusTimer?.cancel();
     if (index == _selectedIndex) return;
     _tabFocusTimer = Timer(_railAutoSwitchDelay, () {
-      if (!mounted || !_railFocused) return;
+      if (!mounted || !_railFocused || _nestedPageDepth > 0) return;
       if (_railItemNodes[index].hasFocus && _selectedIndex != index) {
         setState(() {
           _selectedIndex = index;
@@ -311,9 +436,15 @@ class _CupoShellState extends State<CupoShell> {
     bool focusContent = false,
   }) {
     _tabFocusTimer?.cancel();
-    final changed = _selectedIndex != index;
+    final hadNested = _nestedPageDepth > 0 ||
+        (_contentNavigatorKey.currentState?.canPop() ?? false);
+    if (hadNested) {
+      _popNestedPagesToRoot();
+    }
+    final changed = _selectedIndex != index || hadNested;
     setState(() {
       _selectedIndex = index;
+      _isPlayerImmersive = false;
       if (index != 2) _searchReturnTab = null;
       if (closeRail) {
         _railFocused = false;
@@ -330,9 +461,11 @@ class _CupoShellState extends State<CupoShell> {
 
   void _searchTitle(String query, {int? returnTab}) {
     _tabFocusTimer?.cancel();
+    _popNestedPagesToRoot();
     setState(() {
       _pendingSearchQuery = query;
       _searchQueryNonce++;
+      _isPlayerImmersive = false;
       if (returnTab != null && returnTab != 2) {
         _searchReturnTab = returnTab;
       }
@@ -361,6 +494,7 @@ class _CupoShellState extends State<CupoShell> {
 
     final primary = FocusManager.instance.primaryFocus;
     if (primary != null &&
+        primary is! FocusScopeNode &&
         primary != _contentScopeNode &&
         _isDescendantOf(primary, _contentScopeNode)) {
       final moved = primary.focusInDirection(TraversalDirection.left);
@@ -403,6 +537,11 @@ class _CupoShellState extends State<CupoShell> {
 
     if (isTvActivateKey(key)) {
       final primary = FocusManager.instance.primaryFocus;
+      if (primary == _themeToggleNode || _themeToggleNode.hasFocus) {
+        _tabFocusTimer?.cancel();
+        _toggleThemeMode();
+        return KeyEventResult.handled;
+      }
       if (primary == _siteSwitchNode || _siteSwitchNode.hasFocus) {
         _tabFocusTimer?.cancel();
         if (_railFocused) {
@@ -449,6 +588,11 @@ class _CupoShellState extends State<CupoShell> {
       if (_isTextInputFocused()) {
         return KeyEventResult.ignored;
       }
+      if (_nestedPageDepth > 0 &&
+          (_contentNavigatorKey.currentState?.canPop() ?? false)) {
+        _contentNavigatorKey.currentState?.maybePop();
+        return KeyEventResult.handled;
+      }
       _handleBackAction();
       return KeyEventResult.handled;
     }
@@ -472,6 +616,13 @@ class _CupoShellState extends State<CupoShell> {
     // Layer 3: Expanded rail collapses cleanly back into content.
     if (_railFocused) {
       _closeRailToContent();
+      return;
+    }
+
+    // Nested DetailPage / PlayerPage route inside shell handles Back first.
+    if (_nestedPageDepth > 0 &&
+        (_contentNavigatorKey.currentState?.canPop() ?? false)) {
+      _contentNavigatorKey.currentState?.maybePop();
       return;
     }
 
@@ -518,7 +669,7 @@ class _CupoShellState extends State<CupoShell> {
     messenger?.hideCurrentSnackBar();
     messenger?.showSnackBar(
       const SnackBar(
-        content: Text('再按一次返回键退出 CupO-X'),
+        content: Text('再按一次返回键退出 Kineo'),
         duration: Duration(seconds: 2),
       ),
     );
@@ -568,7 +719,8 @@ class _CupoShellState extends State<CupoShell> {
       return;
     }
     final originTab = _selectedIndex;
-    await Navigator.of(context).push(
+    final nav = _contentNavigatorKey.currentState ?? Navigator.of(context);
+    await nav.push(
       MaterialPageRoute<void>(
         builder: (_) => DetailPage(
           sourceManager: widget.sourceManager,
@@ -610,23 +762,32 @@ class _CupoShellState extends State<CupoShell> {
         return;
       }
 
-      final history = widget.sourceManager.storage
-          .findWatchHistory(target.siteKey, target.id);
-      await Navigator.of(context).push(
+      final history = widget.sourceManager.storage.findWatchHistoryForVod(target);
+      final synced = history != null
+          ? PlayRecordMatcher.resolveSyncedResume(history, target)
+          : null;
+      final originTab = _selectedIndex;
+      final nav = _contentNavigatorKey.currentState ?? Navigator.of(context);
+      await nav.push(
         MaterialPageRoute<void>(
           builder: (_) => PlayerPage.vod(
             sourceManager: widget.sourceManager,
             vod: target,
-            initialRouteIndex: history?.routeIndex ?? 0,
-            initialEpisodeIndex: history?.episodeIndex ?? 0,
-            initialPositionMs: history?.positionMs ?? 0,
+            initialRouteIndex: synced?.routeIndex ?? 0,
+            initialEpisodeIndex: synced?.episodeIndex ?? 0,
+            initialPositionMs: synced?.positionMs ?? 0,
+            debugDisableNativePlayer: widget.debugDisableNativePlayer,
             onOpenCloudSettings: () =>
                 _selectTab(5, closeRail: true, focusContent: true),
+            onSearchTitle: (q) => _searchTitle(q, returnTab: originTab),
           ),
         ),
       );
       if (mounted) {
-        setState(() => _railFocused = false);
+        setState(() {
+          _railFocused = false;
+          _isPlayerImmersive = false;
+        });
         _focusContentFirst();
       }
     } finally {
@@ -635,14 +796,95 @@ class _CupoShellState extends State<CupoShell> {
   }
 
   Future<void> _resumeHistory(WatchHistoryItem history) async {
+    // Direct cloud-drive / PanSou history record: reconstruct playable share VodItem
+    if (history.shareUrl.isNotEmpty &&
+        (history.siteKey == 'pansou' ||
+            history.siteKey.startsWith('pansou:') ||
+            PanResolver.isPanUrl(history.shareUrl))) {
+      final provider = history.panProvider.isNotEmpty
+          ? history.panProvider
+          : (PanResolver.detectProvider(history.shareUrl)?.id ?? '');
+      if (provider.isNotEmpty) {
+        final shareEp = PlayEpisode(
+          name: history.episodeName.isNotEmpty ? history.episodeName : history.title,
+          url: history.shareUrl,
+          passcode: history.passcode,
+          panProvider: provider,
+        );
+        final baseRouteName =
+            PanResolver.detectProvider(history.shareUrl)?.displayName ??
+                (history.routeName.isNotEmpty ? history.routeName : '网盘资源');
+        List<PlaySource> playSources = [
+          PlaySource(
+            name: history.routeName.isNotEmpty
+                ? history.routeName
+                : baseRouteName,
+            episodes: [shareEp],
+          ),
+        ];
+        try {
+          final expanded = await widget.sourceManager.panResolver
+              .expandShareEpisodes(shareEp);
+          if (expanded.isNotEmpty) {
+            final grouped = PanResolver.groupEpisodesByVersion(
+              expanded,
+              baseSourceName: baseRouteName,
+            );
+            if (grouped.isNotEmpty) {
+              playSources = grouped;
+            }
+          }
+        } catch (_) {
+          // Keep unexpanded share link so PlayerPage surfaces clear error/auth prompt.
+        }
+        final vod = VodItem(
+          id: history.vodId,
+          siteKey: history.siteKey,
+          siteName: history.siteName,
+          title: history.title,
+          posterUrl: history.posterUrl,
+          year: history.year,
+          playSources: playSources,
+        );
+        await _playItemDirect(vod);
+        return;
+      }
+    }
+
     final stub = VodItem(
       id: history.vodId,
       siteKey: history.siteKey,
       siteName: history.siteName,
       title: history.title,
       posterUrl: history.posterUrl,
+      year: history.year,
     );
     await _playItemDirect(stub);
+  }
+
+  void _toggleThemeMode() {
+    final isCurrentlyDark = context.kineo.isDark;
+    unawaited(
+      widget.sourceManager.toggleDarkLight(isCurrentlyDark: isCurrentlyDark),
+    );
+  }
+
+  Future<void> _openDuanjuHub() async {
+    final nav = _contentNavigatorKey.currentState ?? Navigator.of(context);
+    await nav.push(
+      MaterialPageRoute<void>(
+        builder: (_) => DuanjuPage(
+          sourceManager: widget.sourceManager,
+          onOpenDetail: _openDetail,
+          onGoSettings: () =>
+              _selectTab(5, closeRail: true, focusContent: true),
+        ),
+      ),
+    );
+    if (mounted) {
+      setState(() => _railFocused = false);
+      _focusContentFirst();
+    }
   }
 
   Future<void> _showSiteSwitcherDialog() async {
@@ -663,90 +905,101 @@ class _CupoShellState extends State<CupoShell> {
               final s = sites[idx];
               final isCurrent = s.key == activeKey;
               final isDouban = DoubanDiscoveryEngine.isDoubanSiteKey(s.key);
-              return CupoFocusableBox(
+              return KineoFocusableBox(
                 autofocus: isCurrent,
                 onTap: () {
                   Navigator.of(ctx).pop();
                   widget.sourceManager.setActiveSite(s.key);
                 },
-                builder: (_, focused, hovered) => Container(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 12,
-                    vertical: 10,
-                  ),
-                  decoration: BoxDecoration(
-                    color: isCurrent
-                        ? CupoColors.red.withValues(alpha: 0.18)
-                        : (focused || hovered
-                            ? CupoColors.surfaceElevated
-                            : CupoColors.surface),
-                    borderRadius: BorderRadius.circular(12),
-                    border: Border.all(
-                      color: focused
-                          ? Colors.white
-                          : (isCurrent ? CupoColors.red : CupoColors.hairline),
-                      width: focused ? 2.0 : 1.0,
+                builder: (tileCtx, focused, hovered) {
+                  final p = tileCtx.kineo;
+                  return Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 12,
+                      vertical: 10,
                     ),
-                  ),
-                  child: Row(
-                    children: [
-                      Icon(
-                        isDouban
-                            ? Icons.local_fire_department_rounded
-                            : (s.isPanSite
-                                ? Icons.cloud_done_rounded
-                                : Icons.dns_outlined),
-                        color: isDouban
-                            ? CupoColors.red
-                            : (s.isPanSite
-                                ? CupoColors.gold
-                                : CupoColors.textSecondary),
-                        size: 19,
+                    decoration: BoxDecoration(
+                      color: isCurrent
+                          ? p.red.withValues(alpha: p.isDark ? 0.18 : 0.10)
+                          : (focused || hovered
+                              ? p.surfaceElevated
+                              : p.surface),
+                      borderRadius: BorderRadius.circular(12),
+                      border: Border.all(
+                        color: focused
+                            ? p.focusBorder
+                            : (isCurrent ? p.red : p.hairline),
+                        width: focused ? 2.0 : 1.0,
                       ),
-                      const SizedBox(width: 12),
-                      Expanded(
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            Text(
-                              s.name,
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: TextStyle(
-                                color: isCurrent || focused
-                                    ? Colors.white
-                                    : CupoColors.textPrimary,
-                                fontSize: 13.5,
-                                fontWeight: isCurrent || focused
-                                    ? FontWeight.w700
-                                    : FontWeight.w500,
-                              ),
-                            ),
-                            Text(
-                              isDouban ? '内置影院发现 · 点击聚搜播放' : s.type.name,
-                              style: const TextStyle(
-                                color: CupoColors.textMuted,
-                                fontSize: 11,
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-                      if (isCurrent)
-                        const Icon(
-                          Icons.check_rounded,
-                          color: CupoColors.red,
+                    ),
+                    child: Row(
+                      children: [
+                        Icon(
+                          isDouban
+                              ? Icons.local_fire_department_rounded
+                              : (s.isPanSite
+                                  ? Icons.cloud_done_rounded
+                                  : Icons.dns_outlined),
+                          color: isDouban
+                              ? p.red
+                              : (s.isPanSite ? p.gold : p.textSecondary),
                           size: 19,
                         ),
-                    ],
-                  ),
-                ),
+                        const SizedBox(width: 12),
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Text(
+                                s.name,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                  color: isCurrent
+                                      ? (p.isDark ? Colors.white : p.red)
+                                      : (focused
+                                          ? p.textEmphasis
+                                          : p.textPrimary),
+                                  fontSize: 13.5,
+                                  fontWeight: isCurrent || focused
+                                      ? FontWeight.w700
+                                      : FontWeight.w500,
+                                ),
+                              ),
+                              Text(
+                                isDouban ? '内置影院发现 · 点击聚搜播放' : s.type.name,
+                                style: TextStyle(
+                                  color: p.textMuted,
+                                  fontSize: 11,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                        if (isCurrent)
+                          Icon(
+                            Icons.check_rounded,
+                            color: p.red,
+                            size: 19,
+                          ),
+                      ],
+                    ),
+                  );
+                },
               );
             },
           ),
         ),
         actions: [
+          TextButton.icon(
+            onPressed: () {
+              Navigator.of(ctx).pop();
+              unawaited(_openDuanjuHub());
+            },
+            icon: const Icon(Icons.bolt_rounded, size: 16),
+            label: const Text('短剧聚合'),
+          ),
           TextButton(
             onPressed: () {
               Navigator.of(ctx).pop();
@@ -769,7 +1022,7 @@ class _CupoShellState extends State<CupoShell> {
 
   @override
   Widget build(BuildContext context) {
-    final isWide = CupoBreakpoints.isWide(context);
+    final isWide = KineoBreakpoints.isWide(context);
     final rawPages = <Widget>[
       HomePage(
         sourceManager: widget.sourceManager,
@@ -777,6 +1030,7 @@ class _CupoShellState extends State<CupoShell> {
         onPlayItem: _playItemDirect,
         onResumeHistory: _resumeHistory,
         onGoSettings: () => _selectTab(5, closeRail: true, focusContent: true),
+        onOpenDuanju: _openDuanjuHub,
       ),
       BrowsePage(
         key: _browsePageKey,
@@ -786,6 +1040,8 @@ class _CupoShellState extends State<CupoShell> {
       SearchPage(
         sourceManager: widget.sourceManager,
         onOpenDetail: _openDetail,
+        onPlayVod: _playItemDirect,
+        onOpenSettings: () => _selectTab(5, closeRail: true, focusContent: true),
         externalQuery: _pendingSearchQuery,
         externalQueryNonce: _searchQueryNonce,
       ),
@@ -821,24 +1077,44 @@ class _CupoShellState extends State<CupoShell> {
       children: pages,
     );
 
-    return PopScope(
-      canPop: false,
-      onPopInvokedWithResult: (didPop, _) {
-        if (didPop) return;
-        _handleBackAction();
-      },
-      child: Focus(
-        canRequestFocus: false,
-        skipTraversal: true,
-        onKeyEvent: _handleShellKeyEvent,
-        child: isWide
-            ? _buildWideLayout(bodyContent)
-            : _buildMobileLayout(bodyContent),
+    final nestedContent = _KineoShellTabsScope(
+      childBody: bodyContent,
+      child: Navigator(
+        key: _contentNavigatorKey,
+        observers: [_contentRouteObserver],
+        onGenerateInitialRoutes: (_, _) => [
+          MaterialPageRoute<void>(
+            settings: const RouteSettings(name: '/'),
+            builder: (ctx) => ctx
+                .dependOnInheritedWidgetOfExactType<_KineoShellTabsScope>()!
+                .childBody,
+          ),
+        ],
+      ),
+    );
+
+    return KineoShellScope(
+      setPlayerImmersive: _setPlayerImmersive,
+      child: PopScope(
+        canPop: false,
+        onPopInvokedWithResult: (didPop, _) {
+          if (didPop) return;
+          _handleBackAction();
+        },
+        child: Focus(
+          canRequestFocus: false,
+          skipTraversal: true,
+          onKeyEvent: _handleShellKeyEvent,
+          child: isWide
+              ? _buildWideLayout(nestedContent)
+              : _buildMobileLayout(nestedContent),
+        ),
       ),
     );
   }
 
   Widget _buildWideLayout(Widget content) {
+    final p = context.kineo;
     final activeSiteName = widget.sourceManager.activeSite?.name ?? '未选站源';
     final viewPadding = MediaQuery.paddingOf(context);
     final leftInset = viewPadding.left;
@@ -846,18 +1122,21 @@ class _CupoShellState extends State<CupoShell> {
     final bottomInset = viewPadding.bottom;
     const collapsedRailWidth = 72.0;
     const expandedRailWidth = 204.0;
+    final showRail = !_isPlayerImmersive;
 
     return Scaffold(
-      backgroundColor: CupoColors.canvas,
+      backgroundColor: p.canvas,
       body: Stack(
         children: [
           // Content offset by collapsed rail width + horizontal left SafeArea
           // so notched/foldable iOS landscape devices never crowd the rail.
+          // Expands full-bleed (left: 0) when an embedded player enters
+          // immersive theater/OS fullscreen.
           Positioned.fill(
-            left: collapsedRailWidth + leftInset,
+            left: showRail ? (collapsedRailWidth + leftInset) : 0,
             child: MediaQuery.removePadding(
               context: context,
-              removeLeft: true,
+              removeLeft: showRail,
               child: FocusScope(
                 node: _contentScopeNode,
                 onKeyEvent: _handleContentKeyEvent,
@@ -869,7 +1148,8 @@ class _CupoShellState extends State<CupoShell> {
           // Collapsible frosted-glass navigation rail (72px ⇄ 204px net icon/nav
           // area + leftInset) isolated in _railScopeNode and locked out of focus
           // traversal unless explicitly opened via left-edge D-Pad or hover.
-          Positioned(
+          if (showRail)
+            Positioned(
             top: 0,
             bottom: 0,
             left: 0,
@@ -885,7 +1165,7 @@ class _CupoShellState extends State<CupoShell> {
                 });
                 if (!_railFocused && _railScopeNode.hasFocus) {
                   _railScopeNode.unfocus();
-                  if (CupoFocusNavigationTracker.isRecentDirectionalNavigation) {
+                  if (KineoFocusNavigationTracker.isRecentDirectionalNavigation) {
                     _focusContentFirst();
                   }
                 }
@@ -910,7 +1190,7 @@ class _CupoShellState extends State<CupoShell> {
                   child: BackdropFilter(
                     filter: ImageFilter.blur(sigmaX: 22, sigmaY: 22),
                     child: AnimatedContainer(
-                      key: const ValueKey('cupo_wide_rail'),
+                      key: const ValueKey('kineo_wide_rail'),
                       duration: const Duration(milliseconds: 220),
                       curve: Curves.easeOutCubic,
                       width: (_railExpanded
@@ -918,14 +1198,14 @@ class _CupoShellState extends State<CupoShell> {
                               : collapsedRailWidth) +
                           leftInset,
                       decoration: BoxDecoration(
-                        color: CupoColors.surfaceGlass,
-                        border: const Border(
-                          right: BorderSide(color: CupoColors.hairline),
+                        color: p.surfaceGlass,
+                        border: Border(
+                          right: BorderSide(color: p.hairline),
                         ),
                         boxShadow: _railExpanded
                             ? [
                                 BoxShadow(
-                                  color: Colors.black.withValues(alpha: 0.48),
+                                  color: p.shadowColor,
                                   blurRadius: 28,
                                 ),
                               ]
@@ -949,7 +1229,7 @@ class _CupoShellState extends State<CupoShell> {
                                   scrollDirection: Axis.horizontal,
                                   physics:
                                       const NeverScrollableScrollPhysics(),
-                                  child: CupoBrandMark(
+                                  child: KineoBrandMark(
                                     logoSize: 34,
                                     showWordmark: _railExpanded,
                                     fontSize: 18,
@@ -992,11 +1272,31 @@ class _CupoShellState extends State<CupoShell> {
                               ),
                             ),
 
-                            // Bottom quick site switcher (confirm-only, never
-                            // auto-opens dialog when merely focused)
+                            // Bottom quick theme toggle + site switcher
                             Padding(
                               padding:
-                                  const EdgeInsets.fromLTRB(10, 8, 10, 14),
+                                  const EdgeInsets.fromLTRB(10, 6, 10, 0),
+                              child: _RailNavTile(
+                                key: const ValueKey('rail_theme_toggle'),
+                                focusNode: _themeToggleNode,
+                                canRequestFocus: _railFocusable,
+                                skipTraversal: !_railFocusable,
+                                icon: p.isDark
+                                    ? Icons.light_mode_outlined
+                                    : Icons.dark_mode_outlined,
+                                label: p.isDark ? '切换亮色' : '切换深色',
+                                selected: false,
+                                expanded: _railExpanded,
+                                onFocusGained: () => _tabFocusTimer?.cancel(),
+                                onTap: () {
+                                  _tabFocusTimer?.cancel();
+                                  _toggleThemeMode();
+                                },
+                              ),
+                            ),
+                            Padding(
+                              padding:
+                                  const EdgeInsets.fromLTRB(10, 6, 10, 14),
                               child: _RailNavTile(
                                 focusNode: _siteSwitchNode,
                                 canRequestFocus: _railFocusable,
@@ -1005,7 +1305,7 @@ class _CupoShellState extends State<CupoShell> {
                                 label: activeSiteName,
                                 selected: false,
                                 expanded: _railExpanded,
-                                accentIconColor: CupoColors.gold,
+                                accentIconColor: p.gold,
                                 onFocusGained: () => _tabFocusTimer?.cancel(),
                                 onTap: () {
                                   _tabFocusTimer?.cancel();
@@ -1031,13 +1331,16 @@ class _CupoShellState extends State<CupoShell> {
   }
 
   Widget _buildMobileLayout(Widget content) {
+    final p = context.kineo;
     final activeSiteName = widget.sourceManager.activeSite?.name ?? '导入站源';
+    final hideChrome = _nestedPageDepth > 0 || _isPlayerImmersive;
     // Only Home (0) and Browse (1) keep the top cinema brand + site switcher bar;
-    // Search / Library / Live / Settings reclaim those ~56px for content.
-    final showMobileTopBar = _selectedIndex == 0 || _selectedIndex == 1;
+    // Search / Library / Live / Settings and nested detail/player pages reclaim it.
+    final showMobileTopBar =
+        !hideChrome && (_selectedIndex == 0 || _selectedIndex == 1);
 
     return Scaffold(
-      backgroundColor: CupoColors.canvas,
+      backgroundColor: p.canvas,
       body: Column(
         children: [
           if (showMobileTopBar)
@@ -1047,8 +1350,33 @@ class _CupoShellState extends State<CupoShell> {
                 padding: const EdgeInsets.fromLTRB(16, 8, 16, 6),
                 child: Row(
                   children: [
-                    const CupoBrandMark(logoSize: 28, fontSize: 17),
+                    const KineoBrandMark(logoSize: 28, fontSize: 17),
                     const Spacer(),
+                    Tooltip(
+                      message: p.isDark ? '切换亮色主题' : '切换深色主题',
+                      child: InkWell(
+                        key: const ValueKey('mobile_theme_toggle'),
+                        onTap: _toggleThemeMode,
+                        borderRadius: BorderRadius.circular(20),
+                        child: Container(
+                          width: 32,
+                          height: 32,
+                          decoration: BoxDecoration(
+                            color: p.surface,
+                            shape: BoxShape.circle,
+                            border: Border.all(color: p.hairline),
+                          ),
+                          child: Icon(
+                            p.isDark
+                                ? Icons.light_mode_outlined
+                                : Icons.dark_mode_outlined,
+                            size: 16,
+                            color: p.textSecondary,
+                          ),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
                     InkWell(
                       onTap: _showSiteSwitcherDialog,
                       borderRadius: BorderRadius.circular(20),
@@ -1059,17 +1387,17 @@ class _CupoShellState extends State<CupoShell> {
                           vertical: 6,
                         ),
                         decoration: BoxDecoration(
-                          color: CupoColors.surface,
+                          color: p.surface,
                           borderRadius: BorderRadius.circular(20),
-                          border: Border.all(color: CupoColors.hairline),
+                          border: Border.all(color: p.hairline),
                         ),
                         child: Row(
                           mainAxisSize: MainAxisSize.min,
                           children: [
-                            const Icon(
+                            Icon(
                               Icons.swap_horiz_rounded,
                               size: 15,
-                              color: CupoColors.gold,
+                              color: p.gold,
                             ),
                             const SizedBox(width: 5),
                             Flexible(
@@ -1077,8 +1405,8 @@ class _CupoShellState extends State<CupoShell> {
                                 activeSiteName,
                                 maxLines: 1,
                                 overflow: TextOverflow.ellipsis,
-                                style: const TextStyle(
-                                  color: CupoColors.textPrimary,
+                                style: TextStyle(
+                                  color: p.textPrimary,
                                   fontSize: 12,
                                   fontWeight: FontWeight.w600,
                                 ),
@@ -1096,19 +1424,21 @@ class _CupoShellState extends State<CupoShell> {
             child: MediaQuery.removePadding(
               context: context,
               removeTop: showMobileTopBar,
-              removeBottom: true,
+              removeBottom: !hideChrome,
               child: content,
             ),
           ),
         ],
       ),
-      bottomNavigationBar: ClipRect(
+      bottomNavigationBar: hideChrome
+          ? null
+          : ClipRect(
         child: BackdropFilter(
           filter: ImageFilter.blur(sigmaX: 20, sigmaY: 20),
           child: Container(
-            decoration: const BoxDecoration(
-              color: Color(0xE00E1017),
-              border: Border(top: BorderSide(color: CupoColors.hairline)),
+            decoration: BoxDecoration(
+              color: p.bottomBarGlass,
+              border: Border(top: BorderSide(color: p.hairline)),
             ),
             child: SafeArea(
               top: false,
@@ -1139,6 +1469,7 @@ class _CupoShellState extends State<CupoShell> {
 
 class _RailNavTile extends StatefulWidget {
   const _RailNavTile({
+    super.key,
     required this.focusNode,
     required this.canRequestFocus,
     required this.skipTraversal,
@@ -1172,6 +1503,7 @@ class _RailNavTileState extends State<_RailNavTile> {
 
   @override
   Widget build(BuildContext context) {
+    final p = context.kineo;
     return LayoutBuilder(
       builder: (context, constraints) {
         final showLabel = widget.expanded && constraints.maxWidth >= 110;
@@ -1200,23 +1532,23 @@ class _RailNavTileState extends State<_RailNavTile> {
                 padding: EdgeInsets.symmetric(horizontal: showLabel ? 14 : 0),
                 decoration: BoxDecoration(
                   color: widget.selected
-                      ? CupoColors.red.withValues(alpha: 0.22)
+                      ? p.red.withValues(alpha: p.isDark ? 0.22 : 0.12)
                       : (_focused || _hovered
-                          ? Colors.white.withValues(alpha: 0.10)
+                          ? p.hoverFill
                           : Colors.transparent),
                   borderRadius: BorderRadius.circular(12),
                   border: Border.all(
                     color: _focused
-                        ? Colors.white.withValues(alpha: 0.96)
+                        ? p.focusBorder
                         : (widget.selected
-                            ? CupoColors.red.withValues(alpha: 0.65)
+                            ? p.red.withValues(alpha: p.isDark ? 0.65 : 0.45)
                             : Colors.transparent),
                     width: _focused ? 2.0 : 1.0,
                   ),
                   boxShadow: _focused
                       ? [
                           BoxShadow(
-                            color: Colors.white.withValues(alpha: 0.18),
+                            color: p.focusGlow,
                             blurRadius: 10,
                           ),
                         ]
@@ -1232,11 +1564,10 @@ class _RailNavTileState extends State<_RailNavTile> {
                         widget.icon,
                         size: 22,
                         color: widget.selected
-                            ? CupoColors.red
+                            ? p.red
                             : (_focused
-                                ? Colors.white
-                                : (widget.accentIconColor ??
-                                    CupoColors.textSecondary)),
+                                ? p.textEmphasis
+                                : (widget.accentIconColor ?? p.textSecondary)),
                       ),
                       if (showLabel) ...[
                         const SizedBox(width: 14),
@@ -1246,9 +1577,9 @@ class _RailNavTileState extends State<_RailNavTile> {
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
                             style: TextStyle(
-                              color: widget.selected || _focused
-                                  ? Colors.white
-                                  : CupoColors.textPrimary,
+                              color: widget.selected
+                                  ? (p.isDark ? Colors.white : p.red)
+                                  : (_focused ? p.textEmphasis : p.textPrimary),
                               fontSize: 14,
                               fontWeight: widget.selected || _focused
                                   ? FontWeight.w700
@@ -1284,6 +1615,7 @@ class _MobileBottomItem extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final p = context.kineo;
     return Expanded(
       child: InkWell(
         onTap: onTap,
@@ -1293,13 +1625,15 @@ class _MobileBottomItem extends StatelessWidget {
             Icon(
               icon,
               size: 22,
-              color: selected ? CupoColors.red : CupoColors.textSecondary,
+              color: selected ? p.red : p.textSecondary,
             ),
             const SizedBox(height: 3),
             Text(
               label,
               style: TextStyle(
-                color: selected ? Colors.white : CupoColors.textSecondary,
+                color: selected
+                    ? (p.isDark ? Colors.white : p.red)
+                    : p.textSecondary,
                 fontSize: 10.5,
                 fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
               ),

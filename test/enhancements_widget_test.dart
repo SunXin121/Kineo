@@ -1,0 +1,217 @@
+import 'dart:io';
+
+import 'package:kineo/core/models/live_models.dart';
+import 'package:kineo/core/models/site_config.dart';
+import 'package:kineo/core/models/vod_item.dart';
+import 'package:kineo/core/sources/cms_source_engine.dart';
+import 'package:kineo/core/sources/epg_service.dart';
+import 'package:kineo/core/sources/live_engine.dart';
+import 'package:kineo/core/sources/source_manager.dart';
+import 'package:kineo/core/storage/storage_service.dart';
+import 'package:kineo/ui/pages/duanju_page.dart';
+import 'package:kineo/ui/pages/live_page.dart';
+import 'package:kineo/ui/pages/settings_page.dart';
+import 'package:kineo/ui/theme/kineo_theme.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:material_ui/material_ui.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+
+class _StubCmsEngine extends CmsSourceEngine {
+  _StubCmsEngine({required this.homes, required this.categories});
+
+  final Map<String, HomePageData> homes;
+  final Map<String, List<VodItem>> categories;
+
+  @override
+  Future<HomePageData> fetchHome(SiteConfig site) async =>
+      homes[site.key] ?? const HomePageData();
+
+  @override
+  Future<List<VodItem>> fetchCategory(
+    SiteConfig site,
+    String typeId, {
+    int page = 1,
+    BrowseFilterSelection? filters,
+  }) async =>
+      categories['${site.key}::$typeId::$page'] ?? const [];
+}
+
+class _StubLiveEngine extends LiveEngine {
+  @override
+  Future<LivePlaylistData> fetchWithMeta(String url) async {
+    return const LivePlaylistData(
+      tvgUrl: 'https://epg.stub/guide.xml.gz',
+      groups: [
+        LiveGroup(
+          name: '央视',
+          channels: [
+            LiveChannel(
+              name: 'CCTV-1',
+              urls: ['https://stream.stub/cctv1.m3u8'],
+              epgId: 'CCTV1',
+              groupName: '央视',
+            ),
+          ],
+        ),
+      ],
+    );
+  }
+
+  @override
+  Future<Map<int, LiveLineProbeResult>> probeGroupChannels(
+    List<LiveChannel> channels, {
+    int concurrency = 6,
+    int maxLinesPerChannel = 2,
+    Duration timeout = const Duration(seconds: 5),
+    void Function(int channelIndex, LiveLineProbeResult result)?
+        onChannelProbed,
+    bool Function()? isCancelled,
+  }) async {
+    final out = <int, LiveLineProbeResult>{};
+    for (var i = 0; i < channels.length; i++) {
+      final r = LiveLineProbeResult(
+        url: channels[i].urls.first,
+        ok: true,
+        statusCode: 200,
+        latencyMs: 42,
+        speedBps: 512000,
+      );
+      out[i] = r;
+      onChannelProbed?.call(i, r);
+    }
+    return out;
+  }
+}
+
+class _StubEpgService extends EpgService {
+  _StubEpgService({required super.storage});
+
+  @override
+  Future<EpgProgramMap> loadFeed(
+    String epgUrl, {
+    bool forceRefresh = false,
+  }) async {
+    final nowSec = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+    return {
+      'cctv1': [
+        EpgProgram(
+          title: '新闻联播',
+          start: '2026-12-10 19:00',
+          end: '2026-12-10 19:30',
+          startTs: nowSec - 600,
+          endTs: nowSec + 1200,
+        ),
+      ],
+    };
+  }
+}
+
+void main() {
+  testWidgets(
+      'DuanjuPage, LivePage (EPG + batch probe), and SettingsPage render cleanly with zero overflow',
+      (tester) async {
+    tester.view.physicalSize = const Size(1280, 800);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    SharedPreferences.setMockInitialValues({});
+    final tempDir = Directory.systemTemp.createTempSync('kineo_ui_enh_');
+    addTearDown(() => tempDir.deleteSync(recursive: true));
+    final storage = StorageService(supportDirectory: tempDir);
+    await storage.init();
+
+    const cmsSite = SiteConfig(
+      key: 'dj_site',
+      name: '短剧测试站',
+      type: SiteType.cmsJson,
+      apiUrl: 'https://dj.test/api',
+    );
+    await storage.saveSites([cmsSite]);
+
+    final cms = _StubCmsEngine(
+      homes: {
+        'dj_site': const HomePageData(
+          categories: [VodCategory(typeId: '99', typeName: '短剧')],
+        ),
+      },
+      categories: {
+        'dj_site::99::1': const [
+          VodItem(
+            id: '1',
+            siteKey: 'dj_site',
+            siteName: '短剧测试站',
+            title: '逆袭人生80集',
+            remarks: '全80集',
+          ),
+        ],
+      },
+    );
+
+    final manager = SourceManager(
+      storage: storage,
+      cmsEngine: cms,
+      liveEngine: _StubLiveEngine(),
+      epgService: _StubEpgService(storage: storage),
+    );
+    await manager.init();
+
+    // 1. DuanjuPage renders detected source & aggregated short drama card cleanly
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: KineoTheme.dark(),
+        home: DuanjuPage(
+          sourceManager: manager,
+          onOpenDetail: (_) {},
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('短剧聚合'), findsOneWidget);
+    expect(find.text('已发现 1 个短剧源'), findsOneWidget);
+    expect(find.text('逆袭人生80集'), findsAtLeastNWidgets(1));
+
+    // 2. SettingsPage renders VOD M3U8 Ad Filter, Default EPG, and Subtitle cache controls
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: KineoTheme.dark(),
+        home: Scaffold(
+          body: SettingsPage(sourceManager: manager),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('默认直播 EPG 节目单 (XMLTV / .xml.gz)'), findsOneWidget);
+    expect(find.text('VOD M3U8 去广告引擎'), findsOneWidget);
+    expect(find.text('清理字幕缓存'), findsOneWidget);
+
+    // 3. LivePage renders EPG program preview & executes batch probe showing 42ms badge
+    await manager.addCustomLiveSource(
+      const LiveSourceConfig(
+        name: '测试直播',
+        url: 'https://live.stub/list.m3u',
+      ),
+    );
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: KineoTheme.dark(),
+        home: Scaffold(
+          body: LivePage(
+            sourceManager: manager,
+            onGoSettings: () {},
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('live_batch_probe_btn')), findsOneWidget);
+    expect(find.byKey(const ValueKey('live_epg_btn')), findsOneWidget);
+    expect(find.text('CCTV-1'), findsOneWidget);
+    expect(find.textContaining('新闻联播'), findsOneWidget);
+
+    await tester.tap(find.byKey(const ValueKey('live_batch_probe_btn')));
+    await tester.pumpAndSettle();
+    expect(find.text('42ms'), findsOneWidget);
+    expect(find.byKey(const ValueKey('live_sort_latency_pill')), findsOneWidget);
+  });
+}

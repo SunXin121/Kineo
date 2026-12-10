@@ -4,8 +4,9 @@ import 'dart:io';
 import 'dart:math';
 import 'dart:typed_data';
 
+import '../player/m3u8_ad_filter.dart';
 import '../utils/doh_resolver.dart';
-import '../utils/http_client.dart' as cupo_http;
+import '../utils/http_client.dart' as kineo_http;
 
 /// Live telemetry snapshot for a registered [LocalStreamProxy] stream.
 class ProxyStreamStats {
@@ -202,19 +203,29 @@ class LocalStreamProxy {
     return null;
   }
 
-  /// Rewrites an HLS playlist (master or media) so every sub-playlist, TS
-  /// segment, `#EXT-X-KEY` and `#EXT-X-MAP` URI is proxied through this local
+  /// Rewrites an HLS playlist (master or media) so every sub-playlist (and when
+  /// [proxySegments] is true, every TS/fMP4 segment, `#EXT-X-KEY`, `#EXT-X-MAP`,
+  /// `#EXT-X-PART`, and `#EXT-X-PRELOAD-HINT` URI) is proxied through this local
   /// loopback server (`/hls.m3u8` / `/hls/seg`) with upstream Cookie/UA/Referer.
-  /// Also strips obvious leading pre-roll ad blocks separated by
-  /// `#EXT-X-DISCONTINUITY` when ad URL markers are detected.
+  /// When [adFilterConfig] is provided and enabled, runs the full [M3u8AdFilter]
+  /// engine on media playlists prior to URI rewriting.
   static String rewriteM3u8Playlist(
     String content,
     Uri baseUri, {
     required String token,
     required int port,
+    M3u8AdFilterConfig? adFilterConfig,
+    bool proxySegments = true,
   }) {
-    final rawLines = content.replaceAll('\r\n', '\n').split('\n');
-    final lines = _stripLeadingAdBlock(rawLines);
+    final effectiveConfig = adFilterConfig ?? M3u8AdFilterConfig.defaults;
+    final filteredContent = effectiveConfig.enabled
+        ? M3u8AdFilter.filter(
+            content,
+            config: effectiveConfig,
+            baseUri: baseUri,
+          ).filtered
+        : content.replaceAll('\r\n', '\n');
+    final lines = filteredContent.split('\n');
     final out = <String>[];
     var nextLineIsSubPlaylist = false;
 
@@ -246,18 +257,27 @@ class LocalStreamProxy {
           continue;
         }
         if (line.startsWith('#EXT-X-KEY') ||
+            line.startsWith('#EXT-X-SESSION-KEY') ||
             line.startsWith('#EXT-X-MAP') ||
+            line.startsWith('#EXT-X-PART') ||
+            line.startsWith('#EXT-X-PRELOAD-HINT') ||
+            line.startsWith('#EXT-X-I-FRAME-STREAM-INF') ||
             line.startsWith('#EXT-X-MEDIA')) {
-          final isMediaPlaylistAttr = line.startsWith('#EXT-X-MEDIA');
+          final isMediaPlaylistAttr = line.startsWith('#EXT-X-MEDIA') ||
+              line.startsWith('#EXT-X-I-FRAME-STREAM-INF');
           final rewrittenTag = line.replaceAllMapped(
             RegExp(r'URI="([^"]+)"'),
             (m) {
               final ref = m.group(1) ?? '';
               if (ref.isEmpty) return m.group(0)!;
               final abs = resolveTarget(ref);
-              final route =
-                  (isMediaPlaylistAttr || isPlaylistUrl(abs)) ? '/hls.m3u8' : '/hls/seg';
-              return 'URI="${buildLocalUrl(route, abs)}"';
+              final isSubPlaylist = isMediaPlaylistAttr || isPlaylistUrl(abs);
+              if (isSubPlaylist) {
+                return 'URI="${buildLocalUrl('/hls.m3u8', abs)}"';
+              }
+              return proxySegments
+                  ? 'URI="${buildLocalUrl('/hls/seg', abs)}"'
+                  : 'URI="$abs"';
             },
           );
           out.add(rewrittenTag);
@@ -268,64 +288,16 @@ class LocalStreamProxy {
       }
 
       final absUrl = resolveTarget(line);
-      final route =
-          (nextLineIsSubPlaylist || isPlaylistUrl(absUrl)) ? '/hls.m3u8' : '/hls/seg';
+      final isSubPlaylist = nextLineIsSubPlaylist || isPlaylistUrl(absUrl);
       nextLineIsSubPlaylist = false;
-      out.add(buildLocalUrl(route, absUrl));
+      if (isSubPlaylist) {
+        out.add(buildLocalUrl('/hls.m3u8', absUrl));
+      } else {
+        out.add(proxySegments ? buildLocalUrl('/hls/seg', absUrl) : absUrl);
+      }
     }
 
     return out.join('\n');
-  }
-
-  static List<String> _stripLeadingAdBlock(List<String> lines) {
-    final discIdx =
-        lines.indexWhere((l) => l.trim() == '#EXT-X-DISCONTINUITY');
-    if (discIdx < 0) return lines;
-
-    final preUrls = <String>[];
-    final postUrls = <String>[];
-    for (var i = 0; i < lines.length; i++) {
-      final t = lines[i].trim();
-      if (t.isEmpty || t.startsWith('#')) continue;
-      if (i < discIdx) {
-        preUrls.add(t.toLowerCase());
-      } else if (i > discIdx) {
-        postUrls.add(t.toLowerCase());
-      }
-    }
-    if (preUrls.isEmpty || postUrls.isEmpty) return lines;
-
-    bool looksLikeAd(String u) =>
-        u.contains('/ad/') ||
-        u.contains('/ads/') ||
-        u.contains('vod-ad') ||
-        u.contains('guanggao') ||
-        u.contains('pre_ad') ||
-        u.contains('commercial');
-
-    if (preUrls.every(looksLikeAd) && !postUrls.any(looksLikeAd)) {
-      final kept = <String>[];
-      var skipping = false;
-      for (var i = 0; i < lines.length; i++) {
-        final t = lines[i].trim();
-        if (i < discIdx) {
-          if (t.startsWith('#EXTINF') ||
-              t.startsWith('#EXT-X-BYTERANGE') ||
-              !t.startsWith('#')) {
-            skipping = true;
-            continue;
-          }
-          if (skipping) continue;
-          kept.add(lines[i]);
-        } else if (i == discIdx) {
-          continue;
-        } else {
-          kept.add(lines[i]);
-        }
-      }
-      return kept;
-    }
-    return lines;
   }
 
   /// Builds an Apple `AVURLAsset`-friendly `.mp4` route on the running loopback
@@ -669,8 +641,10 @@ class LocalStreamProxy {
 
   static bool _requiresHlsRewrite(
     String upstreamUrl,
-    Map<String, String> headers,
-  ) =>
+    Map<String, String> headers, {
+    bool enableAdFilter = false,
+  }) =>
+      enableAdFilter ||
       headers.isNotEmpty ||
       upstreamUrl.toLowerCase().contains('/api/streaming');
 
@@ -682,6 +656,8 @@ class LocalStreamProxy {
     required Map<String, String> headers,
     String? fileName,
     List<String> mirrorUrls = const [],
+    bool enableAdFilter = false,
+    M3u8AdFilterConfig? adFilterConfig,
   }) async {
     final server = await ensureStarted();
     final token = _generateToken();
@@ -705,15 +681,28 @@ class LocalStreamProxy {
         ? max(maxConcurrency, multiMirrorConcurrency)
         : maxConcurrency;
 
+    final effectiveAdFilter = enableAdFilter
+        ? (adFilterConfig ?? M3u8AdFilterConfig.defaults)
+        : adFilterConfig;
+    final proxySegments =
+        headers.isNotEmpty || lowerPrimary.contains('/api/streaming');
+
     _streams[token] = _RegisteredStream(
       token: token,
       upstreamUrl: upstreamUrl,
       mirrorUrls: uniqueMirrors,
       initialHeaders: headers,
       streamConcurrencyCap: targetCap,
+      enableAdFilter: enableAdFilter,
+      adFilterConfig: effectiveAdFilter,
+      proxySegments: proxySegments,
     );
     if (isPlaylistUrl(upstreamUrl) &&
-        _requiresHlsRewrite(upstreamUrl, headers)) {
+        _requiresHlsRewrite(
+          upstreamUrl,
+          headers,
+          enableAdFilter: enableAdFilter,
+        )) {
       return Uri(
         scheme: 'http',
         host: '127.0.0.1',
@@ -1353,6 +1342,8 @@ class LocalStreamProxy {
               opened.finalUri,
               token: entry.token,
               port: server.port,
+              adFilterConfig: entry.adFilterConfig,
+              proxySegments: entry.proxySegments,
             )
           : body;
       final outBytes = utf8.encode(outputText);
@@ -1897,6 +1888,9 @@ class _RegisteredStream {
     required List<String> mirrorUrls,
     required Map<String, String> initialHeaders,
     required this.streamConcurrencyCap,
+    this.enableAdFilter = false,
+    this.adFilterConfig,
+    this.proxySegments = true,
   })  : mirrors = [
           for (final u in (mirrorUrls.isEmpty ? [upstreamUrl] : mirrorUrls))
             _MirrorState(u),
@@ -1915,6 +1909,9 @@ class _RegisteredStream {
   final String upstreamUrl;
   final List<_MirrorState> mirrors;
   final int streamConcurrencyCap;
+  final bool enableAdFilter;
+  final M3u8AdFilterConfig? adFilterConfig;
+  final bool proxySegments;
   final Map<String, String> _baseHeaders;
   final _RollingSpeedMeter speedMeter = _RollingSpeedMeter();
   final List<_RangeSession> sessions = [];
@@ -1990,6 +1987,7 @@ class _RegisteredStream {
   }
 
   bool get needsHlsRewrite =>
+      enableAdFilter ||
       _baseHeaders.isNotEmpty ||
       upstreamUrl.toLowerCase().contains('/api/streaming');
   Uri? resolvedUrl;
@@ -2022,7 +2020,7 @@ class _RegisteredStream {
 
   void absorbSetCookies(List<String>? setCookies) {
     if (setCookies == null || setCookies.isEmpty) return;
-    final merged = cupo_http.HttpClient.mergeSetCookieHeaders(
+    final merged = kineo_http.HttpClient.mergeSetCookieHeaders(
       setCookies,
       existingCookie: _cookie,
     );

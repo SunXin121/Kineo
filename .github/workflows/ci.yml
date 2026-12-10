@@ -22,6 +22,16 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Install Linux native hook dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            clang \
+            pkg-config \
+            libgtk-3-dev \
+            libx11-dev \
+            libxi-dev
+
       - name: Setup Flutter (stable)
         uses: subosito/flutter-action@v2
         with:

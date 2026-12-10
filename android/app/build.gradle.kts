@@ -5,7 +5,7 @@ plugins {
 }
 
 android {
-    namespace = "com.cupo.cupo_x"
+    namespace = "com.kineo.app"
     compileSdk = 37
     ndkVersion = flutter.ndkVersion
 
@@ -16,7 +16,7 @@ android {
 
     defaultConfig {
         // TODO: Specify your own unique Application ID (https://developer.android.com/studio/build/application-id.html).
-        applicationId = "com.cupo.x"
+        applicationId = "com.kineo.app"
         // You can update the following values to match your application needs.
         // For more information, see: https://flutter.dev/to/review-gradle-config.
         minSdk = 24

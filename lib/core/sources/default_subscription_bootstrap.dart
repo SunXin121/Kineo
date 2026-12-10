@@ -2,13 +2,13 @@ import '../models/site_config.dart';
 import 'source_manager.dart';
 
 /// Optional compile-time default subscription URL injected via
-/// `--dart-define=CUPO_DEFAULT_SUB_URL=...` for private builds.
+/// `--dart-define=KINEO_DEFAULT_SUB_URL=...` for private builds.
 /// Defaults to empty string so public builds stay 100% clean with zero network calls.
-const String kDefaultSubUrl = String.fromEnvironment('CUPO_DEFAULT_SUB_URL');
+const String kDefaultSubUrl = String.fromEnvironment('KINEO_DEFAULT_SUB_URL');
 
 /// Optional compile-time Base64-encoded fallback subscription JSON injected via
-/// `--dart-define=CUPO_DEFAULT_SUB_B64=...` for offline-first private builds.
-const String kDefaultSubB64 = String.fromEnvironment('CUPO_DEFAULT_SUB_B64');
+/// `--dart-define=KINEO_DEFAULT_SUB_B64=...` for offline-first private builds.
+const String kDefaultSubB64 = String.fromEnvironment('KINEO_DEFAULT_SUB_B64');
 
 /// Zero-hardcode compile-time default subscription bootstrapper:
 /// - Does nothing when both [defaultSubUrl] and [defaultSubB64] are empty.
@@ -51,16 +51,15 @@ class DefaultSubscriptionBootstrap {
     }
   }
 
-  /// Returns true when [currentSub] is empty or belongs to any current or
-  /// legacy official CupO-X built-in subscription URL.
+  /// Returns true when [currentSub] is empty or belongs to any current
+  /// official Kineo built-in subscription URL.
   static bool isOfficialBuiltinSubUrl(String currentSub, String targetUrl) {
     final cur = currentSub.trim();
     if (cur.isEmpty) return true;
     final target = targetUrl.trim();
     if (target.isNotEmpty && cur == target) return true;
     final lower = cur.toLowerCase();
-    if (lower.contains('cupo_x_sources')) return true;
-    if (lower.contains('gist.githubusercontent.com/kbykb')) return true;
+    if (lower.contains('kineo_sources')) return true;
     final gistIdMatch = RegExp(r'[a-f0-9]{20,}').firstMatch(target.toLowerCase());
     if (gistIdMatch != null && lower.contains(gistIdMatch.group(0)!)) {
       return true;

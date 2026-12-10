@@ -2,12 +2,14 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import '../storage/config_backup_service.dart';
 import 'source_manager.dart';
 
 /// Supported configuration payload types pushed from a phone browser over LAN.
 enum LanPushType {
   subscriptionUrl,
   subscriptionJson,
+  fullConfig,
   quarkCookie,
   ucCookie,
   baiduCookie,
@@ -16,6 +18,7 @@ enum LanPushType {
   String get wireName => switch (this) {
         LanPushType.subscriptionUrl => 'subscription_url',
         LanPushType.subscriptionJson => 'subscription_json',
+        LanPushType.fullConfig => 'full_config',
         LanPushType.quarkCookie => 'quark_cookie',
         LanPushType.ucCookie => 'uc_cookie',
         LanPushType.baiduCookie => 'baidu_cookie',
@@ -28,6 +31,8 @@ enum LanPushType {
       'subscription_url' || 'url' || 'sub_url' => LanPushType.subscriptionUrl,
       'subscription_json' || 'json' || 'sub_json' =>
         LanPushType.subscriptionJson,
+      'full_config' || 'backup' || 'config' || 'kineo_config' =>
+        LanPushType.fullConfig,
       'quark_cookie' || 'quark' => LanPushType.quarkCookie,
       'uc_cookie' || 'uc' => LanPushType.ucCookie,
       'baidu_cookie' || 'baidu' => LanPushType.baiduCookie,
@@ -42,11 +47,17 @@ class LanPushPayload {
     required this.type,
     required this.value,
     this.fileName = '',
+    this.importMode = ConfigImportMode.merge,
+    this.importCredentials = true,
+    this.importUserData = true,
   });
 
   final LanPushType type;
   final String value;
   final String fileName;
+  final ConfigImportMode importMode;
+  final bool importCredentials;
+  final bool importUserData;
 }
 
 class LanPushResult {
@@ -66,6 +77,10 @@ class LanPushResult {
 }
 
 typedef LanPushHandler = Future<LanPushResult> Function(LanPushPayload payload);
+typedef LanConfigExportHandler = Future<String> Function({
+  required bool includeCredentials,
+  required bool includeUserData,
+});
 
 /// Ephemeral pure-Dart `dart:io` LAN push server for zero-typing TV / desktop
 /// configuration via phone QR scan.
@@ -75,14 +90,16 @@ typedef LanPushHandler = Future<LanPushResult> Function(LanPushPayload payload);
 class LanPushServer {
   LanPushServer({
     required this.onPush,
+    this.onExportConfig,
     this.preferredPort = defaultPort,
     this.maxBodyBytes = defaultMaxBodyBytes,
   });
 
   static const int defaultPort = 9988;
-  static const int defaultMaxBodyBytes = 2 * 1024 * 1024; // 2 MB cap
+  static const int defaultMaxBodyBytes = 8 * 1024 * 1024; // 8 MB cap
 
   final LanPushHandler onPush;
+  final LanConfigExportHandler? onExportConfig;
   final int preferredPort;
   final int maxBodyBytes;
 
@@ -197,6 +214,28 @@ class LanPushServer {
 
       case LanPushType.subscriptionJson:
         try {
+          if (ConfigBackupService.isKineoConfigBackupText(value)) {
+            final bundle = manager.configBackupService.parseBackupText(
+              value,
+              subscriptionLoader: manager.subscriptionLoader,
+            );
+            final importRes = await manager.configBackupService.applyBackup(
+              manager,
+              bundle,
+              options: ConfigImportOptions(
+                mode: payload.importMode,
+                importCredentials: payload.importCredentials,
+                importUserData: payload.importUserData,
+                refreshHome: (bundle.sites?.isNotEmpty ?? false),
+              ),
+            );
+            return LanPushResult(
+              ok: true,
+              message: importRes.summaryMessage,
+              siteCount: importRes.sitesImported,
+              liveCount: importRes.liveSourcesImported,
+            );
+          }
           final res = manager.subscriptionLoader.parseSubscriptionText(value);
           if (res.sites.isEmpty && res.lives.isEmpty) {
             return const LanPushResult(
@@ -219,6 +258,37 @@ class LanPushServer {
           return LanPushResult(
             ok: false,
             message: 'JSON 解析失败，请检查格式是否正确：$e',
+            statusCode: HttpStatus.badRequest,
+          );
+        }
+
+      case LanPushType.fullConfig:
+        try {
+          final bundle = manager.configBackupService.parseBackupText(
+            value,
+            subscriptionLoader: manager.subscriptionLoader,
+          );
+          final importRes = await manager.configBackupService.applyBackup(
+            manager,
+            bundle,
+            options: ConfigImportOptions(
+              mode: payload.importMode,
+              importCredentials: payload.importCredentials,
+              importUserData: payload.importUserData,
+              refreshHome: (bundle.sites?.isNotEmpty ?? false),
+            ),
+          );
+          return LanPushResult(
+            ok: true,
+            message: importRes.summaryMessage,
+            siteCount: importRes.sitesImported,
+            liveCount: importRes.liveSourcesImported,
+          );
+        } catch (e) {
+          return LanPushResult(
+            ok: false,
+            message:
+                '整机配置导入失败：${e.toString().replaceFirst('FormatException: ', '')}',
             statusCode: HttpStatus.badRequest,
           );
         }
@@ -363,6 +433,11 @@ class LanPushServer {
         return;
       }
 
+      if (method == 'GET' && path == '/api/export') {
+        await _handleExportApi(request);
+        return;
+      }
+
       if (method == 'POST' && path == '/api/push') {
         await _handlePushApi(request);
         return;
@@ -386,6 +461,45 @@ class LanPushServer {
     }
   }
 
+  Future<void> _handleExportApi(HttpRequest request) async {
+    final response = request.response;
+    final exporter = onExportConfig;
+    if (exporter == null) {
+      await _writeJson(
+        response,
+        HttpStatus.notImplemented,
+        const {'ok': false, 'message': '当前设备未启用配置导出接口'},
+      );
+      return;
+    }
+
+    bool readQueryBool(String key, bool fallback) {
+      final raw = request.uri.queryParameters[key]?.trim().toLowerCase();
+      if (raw == null || raw.isEmpty) return fallback;
+      if (raw == '0' || raw == 'false' || raw == 'no') return false;
+      if (raw == '1' || raw == 'true' || raw == 'yes') return true;
+      return fallback;
+    }
+
+    final includeCredentials = readQueryBool('credentials', true);
+    final includeUserData = readQueryBool('userdata', true);
+    final jsonText = await exporter(
+      includeCredentials: includeCredentials,
+      includeUserData: includeUserData,
+    );
+    final fileName = ConfigBackupService.buildBackupFileName();
+
+    response.statusCode = HttpStatus.ok;
+    response.headers.contentType =
+        ContentType('application', 'json', charset: 'utf-8');
+    response.headers.set(
+      'Content-Disposition',
+      'attachment; filename="$fileName"',
+    );
+    response.write(jsonText);
+    await response.close();
+  }
+
   Future<void> _handlePushApi(HttpRequest request) async {
     final response = request.response;
 
@@ -393,7 +507,7 @@ class LanPushServer {
       await _writeJson(
         response,
         HttpStatus.requestEntityTooLarge,
-        const {'ok': false, 'message': '推送内容超过 2 MB 上限'},
+        const {'ok': false, 'message': '推送内容超过 8 MB 上限'},
       );
       return;
     }
@@ -404,7 +518,7 @@ class LanPushServer {
         await _writeJson(
           response,
           HttpStatus.requestEntityTooLarge,
-          const {'ok': false, 'message': '推送内容超过 2 MB 上限'},
+          const {'ok': false, 'message': '推送内容超过 8 MB 上限'},
         );
         return;
       }
@@ -466,6 +580,14 @@ class LanPushServer {
   }
 
   static LanPushPayload? _extractPayload(Map<dynamic, dynamic> body) {
+    final mode = ConfigImportMode.parse(body['mode']?.toString());
+    final importCreds = body['importCredentials'] is bool
+        ? body['importCredentials'] as bool
+        : true;
+    final importUserData = body['importUserData'] is bool
+        ? body['importUserData'] as bool
+        : true;
+
     final explicitType = LanPushType.parse(body['type']?.toString());
     if (explicitType != null) {
       final rawVal = body['value'];
@@ -477,7 +599,24 @@ class LanPushServer {
         type: explicitType,
         value: val,
         fileName: (body['fileName'] ?? '').toString().trim(),
+        importMode: mode,
+        importCredentials: importCreds,
+        importUserData: importUserData,
       );
+    }
+
+    if (body['config'] != null || body['backup'] != null) {
+      final rawVal = body['backup'] ?? body['config'];
+      final val = rawVal is String ? rawVal : jsonEncode(rawVal);
+      if (val.trim().isNotEmpty) {
+        return LanPushPayload(
+          type: LanPushType.fullConfig,
+          value: val,
+          importMode: mode,
+          importCredentials: importCreds,
+          importUserData: importUserData,
+        );
+      }
     }
 
     // Convenience fallback keys for manual curl/script pushes.
@@ -553,7 +692,7 @@ class LanPushServer {
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1" />
-<title>CupO-X 局域网扫码推送配置</title>
+<title>Kineo 局域网扫码推送配置</title>
 <style>
   :root {
     --bg: #0A0B0E;
@@ -595,9 +734,57 @@ class LanPushServer {
   }
   .tabs {
     display: grid;
-    grid-template-columns: repeat(3, 1fr);
+    grid-template-columns: repeat(4, 1fr);
     gap: 8px;
     margin-bottom: 14px;
+  }
+  .check-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 12px;
+    margin: 10px 0 6px;
+  }
+  .check-item {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 12.5px;
+    color: var(--text);
+    cursor: pointer;
+    margin: 0;
+  }
+  .mode-row {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 8px;
+    margin-top: 10px;
+  }
+  .mode-btn {
+    padding: 9px 10px;
+    border-radius: 10px;
+    border: 1px solid var(--line);
+    background: var(--elev);
+    color: var(--muted);
+    font-size: 12.5px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+  .mode-btn.active {
+    border-color: var(--red);
+    color: #fff;
+    background: rgba(229, 9, 20, 0.22);
+  }
+  button.secondary {
+    width: 100%;
+    margin-top: 10px;
+    padding: 11px 16px;
+    border: 1px solid var(--line);
+    border-radius: 11px;
+    background: var(--elev);
+    color: var(--text);
+    font-size: 13.5px;
+    font-weight: 700;
+    cursor: pointer;
   }
   .tab {
     border: 1px solid var(--line);
@@ -709,14 +896,15 @@ class LanPushServer {
 <body>
 <div class="wrap">
   <div class="header">
-    <div class="brand">CupO-<span>X</span> 局域网推送</div>
+    <div class="brand">Kineo <span>局域网推送</span></div>
     <div class="badge">同 Wi-Fi 直连 · 零云端中转</div>
   </div>
 
   <div class="tabs">
-    <button class="tab active" onclick="switchTab('url', this)">订阅链接</button>
-    <button class="tab" onclick="switchTab('json', this)">粘贴 / 传 JSON</button>
-    <button class="tab" onclick="switchTab('auth', this)">网盘 / TMDB</button>
+    <button id="tab-url" class="tab active" onclick="switchTab('url', this)">订阅链接</button>
+    <button id="tab-json" class="tab" onclick="switchTab('json', this)">传 JSON</button>
+    <button id="tab-auth" class="tab" onclick="switchTab('auth', this)">网盘/TMDB</button>
+    <button id="tab-backup" class="tab" onclick="switchTab('backup', this)">整机备份</button>
   </div>
 
   <div class="card">
@@ -724,13 +912,13 @@ class LanPushServer {
       <h2>推送在线订阅 URL</h2>
       <p class="desc">支持 TVBox JSON 订阅链接、单站 CMS 或网盘目录站地址，推送后设备自动导入并刷新首页。</p>
       <label for="subUrl">订阅地址 (http / https)</label>
-      <input id="subUrl" type="text" placeholder="https://.../cupo_x_sources.json" autocomplete="off" />
+      <input id="subUrl" type="text" placeholder="https://.../kineo_sources.json" autocomplete="off" />
       <button class="primary" onclick="pushData('subscription_url', document.getElementById('subUrl').value, this)">一键推送订阅</button>
     </div>
 
     <div id="panel-json" class="panel">
       <h2>粘贴 JSON 或上传本地 .json 文件</h2>
-      <p class="desc">可直接选择手机里的 <code>cupo_x_sources.json</code> 文件，或直接粘贴整段 JSON / Base64 订阅内容。</p>
+      <p class="desc">可直接选择手机里的 <code>kineo_sources.json</code> 文件，或直接粘贴整段 JSON / Base64 订阅内容。</p>
       <div class="file-row">
         <label class="file-btn" style="margin:0;">
           选择本地 .json 文件
@@ -767,17 +955,113 @@ class LanPushServer {
       </div>
     </div>
 
+    <div id="panel-backup" class="panel">
+      <h2>整机配置一键备份与恢复</h2>
+      <p class="desc">可将当前设备的全部站源、直播源、PanSou、弹幕、去广告、主题、网盘 Cookie 及观影历史打包为 .json 下载保存，或一键恢复到此设备。</p>
+      <div class="mini-group">
+        <label style="margin-top:0;">导出当前设备配置</label>
+        <div class="check-row">
+          <label class="check-item"><input id="expCreds" type="checkbox" checked /> 包含网盘 Cookie / 密钥</label>
+          <label class="check-item"><input id="expUser" type="checkbox" checked /> 包含观影历史与收藏</label>
+        </div>
+        <button class="secondary" onclick="downloadBackup()">一键下载整机配置文件 (.json)</button>
+      </div>
+      <div class="mini-group">
+        <label style="margin-top:0;">恢复整机配置到此设备</label>
+        <div class="file-row">
+          <label class="file-btn" style="margin:0;">
+            选择配置备份 .json
+            <input id="backupFile" type="file" accept=".json,.txt,application/json,text/plain" style="display:none;" onchange="loadBackupFile(this)" />
+          </label>
+          <span id="backupFileName" class="file-name">未选择文件</span>
+        </div>
+        <textarea id="backupText" class="code" placeholder='{"format":"kineo_config_backup", ...}'></textarea>
+        <div class="mode-row">
+          <button id="modeMerge" class="mode-btn active" type="button" onclick="setBackupMode('merge')">合并导入（推荐）</button>
+          <button id="modeReplace" class="mode-btn" type="button" onclick="setBackupMode('replace')">覆盖导入（替换）</button>
+        </div>
+        <div class="check-row">
+          <label class="check-item"><input id="impCreds" type="checkbox" checked /> 导入网盘 Cookie / 密钥</label>
+          <label class="check-item"><input id="impUser" type="checkbox" checked /> 导入观影历史与收藏</label>
+        </div>
+        <button class="primary" onclick="pushBackup(this)">一键恢复配置到此设备</button>
+      </div>
+    </div>
+
     <div id="statusBox" class="status"></div>
   </div>
 </div>
 
 <script>
 let currentFileName = '';
+let currentBackupFileName = '';
+let backupMode = 'merge';
 function switchTab(id, btn) {
   document.querySelectorAll('.tab').forEach(b => b.classList.remove('active'));
   document.querySelectorAll('.panel').forEach(p => p.classList.remove('active'));
   btn.classList.add('active');
   document.getElementById('panel-' + id).classList.add('active');
+}
+function setBackupMode(mode) {
+  backupMode = mode;
+  document.getElementById('modeMerge').classList.toggle('active', mode === 'merge');
+  document.getElementById('modeReplace').classList.toggle('active', mode === 'replace');
+}
+function downloadBackup() {
+  const c = document.getElementById('expCreds').checked ? '1' : '0';
+  const u = document.getElementById('expUser').checked ? '1' : '0';
+  window.location.href = '/api/export?credentials=' + c + '&userdata=' + u;
+  showStatus(true, '已开始下载设备配置备份文件 (.json)');
+}
+function loadBackupFile(input) {
+  const file = input.files && input.files[0];
+  if (!file) return;
+  if (file.size > 8 * 1024 * 1024) {
+    showStatus(false, '配置文件超过 8 MB 上限');
+    return;
+  }
+  currentBackupFileName = file.name || '';
+  document.getElementById('backupFileName').textContent = currentBackupFileName;
+  const reader = new FileReader();
+  reader.onload = function(e) {
+    document.getElementById('backupText').value = String(e.target.result || '');
+    showStatus(true, '已读取备份文件「' + currentBackupFileName + '」，请点击下方按钮一键恢复');
+  };
+  reader.onerror = function() {
+    showStatus(false, '读取本地备份文件失败');
+  };
+  reader.readAsText(file, 'utf-8');
+}
+async function pushBackup(btn) {
+  const val = (document.getElementById('backupText').value || '').trim();
+  if (!val) {
+    showStatus(false, '请先选择配置备份文件或粘贴配置 JSON');
+    return;
+  }
+  const origText = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = '恢复中...';
+  try {
+    const res = await fetch('/api/push', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json; charset=utf-8' },
+      body: JSON.stringify({
+        type: 'full_config',
+        value: val,
+        fileName: currentBackupFileName,
+        mode: backupMode,
+        importCredentials: document.getElementById('impCreds').checked,
+        importUserData: document.getElementById('impUser').checked
+      })
+    });
+    const data = await res.json().catch(() => ({ ok: false, message: '设备返回了非 JSON 响应' }));
+    showStatus(Boolean(res.ok && data.ok), data.message || (res.ok ? '配置恢复成功' : '配置恢复失败'));
+  } catch (err) {
+    showStatus(false, '无法连接到设备：' + err);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = origText;
+  }
 }
 function showStatus(ok, msg) {
   const box = document.getElementById('statusBox');
@@ -787,8 +1071,8 @@ function showStatus(ok, msg) {
 function loadJsonFile(input) {
   const file = input.files && input.files[0];
   if (!file) return;
-  if (file.size > 2 * 1024 * 1024) {
-    showStatus(false, '文件超过 2 MB 上限，请精简后再上传');
+  if (file.size > 8 * 1024 * 1024) {
+    showStatus(false, '文件超过 8 MB 上限，请精简后再上传');
     return;
   }
   currentFileName = file.name || '';
@@ -827,6 +1111,11 @@ async function pushData(type, value, btn, fileName) {
     btn.textContent = origText;
   }
 }
+(function() {
+  const hash = (window.location.hash || '').replace('#', '').trim().toLowerCase();
+  const btn = hash ? document.getElementById('tab-' + hash) : null;
+  if (btn) switchTab(hash, btn);
+})();
 </script>
 </body>
 </html>

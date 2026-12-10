@@ -43,12 +43,12 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $releaseDir = 'build\windows\x64\runner\Release'
-          if (-not (Test-Path "$releaseDir\CupO-X.exe")) {
-            throw "Expected CupO-X.exe not found in $releaseDir"
+          if (-not (Test-Path "$releaseDir\Kineo.exe")) {
+            throw "Expected Kineo.exe not found in $releaseDir"
           }
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           $tag = $env:RELEASE_TAG
-          $zipPath = "dist\CupO-X-$tag-windows-x64.zip"
+          $zipPath = "dist\Kineo-$tag-windows-x64.zip"
           Compress-Archive -Path "$releaseDir\*" -DestinationPath $zipPath -Force
           Get-Item $zipPath | Format-List Name, Length
 
@@ -56,7 +56,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: windows-x64
-          path: dist/CupO-X-*-windows-x64.zip
+          path: dist/Kineo-*-windows-x64.zip
           if-no-files-found: error
 
   build-macos:
@@ -81,18 +81,18 @@ jobs:
       - name: Package macOS DMG with /Applications shortcut
         run: |
           set -euo pipefail
-          APP_PATH="build/macos/Build/Products/Release/CupO-X.app"
+          APP_PATH="build/macos/Build/Products/Release/Kineo.app"
           if [ ! -d "$APP_PATH" ]; then
             APP_PATH="$(find build/macos/Build/Products/Release -maxdepth 1 -name '*.app' -print -quit)"
           fi
           test -n "$APP_PATH" && test -d "$APP_PATH"
           rm -rf dmg_staging
           mkdir -p dist dmg_staging
-          ditto "$APP_PATH" "dmg_staging/CupO-X.app"
+          ditto "$APP_PATH" "dmg_staging/Kineo.app"
           ln -s /Applications "dmg_staging/Applications"
-          DMG_PATH="dist/CupO-X-${RELEASE_TAG}-macos-arm64.dmg"
+          DMG_PATH="dist/Kineo-${RELEASE_TAG}-macos-arm64.dmg"
           hdiutil create \
-            -volname "CupO-X ${RELEASE_TAG}" \
+            -volname "Kineo ${RELEASE_TAG}" \
             -srcfolder dmg_staging \
             -ov \
             -format UDZO \
@@ -104,7 +104,189 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: macos-arm64
-          path: dist/CupO-X-*-macos-arm64.dmg
+          path: dist/Kineo-*-macos-arm64.dmg
+          if-no-files-found: error
+
+  build-linux:
+    name: Build Linux (x64 tar.gz, DEB & AppImage)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            clang \
+            cmake \
+            ninja-build \
+            pkg-config \
+            desktop-file-utils \
+            libgtk-3-dev \
+            liblzma-dev \
+            libx11-dev \
+            libxi-dev \
+            libmpv-dev \
+            libepoxy-dev
+
+      - name: Setup Flutter (stable)
+        uses: subosito/flutter-action@v2
+        with:
+          channel: 'stable'
+          cache: true
+
+      - name: Install dependencies
+        run: flutter pub get
+
+      - name: Build Linux Release
+        run: flutter build linux --release
+
+      - name: Package portable Linux tarball
+        run: |
+          set -euo pipefail
+          BUNDLE_DIR="build/linux/x64/release/bundle"
+          test -x "${BUNDLE_DIR}/kineo"
+          STAGE_NAME="Kineo-${RELEASE_TAG}-linux-x64"
+          rm -rf linux_staging
+          mkdir -p dist "linux_staging/${STAGE_NAME}"
+          cp -a "${BUNDLE_DIR}/." "linux_staging/${STAGE_NAME}/"
+          TAR_PATH="dist/${STAGE_NAME}.tar.gz"
+          tar -czf "$TAR_PATH" -C linux_staging "$STAGE_NAME"
+          rm -rf linux_staging
+          ls -lh "$TAR_PATH"
+
+      - name: Package Linux DEB
+        run: |
+          set -euo pipefail
+          BUNDLE_DIR="build/linux/x64/release/bundle"
+          ICON_SRC="linux/runner/resources/app_icon.png"
+          test -x "${BUNDLE_DIR}/kineo"
+          test -f "$ICON_SRC"
+
+          DEB_VERSION="${RELEASE_TAG#v}"
+          DEB_VERSION="${DEB_VERSION#V}"
+          if ! [[ "$DEB_VERSION" =~ ^[0-9][A-Za-z0-9.+:~-]*$ ]]; then
+            DEB_VERSION="0.0.0~$(printf '%s' "$DEB_VERSION" | tr -c 'A-Za-z0-9.+:~-' '-')"
+            DEB_VERSION="${DEB_VERSION%-}"
+          fi
+
+          DEB_DIR="deb_staging"
+          rm -rf "$DEB_DIR"
+          mkdir -p dist \
+            "$DEB_DIR/DEBIAN" \
+            "$DEB_DIR/opt/kineo" \
+            "$DEB_DIR/usr/bin" \
+            "$DEB_DIR/usr/share/applications" \
+            "$DEB_DIR/usr/share/icons/hicolor/256x256/apps"
+
+          cp -a "${BUNDLE_DIR}/." "$DEB_DIR/opt/kineo/"
+          ln -s /opt/kineo/kineo "$DEB_DIR/usr/bin/kineo"
+          install -m 644 "$ICON_SRC" "$DEB_DIR/usr/share/icons/hicolor/256x256/apps/com.kineo.app.png"
+
+          cat <<'EOF' > "$DEB_DIR/usr/share/applications/com.kineo.app.desktop"
+          [Desktop Entry]
+          Type=Application
+          Version=1.0
+          Name=Kineo
+          Comment=Cross-platform native 4K cinema player
+          Exec=/usr/bin/kineo
+          Icon=com.kineo.app
+          Terminal=false
+          Categories=AudioVideo;Video;Player;
+          StartupWMClass=com.kineo.app
+          StartupNotify=true
+          EOF
+          desktop-file-validate "$DEB_DIR/usr/share/applications/com.kineo.app.desktop"
+
+          INSTALLED_SIZE="$(du -sk "$DEB_DIR/opt" "$DEB_DIR/usr" | awk '{s+=$1} END {print s}')"
+          cat <<EOF > "$DEB_DIR/DEBIAN/control"
+          Package: kineo
+          Version: ${DEB_VERSION}
+          Section: video
+          Priority: optional
+          Architecture: amd64
+          Installed-Size: ${INSTALLED_SIZE}
+          Depends: libgtk-3-0t64 | libgtk-3-0, libmpv2, libepoxy0, libx11-6, libxi6
+          Maintainer: Kineo <noreply@github.com>
+          Homepage: https://github.com/${GITHUB_REPOSITORY}
+          Description: Cross-platform native 4K cinema player
+           Kineo is a minimalist cross-platform cinema player powered by Flutter
+           and libmpv with hardware-accelerated 4K playback.
+          EOF
+          chmod 0755 "$DEB_DIR/DEBIAN"
+
+          DEB_PATH="dist/Kineo-${RELEASE_TAG}-linux-x64.deb"
+          dpkg-deb --root-owner-group --build "$DEB_DIR" "$DEB_PATH"
+          rm -rf "$DEB_DIR"
+          ls -lh "$DEB_PATH"
+
+      - name: Package Linux AppImage
+        run: |
+          set -euo pipefail
+          BUNDLE_DIR="build/linux/x64/release/bundle"
+          ICON_SRC="linux/runner/resources/app_icon.png"
+          test -x "${BUNDLE_DIR}/kineo"
+          test -f "$ICON_SRC"
+
+          APPDIR="appimage_staging/Kineo.AppDir"
+          rm -rf appimage_staging
+          mkdir -p dist \
+            "$APPDIR/usr/bin" \
+            "$APPDIR/usr/share/applications" \
+            "$APPDIR/usr/share/icons/hicolor/256x256/apps"
+
+          cp -a "${BUNDLE_DIR}/." "$APPDIR/usr/bin/"
+          install -m 644 "$ICON_SRC" "$APPDIR/com.kineo.app.png"
+          install -m 644 "$ICON_SRC" "$APPDIR/usr/share/icons/hicolor/256x256/apps/com.kineo.app.png"
+          ln -s com.kineo.app.png "$APPDIR/.DirIcon"
+
+          cat <<EOF > "$APPDIR/com.kineo.app.desktop"
+          [Desktop Entry]
+          Type=Application
+          Version=1.0
+          Name=Kineo
+          Comment=Cross-platform native 4K cinema player
+          Exec=kineo
+          Icon=com.kineo.app
+          Terminal=false
+          Categories=AudioVideo;Video;Player;
+          StartupWMClass=com.kineo.app
+          StartupNotify=true
+          X-AppImage-Version=${RELEASE_TAG}
+          EOF
+          desktop-file-validate "$APPDIR/com.kineo.app.desktop"
+          cp "$APPDIR/com.kineo.app.desktop" "$APPDIR/usr/share/applications/com.kineo.app.desktop"
+
+          cat <<'EOF' > "$APPDIR/AppRun"
+          #!/bin/sh
+          set -e
+          HERE="$(dirname "$(readlink -f "$0")")"
+          export LD_LIBRARY_PATH="${HERE}/usr/bin/lib${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
+          exec "${HERE}/usr/bin/kineo" "$@"
+          EOF
+          chmod +x "$APPDIR/AppRun"
+
+          APPIMAGETOOL="${RUNNER_TEMP}/appimagetool"
+          curl -fsSL --retry 3 --retry-delay 5 \
+            -o "$APPIMAGETOOL" \
+            "https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage"
+          chmod +x "$APPIMAGETOOL"
+
+          APPIMAGE_PATH="dist/Kineo-${RELEASE_TAG}-linux-x64.AppImage"
+          APPIMAGE_EXTRACT_AND_RUN=1 ARCH=x86_64 "$APPIMAGETOOL" --no-appstream "$APPDIR" "$APPIMAGE_PATH"
+          test -x "$APPIMAGE_PATH"
+          rm -rf appimage_staging
+          ls -lh "$APPIMAGE_PATH"
+
+      - name: Upload Linux artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-x64
+          path: |
+            dist/Kineo-*-linux-x64.tar.gz
+            dist/Kineo-*-linux-x64.deb
+            dist/Kineo-*-linux-x64.AppImage
           if-no-files-found: error
 
   build-ios:
@@ -136,7 +318,7 @@ jobs:
           ditto "$APP_PATH" "ipa_staging/Payload/Runner.app"
           find "ipa_staging/Payload/Runner.app" -name "embedded.mobileprovision" -delete
           rm -rf "ipa_staging/Payload/Runner.app/_CodeSignature"
-          IPA_PATH="dist/CupO-X-${RELEASE_TAG}-ios-unsigned.ipa"
+          IPA_PATH="dist/Kineo-${RELEASE_TAG}-ios-unsigned.ipa"
           (cd ipa_staging && zip -qry "../${IPA_PATH}" Payload)
           rm -rf ipa_staging
           ls -lh "$IPA_PATH"
@@ -145,7 +327,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: ios-unsigned
-          path: dist/CupO-X-*-ios-unsigned.ipa
+          path: dist/Kineo-*-ios-unsigned.ipa
           if-no-files-found: error
 
   build-android:
@@ -182,15 +364,15 @@ jobs:
           test -f "$ARM64_SRC"
           test -f "$ARMV7_SRC"
           mkdir -p dist
-          cp "$ARM64_SRC" "dist/CupO-X-${RELEASE_TAG}-android-arm64_v8a.apk"
-          cp "$ARMV7_SRC" "dist/CupO-X-${RELEASE_TAG}-android-armeabi_v7a.apk"
-          ls -lh dist/CupO-X-*-android-*.apk
+          cp "$ARM64_SRC" "dist/Kineo-${RELEASE_TAG}-android-arm64_v8a.apk"
+          cp "$ARMV7_SRC" "dist/Kineo-${RELEASE_TAG}-android-armeabi_v7a.apk"
+          ls -lh dist/Kineo-*-android-*.apk
 
       - name: Upload Android artifacts
         uses: actions/upload-artifact@v4
         with:
           name: android-apks
-          path: dist/CupO-X-*-android-*.apk
+          path: dist/Kineo-*-android-*.apk
           if-no-files-found: error
 
   publish-release:
@@ -198,6 +380,7 @@ jobs:
     needs:
       - build-windows
       - build-macos
+      - build-linux
       - build-ios
       - build-android
     if: startsWith(github.ref, 'refs/tags/v')
@@ -216,11 +399,14 @@ jobs:
           set -euo pipefail
           cd release-artifacts
           EXPECTED_FILES=(
-            "CupO-X-${RELEASE_TAG}-windows-x64.zip"
-            "CupO-X-${RELEASE_TAG}-macos-arm64.dmg"
-            "CupO-X-${RELEASE_TAG}-ios-unsigned.ipa"
-            "CupO-X-${RELEASE_TAG}-android-arm64_v8a.apk"
-            "CupO-X-${RELEASE_TAG}-android-armeabi_v7a.apk"
+            "Kineo-${RELEASE_TAG}-windows-x64.zip"
+            "Kineo-${RELEASE_TAG}-macos-arm64.dmg"
+            "Kineo-${RELEASE_TAG}-linux-x64.tar.gz"
+            "Kineo-${RELEASE_TAG}-linux-x64.deb"
+            "Kineo-${RELEASE_TAG}-linux-x64.AppImage"
+            "Kineo-${RELEASE_TAG}-ios-unsigned.ipa"
+            "Kineo-${RELEASE_TAG}-android-arm64_v8a.apk"
+            "Kineo-${RELEASE_TAG}-android-armeabi_v7a.apk"
           )
           for f in "${EXPECTED_FILES[@]}"; do
             test -f "$f" || { echo "Missing expected artifact: $f" >&2; exit 1; }
@@ -232,12 +418,15 @@ jobs:
       - name: Create or update GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          name: CupO-X ${{ github.ref_name }}
+          name: Kineo ${{ github.ref_name }}
           generate_release_notes: true
           files: |
-            release-artifacts/CupO-X-*-windows-x64.zip
-            release-artifacts/CupO-X-*-macos-arm64.dmg
-            release-artifacts/CupO-X-*-ios-unsigned.ipa
-            release-artifacts/CupO-X-*-android-arm64_v8a.apk
-            release-artifacts/CupO-X-*-android-armeabi_v7a.apk
+            release-artifacts/Kineo-*-windows-x64.zip
+            release-artifacts/Kineo-*-macos-arm64.dmg
+            release-artifacts/Kineo-*-linux-x64.tar.gz
+            release-artifacts/Kineo-*-linux-x64.deb
+            release-artifacts/Kineo-*-linux-x64.AppImage
+            release-artifacts/Kineo-*-ios-unsigned.ipa
+            release-artifacts/Kineo-*-android-arm64_v8a.apk
+            release-artifacts/Kineo-*-android-armeabi_v7a.apk
             release-artifacts/SHA256SUMS.txt

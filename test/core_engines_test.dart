@@ -5,33 +5,33 @@ import 'dart:typed_data';
 
 import 'package:flutter/services.dart';
 
-import 'package:cupo_x/core/cloud/baidu_drive.dart';
-import 'package:cupo_x/core/cloud/local_stream_proxy.dart';
-import 'package:cupo_x/core/cloud/pan_resolver.dart';
-import 'package:cupo_x/core/cloud/quark_drive.dart';
-import 'package:cupo_x/core/cloud/uc_drive.dart';
-import 'package:cupo_x/core/metadata/media_meta_service.dart';
-import 'package:cupo_x/core/models/media_meta.dart';
-import 'package:cupo_x/core/models/playback_models.dart';
-import 'package:cupo_x/core/models/site_config.dart';
-import 'package:cupo_x/core/models/vod_item.dart';
-import 'package:cupo_x/core/player/dovi_p5_shader.dart';
-import 'package:cupo_x/core/sources/cms_source_engine.dart';
-import 'package:cupo_x/core/sources/default_subscription_bootstrap.dart';
-import 'package:cupo_x/core/sources/douban_discovery_engine.dart';
-import 'package:cupo_x/core/sources/lan_push_server.dart';
-import 'package:cupo_x/core/sources/live_engine.dart';
-import 'package:cupo_x/core/sources/pan_site_engine.dart';
-import 'package:cupo_x/core/sources/pinyin_suggest_service.dart';
-import 'package:cupo_x/core/sources/source_manager.dart';
-import 'package:cupo_x/core/sources/subscription_loader.dart';
-import 'package:cupo_x/core/storage/storage_service.dart';
-import 'package:cupo_x/core/utils/darwin_bound_http.dart';
-import 'package:cupo_x/core/utils/doh_resolver.dart';
-import 'package:cupo_x/core/utils/http_client.dart' as cupo_http;
-import 'package:cupo_x/core/utils/json_comment_stripper.dart';
-import 'package:cupo_x/core/utils/poster_url_sanitizer.dart';
-import 'package:cupo_x/core/utils/title_cleaner.dart';
+import 'package:kineo/core/cloud/baidu_drive.dart';
+import 'package:kineo/core/cloud/local_stream_proxy.dart';
+import 'package:kineo/core/cloud/pan_resolver.dart';
+import 'package:kineo/core/cloud/quark_drive.dart';
+import 'package:kineo/core/cloud/uc_drive.dart';
+import 'package:kineo/core/metadata/media_meta_service.dart';
+import 'package:kineo/core/models/media_meta.dart';
+import 'package:kineo/core/models/playback_models.dart';
+import 'package:kineo/core/models/site_config.dart';
+import 'package:kineo/core/models/vod_item.dart';
+import 'package:kineo/core/player/dovi_p5_shader.dart';
+import 'package:kineo/core/sources/cms_source_engine.dart';
+import 'package:kineo/core/sources/default_subscription_bootstrap.dart';
+import 'package:kineo/core/sources/douban_discovery_engine.dart';
+import 'package:kineo/core/sources/lan_push_server.dart';
+import 'package:kineo/core/sources/live_engine.dart';
+import 'package:kineo/core/sources/pan_site_engine.dart';
+import 'package:kineo/core/sources/pinyin_suggest_service.dart';
+import 'package:kineo/core/sources/source_manager.dart';
+import 'package:kineo/core/sources/subscription_loader.dart';
+import 'package:kineo/core/storage/storage_service.dart';
+import 'package:kineo/core/utils/darwin_bound_http.dart';
+import 'package:kineo/core/utils/doh_resolver.dart';
+import 'package:kineo/core/utils/http_client.dart' as kineo_http;
+import 'package:kineo/core/utils/json_comment_stripper.dart';
+import 'package:kineo/core/utils/poster_url_sanitizer.dart';
+import 'package:kineo/core/utils/title_cleaner.dart';
 import 'package:dio/dio.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -127,7 +127,7 @@ void main() {
       final decodedDirect = JsonCommentStripper.decodeSubscriptionPayload(b64);
       expect((jsonDecode(decodedDirect) as Map)['sites'], hasLength(1));
 
-      final tvboxWrapped = 'cupo_header**$b64';
+      final tvboxWrapped = 'kineo_header**$b64';
       final decodedWrapped =
           JsonCommentStripper.decodeSubscriptionPayload(tvboxWrapped);
       expect((jsonDecode(decodedWrapped) as Map)['sites'], hasLength(1));
@@ -428,7 +428,7 @@ CCTV-1,https://live.example.net/c1_a.m3u8
 
     test('parses commented TVBox JSON, counts skipped .jar spiders, keeps native sites', () {
       const tvboxJson = '''
-// CupO-X test subscription
+// Kineo test subscription
 {
   /* Android JAR spiders should be filtered out safely */
   "sites": [
@@ -499,7 +499,7 @@ CCTV-1,https://live.example.net/c1_a.m3u8
   group('PanResolver, MediaMetaService, StorageService & SourceManager', () {
     test('detects Quark/UC links, sorts naturally, and throws clear auth error without cookie', () async {
       SharedPreferences.setMockInitialValues({});
-      final tempDir = Directory.systemTemp.createTempSync('cupox_test_');
+      final tempDir = Directory.systemTemp.createTempSync('kineo_test_');
       addTearDown(() => tempDir.deleteSync(recursive: true));
 
       final storage = StorageService(supportDirectory: tempDir);
@@ -594,7 +594,7 @@ CCTV-1,https://live.example.net/c1_a.m3u8
 
     test('StorageService persists watch history, meta cache, and SWR home snapshot', () async {
       SharedPreferences.setMockInitialValues({});
-      final tempDir = Directory.systemTemp.createTempSync('cupox_storage_');
+      final tempDir = Directory.systemTemp.createTempSync('kineo_storage_');
       addTearDown(() => tempDir.deleteSync(recursive: true));
 
       final storage = StorageService(supportDirectory: tempDir);
@@ -679,7 +679,7 @@ CCTV-1,https://live.example.net/c1_a.m3u8
 
     test('Regression: concurrent StorageService atomic writes never race or throw', () async {
       SharedPreferences.setMockInitialValues({});
-      final tempDir = Directory.systemTemp.createTempSync('cupox_concurrent_');
+      final tempDir = Directory.systemTemp.createTempSync('kineo_concurrent_');
       addTearDown(() => tempDir.deleteSync(recursive: true));
 
       final storage = StorageService(supportDirectory: tempDir);
@@ -792,7 +792,7 @@ CCTV-1,https://live.example.net/c1_a.m3u8
   group('DefaultSubscriptionBootstrap', () {
     test('loads offline Base64 fallback on empty DB and never overwrites user custom sites', () async {
       SharedPreferences.setMockInitialValues({});
-      final tempDir = Directory.systemTemp.createTempSync('cupox_boot_1_');
+      final tempDir = Directory.systemTemp.createTempSync('kineo_boot_1_');
       addTearDown(() => tempDir.deleteSync(recursive: true));
 
       final storage = StorageService(supportDirectory: tempDir);
@@ -868,7 +868,7 @@ CCTV-1,https://live.example.net/c1_a.m3u8
 
     test('remote silent refresh failure or empty result preserves existing local sites', () async {
       SharedPreferences.setMockInitialValues({});
-      final tempDir = Directory.systemTemp.createTempSync('cupox_boot_2_');
+      final tempDir = Directory.systemTemp.createTempSync('kineo_boot_2_');
       addTearDown(() => tempDir.deleteSync(recursive: true));
 
       final storage = StorageService(supportDirectory: tempDir);
@@ -988,7 +988,7 @@ CCTV-1,https://live.example.net/c1_a.m3u8
 
     test('upgrade merge injects new built-in sites on existing DB while preserving custom sites and activeSiteKey', () async {
       SharedPreferences.setMockInitialValues({});
-      final tempDir = Directory.systemTemp.createTempSync('cupox_boot_upgrade_');
+      final tempDir = Directory.systemTemp.createTempSync('kineo_boot_upgrade_');
       addTearDown(() => tempDir.deleteSync(recursive: true));
 
       final storage = StorageService(supportDirectory: tempDir);
@@ -1052,15 +1052,15 @@ CCTV-1,https://live.example.net/c1_a.m3u8
       expect(await bootstrap.applyOfflineFallbackIfNeeded(manager), isFalse);
     });
 
-    test('migrates legacy cupo_x_sources subscriptionUrl, enables wogg_4k, and preserves it on stale remote', () async {
+    test('migrates legacy kineo_sources subscriptionUrl, enables wogg_4k, and preserves it on stale remote', () async {
       SharedPreferences.setMockInitialValues({});
-      final tempDir = Directory.systemTemp.createTempSync('cupox_boot_legacy_');
+      final tempDir = Directory.systemTemp.createTempSync('kineo_boot_legacy_');
       addTearDown(() => tempDir.deleteSync(recursive: true));
 
       final storage = StorageService(supportDirectory: tempDir);
       await storage.init();
       await storage.setSubscriptionUrl(
-        'https://legacy-host.example.net/dl/9f4a7c2e8b1d6053a4e91c7b2d80f5e3/cupo_x_sources.json',
+        'https://legacy-host.example.net/dl/9f4a7c2e8b1d6053a4e91c7b2d80f5e3/kineo_sources.json',
       );
       final oldTwelve = List<SiteConfig>.generate(
         12,
@@ -1078,7 +1078,7 @@ CCTV-1,https://live.example.net/c1_a.m3u8
       await manager.init();
 
       const newSubUrl =
-          'https://cdn-proxy.example.org/https://gist.githubusercontent.com/kbykb/demo123/raw/cupo_x_sources_online.json';
+          'https://cdn-proxy.example.org/https://gist.githubusercontent.com/kineo/demo123/raw/kineo_sources_online.json';
       final newPayload = jsonEncode({
         'sites': [
           for (final s in oldTwelve)
@@ -1197,7 +1197,7 @@ CCTV-1,https://live.example.net/c1_a.m3u8
 
     test('SourceManager defaults to douban_discovery and excludes it from aggregate search', () async {
       SharedPreferences.setMockInitialValues({});
-      final tempDir = Directory.systemTemp.createTempSync('cupox_douban_mgr_');
+      final tempDir = Directory.systemTemp.createTempSync('kineo_douban_mgr_');
       addTearDown(() => tempDir.deleteSync(recursive: true));
 
       final storage = StorageService(supportDirectory: tempDir);
@@ -1256,7 +1256,7 @@ CCTV-1,https://live.example.net/c1_a.m3u8
             return;
           }
 
-          if (req.headers.value('x-cupo-test') == 'ok') {
+          if (req.headers.value('x-kineo-test') == 'ok') {
             sawCustomAuthHeader = true;
           }
           final cookieHeader = req.headers.value(HttpHeaders.cookieHeader) ?? '';
@@ -1330,7 +1330,7 @@ CCTV-1,https://live.example.net/c1_a.m3u8
           upstreamUrl: videoUrl,
           headers: const {
             'Cookie': 'init=1',
-            'X-CupO-Test': 'ok',
+            'X-Kineo-Test': 'ok',
           },
         );
         expect(proxyUri.host, '127.0.0.1');
@@ -1420,7 +1420,7 @@ CCTV-1,https://live.example.net/c1_a.m3u8
 
         // 6. PanResolver.prepareStreamForPlayback routes direct MKV via proxy and bypasses m3u8
         SharedPreferences.setMockInitialValues({});
-        final tempDir = Directory.systemTemp.createTempSync('cupox_proxy_');
+        final tempDir = Directory.systemTemp.createTempSync('kineo_proxy_');
         addTearDown(() => tempDir.deleteSync(recursive: true));
         final storage = StorageService(supportDirectory: tempDir);
         await storage.init();
@@ -1623,7 +1623,7 @@ CCTV-1,https://live.example.net/c1_a.m3u8
 
     test('serves Chinese web UI, imports pushed JSON, rejects bad JSON with 400, and closes port on stop', () async {
       SharedPreferences.setMockInitialValues({});
-      final tempDir = Directory.systemTemp.createTempSync('cupox_lan_push_');
+      final tempDir = Directory.systemTemp.createTempSync('kineo_lan_push_');
       addTearDown(() => tempDir.deleteSync(recursive: true));
 
       final storage = StorageService(supportDirectory: tempDir);
@@ -1654,7 +1654,7 @@ CCTV-1,https://live.example.net/c1_a.m3u8
       final getRes = await getReq.close();
       final html = await utf8.decodeStream(getRes);
       expect(getRes.statusCode, HttpStatus.ok);
-      expect(html, contains('CupO-'));
+      expect(html, contains('Kineo'));
       expect(html, contains('推送在线订阅 URL'));
       expect(html, contains('/api/push'));
 
@@ -1684,7 +1684,7 @@ CCTV-1,https://live.example.net/c1_a.m3u8
         jsonEncode({
           'type': 'subscription_json',
           'value': sampleConfig,
-          'fileName': 'cupo_x_sources.json',
+          'fileName': 'kineo_sources.json',
         }),
       );
       final postRes = await postReq.close();
@@ -2049,7 +2049,7 @@ CCTV-1,https://live.example.net/c1_a.m3u8
             InternetAddress(isHijacked ? '198.18.0.19' : '1.2.3.4'),
           ],
         );
-        final httpClient = cupo_http.HttpClient(dohResolver: resolver);
+        final httpClient = kineo_http.HttpClient(dohResolver: resolver);
         final engine = PanSiteEngine(httpClient: httpClient);
         const woggSite = SiteConfig(
           key: 'wogg_4k',
@@ -2348,6 +2348,23 @@ CCTV-1,https://live.example.net/c1_a.m3u8
         isTrue,
       );
 
+      // 2b. libmpv Profile 5 RPU metadata (`colormatrix=dolbyvision`) MUST enable
+      // even when libmpv simultaneously tags `primaries=bt.2020` and `gamma=pq`.
+      expect(
+        DoviP5Shader.shouldApplyCorrection(
+          const DoviDetectionInput(
+            fileName: 'Clandestine.Mission.2026.S01E01.2160p.60fps.HQ.WEB-DL.H265.10bit.DV.AAC.mp4',
+            qualityLabel: '自动 · 原画 (SVIP)',
+            colormatrix: 'dolbyvision',
+            colorlevels: 'full',
+            primaries: 'bt.2020',
+            gamma: 'pq',
+            pixelformat: 'p010',
+          ),
+        ),
+        isTrue,
+      );
+
       // 3. Guardrail: Never trigger on DVD
       expect(
         DoviP5Shader.shouldApplyCorrection(
@@ -2430,7 +2447,8 @@ CCTV-1,https://live.example.net/c1_a.m3u8
         expect(limited, contains('//!HOOK MAIN'));
         expect(limited, contains('//!BIND HOOKED'));
         expect(limited, contains('[$cm/limited]'));
-        expect(limited, contains('219.0'));
+        expect(limited, contains('(Y * 219.0 + 16.0) / 255.0'));
+        expect(limited, contains('Cb * 224.0 / 255.0'));
 
         final full = DoviP5Shader.buildHookShader(colormatrix: cm, colorlevels: 'full');
         expect(full, contains('[$cm/full]'));
@@ -2439,6 +2457,58 @@ CCTV-1,https://live.example.net/c1_a.m3u8
       expect(DoviP5Shader.buildHookShader(colormatrix: 'bt.709'), contains('0.212600'));
       expect(DoviP5Shader.buildHookShader(colormatrix: 'bt.601'), contains('0.299000'));
       expect(DoviP5Shader.buildHookShader(colormatrix: 'bt.2020-ncl'), contains('0.262700'));
+    });
+
+    test('builds libplacebo vf specs and routes RPU vs custom shader cleanly', () {
+      // RPU-tagged Profile 5, pending params, and HDR10/HLG must NOT attach custom P5 shader
+      expect(
+        DoviP5Shader.shouldUseCustomShaderInLibplacebo(
+          colormatrix: 'dolbyvision',
+          primaries: 'bt.2020',
+          gamma: 'pq',
+        ),
+        isFalse,
+      );
+      expect(
+        DoviP5Shader.shouldUseCustomShaderInLibplacebo(colormatrix: null),
+        isFalse,
+      );
+      expect(
+        DoviP5Shader.shouldUseCustomShaderInLibplacebo(
+          colormatrix: 'bt.2020-ncl',
+          primaries: 'bt.2020',
+          gamma: 'pq',
+        ),
+        isFalse,
+      );
+      // Stripped Profile 5 (bt.709 / bt.1886, no RPU, no HDR VUI) uses custom shader hook
+      expect(
+        DoviP5Shader.shouldUseCustomShaderInLibplacebo(
+          colormatrix: 'bt.709',
+          primaries: 'bt.709',
+          gamma: 'bt.1886',
+        ),
+        isTrue,
+      );
+
+      final rpuSpec = DoviP5Shader.buildLibplaceboVfSpec(
+        shaderCacheDir: '/tmp/kineo_libplacebo_cache',
+      );
+      expect(rpuSpec, startsWith('@kineo_dovi:lavfi=[libplacebo='));
+      expect(rpuSpec, contains('apply_dolbyvision=true'));
+      expect(rpuSpec, contains('tonemapping=bt.2390'));
+      expect(rpuSpec, contains('colorspace=bt709'));
+      expect(rpuSpec, contains('format=yuv420p'));
+      expect(rpuSpec, contains('shader_cache=/tmp/kineo_libplacebo_cache'));
+      expect(rpuSpec, isNot(contains('custom_shader_path=')));
+
+      final customSpec = DoviP5Shader.buildLibplaceboVfSpec(
+        customShaderPath: r'C:\Temp\kineo_dovi.glsl',
+      );
+      expect(
+        customSpec,
+        contains(r'custom_shader_path=C\:\\Temp\\kineo_dovi.glsl'),
+      );
     });
 
     test('detects net container mp4/mkv, parses /stream.mp4?token=, and routes Apple native EDR vs GPU shader cleanly', () {
@@ -2615,7 +2685,7 @@ CCTV-1,https://live.example.net/c1_a.m3u8
         lookupHost: (_) async => [InternetAddress('43.174.241.53')],
       );
       final engine = PanSiteEngine(
-        httpClient: cupo_http.HttpClient(dohResolver: resolver),
+        httpClient: kineo_http.HttpClient(dohResolver: resolver),
       );
       const wogg = SiteConfig(
         key: 'wogg_4k',
@@ -2636,10 +2706,10 @@ CCTV-1,https://live.example.net/c1_a.m3u8
     test('SourceManager.aggregateSearch runs CMS sites concurrently even when pan sites are slow', () async {
       TestWidgetsFlutterBinding.ensureInitialized();
       final prefs = <String, Object>{
-        'cupox.quark_cookie': 'user=bound',
+        'kineo.quark_cookie': 'user=bound',
       };
       SharedPreferences.setMockInitialValues(prefs);
-      final tmpDir = await Directory.systemTemp.createTemp('cupox_agg_test_');
+      final tmpDir = await Directory.systemTemp.createTemp('kineo_agg_test_');
       TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
           .setMockMethodCallHandler(
         const MethodChannel('plugins.flutter.io/path_provider'),
@@ -2676,7 +2746,7 @@ CCTV-1,https://live.example.net/c1_a.m3u8
       );
       final sm = SourceManager(
         storage: storage,
-        httpClient: cupo_http.HttpClient(dio: directDio, dohResolver: resolver),
+        httpClient: kineo_http.HttpClient(dio: directDio, dohResolver: resolver),
         panResolver: PanResolver(storage: storage),
       );
       final sites = [
@@ -2827,7 +2897,7 @@ CCTV-1,https://live.example.net/c1_a.m3u8
         lookupHost: (_) async => [InternetAddress('1.2.3.4')],
       );
       final engine = PanSiteEngine(
-        httpClient: cupo_http.HttpClient(dio: dio, dohResolver: resolver),
+        httpClient: kineo_http.HttpClient(dio: dio, dohResolver: resolver),
       );
       const site = SiteConfig(
         key: 'wogg_4k',
@@ -2876,7 +2946,7 @@ CCTV-1,https://live.example.net/c1_a.m3u8
             },
           );
         });
-      final cms = CmsSourceEngine(httpClient: cupo_http.HttpClient(dio: cmsDio));
+      final cms = CmsSourceEngine(httpClient: kineo_http.HttpClient(dio: cmsDio));
       const cmsSite = SiteConfig(
         key: 'cms_demo',
         name: 'CMS',
@@ -2945,7 +3015,7 @@ CCTV-1,https://live.example.net/c1_a.m3u8
         });
 
       final engine = DoubanDiscoveryEngine(
-        httpClient: cupo_http.HttpClient(dio: recDio),
+        httpClient: kineo_http.HttpClient(dio: recDio),
       );
       final recResults = await engine.fetchCategory(
         'movie_hot_gaia',
@@ -3020,7 +3090,7 @@ CCTV-1,https://live.example.net/c1_a.m3u8
         });
 
       final fallbackEngine = DoubanDiscoveryEngine(
-        httpClient: cupo_http.HttpClient(dio: poolDio),
+        httpClient: kineo_http.HttpClient(dio: poolDio),
       );
       final poolResults = await fallbackEngine.fetchCategory(
         'tv_global_best_weekly',
@@ -3096,7 +3166,7 @@ CCTV-1,https://live.example.net/c1_a.m3u8
         });
 
       final engine = DoubanDiscoveryEngine(
-        httpClient: cupo_http.HttpClient(dio: dio),
+        httpClient: kineo_http.HttpClient(dio: dio),
       );
       final allResults = await engine.fetchCategory(
         'movie_hot_gaia',
@@ -3235,12 +3305,12 @@ CCTV-1,https://live.example.net/c1_a.m3u8
           (
             type: 'M3U8_AUTO_1080',
             label: '1080P(免限速)',
-            url: 'https://pan.baidu.com/api/streaming?path=/CupO_Temp/m.mkv&type=M3U8_AUTO_1080',
+            url: 'https://pan.baidu.com/api/streaming?path=/Kineo_Temp/m.mkv&type=M3U8_AUTO_1080',
           ),
           (
             type: 'M3U8_AUTO_720',
             label: '720P',
-            url: 'https://pan.baidu.com/api/streaming?path=/CupO_Temp/m.mkv&type=M3U8_AUTO_720',
+            url: 'https://pan.baidu.com/api/streaming?path=/Kineo_Temp/m.mkv&type=M3U8_AUTO_720',
           ),
         ];
 
@@ -3285,7 +3355,7 @@ CCTV-1,https://live.example.net/c1_a.m3u8
         await HttpOverrides.runWithHttpOverrides(() async {
           const expectedCookie = 'BDUSS=hls_cookie_val; STOKEN=hls_stoken';
           const expectedReferer = 'https://pan.baidu.com/disk/home';
-          const expectedUa = 'CupO-Test-Agent/1.0';
+          const expectedUa = 'Kineo-Test-Agent/1.0';
           final tsPayload = Uint8List.fromList(List.generate(376, (i) => i % 251));
 
           final upstream = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
@@ -3346,7 +3416,7 @@ https://cdn.example.invalid/ad/preroll.ts
           final proxy = LocalStreamProxy();
           addTearDown(() => proxy.dispose());
           final upstreamStreamingUrl =
-              'http://127.0.0.1:${upstream.port}/api/streaming?path=%2FCupO_Temp%2Fa.mkv&type=M3U8_AUTO_1080';
+              'http://127.0.0.1:${upstream.port}/api/streaming?path=%2FKineo_Temp%2Fa.mkv&type=M3U8_AUTO_1080';
 
           expect(LocalStreamProxy.isPlaylistUrl(upstreamStreamingUrl), isTrue);
 
@@ -3363,7 +3433,7 @@ https://cdn.example.invalid/ad/preroll.ts
 
           // Also verify PanResolver.prepareStreamForPlayback routes Baidu HLS through proxy.
           SharedPreferences.setMockInitialValues({});
-          final tempDir = Directory.systemTemp.createTempSync('cupox_bd_proxy_');
+          final tempDir = Directory.systemTemp.createTempSync('kineo_bd_proxy_');
           addTearDown(() => tempDir.deleteSync(recursive: true));
           final storage = StorageService(supportDirectory: tempDir);
           await storage.init();
@@ -3488,7 +3558,7 @@ https://cdn.example.invalid/ad/preroll.ts
             }
             if (u.contains('api/list')) {
               final dir = options.uri.queryParameters['dir'] ?? '';
-              if (dir == '/CupO_Temp') {
+              if (dir == '/Kineo_Temp') {
                 return ResponseBody.fromString(
                   jsonEncode({
                     'errno': 0,
@@ -3497,7 +3567,7 @@ https://cdn.example.invalid/ad/preroll.ts
                         {
                           'fs_id': 900 + i,
                           'server_filename': 'old_$i',
-                          'path': '/CupO_Temp/old_$i',
+                          'path': '/Kineo_Temp/old_$i',
                           'isdir': 1,
                         },
                     ],
@@ -3512,7 +3582,7 @@ https://cdn.example.invalid/ad/preroll.ts
                     {
                       'fs_id': 556677,
                       'server_filename': '第01集.mkv',
-                      'path': '/CupO_Temp/第01集/第01集.mkv',
+                      'path': '/Kineo_Temp/第01集/第01集.mkv',
                       'size': 2147483648,
                       'isdir': 0,
                     },
@@ -3561,7 +3631,7 @@ https://cdn.example.invalid/ad/preroll.ts
             return ResponseBody.fromString(jsonEncode({'errno': 0}), 200);
           });
 
-        final engine = BaiduDriveEngine(httpClient: cupo_http.HttpClient(dio: dio));
+        final engine = BaiduDriveEngine(httpClient: kineo_http.HttpClient(dio: dio));
         final qr = await engine.createQrLoginSession();
         expect(qr.sign, 'bd_sign_001');
         expect(qr.qrImageUrl, 'https://passport.baidu.com/v2/api/qrcode?sign=bd_sign_001');
@@ -3595,7 +3665,7 @@ https://cdn.example.invalid/ad/preroll.ts
 
         // Storage persistence + LanPushServer baiduCookie sync
         SharedPreferences.setMockInitialValues({});
-        final tempDir = Directory.systemTemp.createTempSync('cupox_bd_lan_');
+        final tempDir = Directory.systemTemp.createTempSync('kineo_bd_lan_');
         addTearDown(() => tempDir.deleteSync(recursive: true));
         final storage = StorageService(supportDirectory: tempDir);
         await storage.init();
@@ -3640,11 +3710,11 @@ https://cdn.example.invalid/ad/preroll.ts
         //    - /share/list root succeeds ONLY when BDCLND is NOT double-encoded!
         //    - Subdir /share/list receives shareid + uk + sekey + shorturl
         //    - First gettemplatevariable returns -6 (passport STOKEN) -> auto-refreshes via auth -> /disk/home sets pan STOKEN -> retry succeeds!
-        //    - /CupO_Temp creation succeeds & verified; subfolder creation fails (-7) -> falls back safely to /CupO_Temp
-        //    - /share/transfer receives sekey + bdstoken + BDCLND + refreshed STOKEN + dest=/CupO_Temp
+        //    - /Kineo_Temp creation succeeds & verified; subfolder creation fails (-7) -> falls back safely to /Kineo_Temp
+        //    - /share/transfer receives sekey + bdstoken + BDCLND + refreshed STOKEN + dest=/Kineo_Temp
         //    - pcs locatedownload returns SVIP baidupcs direct link!
         var panStokenRefreshed = false;
-        var cupoTempCreated = false;
+        var kineoTempCreated = false;
         var subdirAttempted = false;
         String? savedUpdatedCookie;
         String? capturedTransferSekey;
@@ -3758,20 +3828,20 @@ https://cdn.example.invalid/ad/preroll.ts
             }
             if (u.contains('pan.baidu.com/api/list')) {
               final dir = options.uri.queryParameters['dir'] ?? '';
-              if (dir == '/CupO_Temp') {
-                if (!cupoTempCreated) {
+              if (dir == '/Kineo_Temp') {
+                if (!kineoTempCreated) {
                   return ResponseBody.fromString(jsonEncode({'errno': -9}), 200);
                 }
                 return ResponseBody.fromString(
                   jsonEncode({
                     'errno': 0,
-                    'list': capturedTransferPath == '/CupO_Temp'
+                    'list': capturedTransferPath == '/Kineo_Temp'
                         ? [
                             {
                               'fs_id': 555666,
                               'isdir': 0,
                               'server_filename': 'Movie.2026.2160p.mkv',
-                              'path': '/CupO_Temp/Movie.2026.2160p.mkv',
+                              'path': '/Kineo_Temp/Movie.2026.2160p.mkv',
                             },
                           ]
                         : [],
@@ -3784,8 +3854,8 @@ https://cdn.example.invalid/ad/preroll.ts
             if (u.contains('pan.baidu.com/api/create')) {
               final data = options.data as Map?;
               final createPath = (data?['path'] ?? '').toString();
-              if (createPath == '/CupO_Temp') {
-                cupoTempCreated = true;
+              if (createPath == '/Kineo_Temp') {
+                kineoTempCreated = true;
                 return ResponseBody.fromString(jsonEncode({'errno': 0}), 200);
               }
               subdirAttempted = true;
@@ -3816,7 +3886,7 @@ https://cdn.example.invalid/ad/preroll.ts
             return ResponseBody.fromString(jsonEncode({'errno': 0}), 200);
           });
 
-        final engine = BaiduDriveEngine(httpClient: cupo_http.HttpClient(dio: dio));
+        final engine = BaiduDriveEngine(httpClient: kineo_http.HttpClient(dio: dio));
         final listed = await engine.listShareVideos(
           '1WarmSurl',
           passcode: '8888',
@@ -3842,9 +3912,9 @@ https://cdn.example.invalid/ad/preroll.ts
 
         expect(panStokenRefreshed, isTrue);
         expect(savedUpdatedCookie, contains('STOKEN=PAN_SCOPED_STOKEN_OK'));
-        expect(cupoTempCreated, isTrue);
+        expect(kineoTempCreated, isTrue);
         expect(subdirAttempted, isTrue);
-        expect(capturedTransferPath, '/CupO_Temp');
+        expect(capturedTransferPath, '/Kineo_Temp');
         expect(capturedTransferSekey, '6S8KZRb+gZc/xU=');
         expect(capturedTransferCookie, contains('BDCLND=$rawEncodedRandsk'));
         expect(capturedTransferCookie, contains('STOKEN=PAN_SCOPED_STOKEN_OK'));
@@ -3866,7 +3936,7 @@ https://cdn.example.invalid/ad/preroll.ts
             }
             return ResponseBody.fromString(jsonEncode({'errno': 0}), 200);
           });
-        final failEngine = BaiduDriveEngine(httpClient: cupo_http.HttpClient(dio: failDio));
+        final failEngine = BaiduDriveEngine(httpClient: kineo_http.HttpClient(dio: failDio));
         expect(
           () => failEngine.listShareVideos('1DeadSurl'),
           throwsA(
@@ -4154,7 +4224,7 @@ https://cdn.example.invalid/ad/preroll.ts
           });
 
         SharedPreferences.setMockInitialValues({});
-        final tempDir = Directory.systemTemp.createTempSync('cupox_bd_9019_');
+        final tempDir = Directory.systemTemp.createTempSync('kineo_bd_9019_');
         addTearDown(() => tempDir.deleteSync(recursive: true));
         final storage = StorageService(supportDirectory: tempDir);
         await storage.init();
@@ -4162,7 +4232,7 @@ https://cdn.example.invalid/ad/preroll.ts
 
         final resolver = PanResolver(
           storage: storage,
-          baiduDrive: BaiduDriveEngine(httpClient: cupo_http.HttpClient(dio: dio)),
+          baiduDrive: BaiduDriveEngine(httpClient: kineo_http.HttpClient(dio: dio)),
         );
         final expanded = await resolver.expandShareEpisodes(
           const PlayEpisode(
@@ -4200,7 +4270,7 @@ https://cdn.example.invalid/ad/preroll.ts
             return ResponseBody.fromString(jsonEncode({'errno': 0}), 200);
           });
         final cancelledEngine =
-            BaiduDriveEngine(httpClient: cupo_http.HttpClient(dio: cancelledDio));
+            BaiduDriveEngine(httpClient: kineo_http.HttpClient(dio: cancelledDio));
         expect(
           () => cancelledEngine.listShareVideos('1Cancelled21'),
           throwsA(
@@ -4419,7 +4489,7 @@ https://cdn.example.invalid/ad/preroll.ts
           enableDarwinBoundIf: false,
         );
         final engine = PanSiteEngine(
-          httpClient: cupo_http.HttpClient(dio: deadDio, dohResolver: doh),
+          httpClient: kineo_http.HttpClient(dio: deadDio, dohResolver: doh),
         );
         const deadSite = SiteConfig(
           key: 'ouge_4k',
@@ -4634,7 +4704,7 @@ https://cdn.example.invalid/ad/preroll.ts
           lookupHost: (_) async => [InternetAddress('198.18.0.88')],
           enableDarwinBoundIf: false,
         );
-        final client = cupo_http.HttpClient(
+        final client = kineo_http.HttpClient(
           dio: primaryFailDio,
           dohResolver: resolver,
         );
@@ -4655,7 +4725,7 @@ https://cdn.example.invalid/ad/preroll.ts
   });
 }
 
-class _FakeSuggestHttpClient extends cupo_http.HttpClient {
+class _FakeSuggestHttpClient extends kineo_http.HttpClient {
   _FakeSuggestHttpClient({
     this.iqiyiResponse,
     this.biliResponse,

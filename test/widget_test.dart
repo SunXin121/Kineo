@@ -1,32 +1,32 @@
 import 'dart:io';
 import 'dart:ui' as ui;
 
-import 'package:cupo_x/core/cloud/baidu_drive.dart';
-import 'package:cupo_x/core/cloud/pan_resolver.dart';
-import 'package:cupo_x/core/cloud/quark_drive.dart';
-import 'package:cupo_x/core/metadata/media_meta_service.dart';
-import 'package:cupo_x/core/models/media_meta.dart';
-import 'package:cupo_x/core/models/playback_models.dart';
-import 'package:cupo_x/core/models/site_config.dart';
-import 'package:cupo_x/core/models/vod_item.dart';
-import 'package:cupo_x/core/sources/cms_source_engine.dart';
-import 'package:cupo_x/core/sources/douban_discovery_engine.dart';
-import 'package:cupo_x/core/sources/pan_site_engine.dart';
-import 'package:cupo_x/core/sources/pinyin_suggest_service.dart';
-import 'package:cupo_x/core/sources/source_manager.dart';
-import 'package:cupo_x/core/storage/storage_service.dart';
-import 'package:cupo_x/core/utils/http_client.dart';
-import 'package:cupo_x/core/utils/title_cleaner.dart';
-import 'package:cupo_x/main.dart';
-import 'package:cupo_x/ui/pages/browse_page.dart';
-import 'package:cupo_x/ui/pages/detail_page.dart';
-import 'package:cupo_x/ui/pages/home_page.dart';
-import 'package:cupo_x/ui/pages/search_page.dart';
-import 'package:cupo_x/ui/pages/settings_page.dart';
-import 'package:cupo_x/ui/shell/cupo_shell.dart';
-import 'package:cupo_x/ui/theme/cupo_theme.dart';
-import 'package:cupo_x/ui/widgets/poster_card.dart';
-import 'package:cupo_x/ui/widgets/tv_focusable.dart';
+import 'package:kineo/core/cloud/baidu_drive.dart';
+import 'package:kineo/core/cloud/pan_resolver.dart';
+import 'package:kineo/core/cloud/quark_drive.dart';
+import 'package:kineo/core/metadata/media_meta_service.dart';
+import 'package:kineo/core/models/media_meta.dart';
+import 'package:kineo/core/models/playback_models.dart';
+import 'package:kineo/core/models/site_config.dart';
+import 'package:kineo/core/models/vod_item.dart';
+import 'package:kineo/core/sources/cms_source_engine.dart';
+import 'package:kineo/core/sources/douban_discovery_engine.dart';
+import 'package:kineo/core/sources/pan_site_engine.dart';
+import 'package:kineo/core/sources/pinyin_suggest_service.dart';
+import 'package:kineo/core/sources/source_manager.dart';
+import 'package:kineo/core/storage/storage_service.dart';
+import 'package:kineo/core/utils/http_client.dart';
+import 'package:kineo/core/utils/title_cleaner.dart';
+import 'package:kineo/main.dart';
+import 'package:kineo/ui/pages/browse_page.dart';
+import 'package:kineo/ui/pages/detail_page.dart';
+import 'package:kineo/ui/pages/home_page.dart';
+import 'package:kineo/ui/pages/search_page.dart';
+import 'package:kineo/ui/pages/settings_page.dart';
+import 'package:kineo/ui/shell/kineo_shell.dart';
+import 'package:kineo/ui/theme/kineo_theme.dart';
+import 'package:kineo/ui/widgets/poster_card.dart';
+import 'package:kineo/ui/widgets/tv_focusable.dart';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -65,7 +65,7 @@ class _OfflineDoubanEngine extends DoubanDiscoveryEngine {
 Future<({Directory tempDir, StorageService storage, SourceManager manager})>
     _createSeededTvEnv(WidgetTester tester) async {
   SharedPreferences.setMockInitialValues({});
-  final tempDir = Directory.systemTemp.createTempSync('cupox_tv_test_');
+  final tempDir = Directory.systemTemp.createTempSync('kineo_tv_test_');
 
   final result = await tester.runAsync(() async {
     final storage = StorageService(supportDirectory: tempDir);
@@ -120,16 +120,16 @@ Future<({Directory tempDir, StorageService storage, SourceManager manager})>
 }
 
 double _railWidth(WidgetTester tester) {
-  final railFinder = find.byKey(const ValueKey('cupo_wide_rail'));
+  final railFinder = find.byKey(const ValueKey('kineo_wide_rail'));
   expect(railFinder, findsOneWidget);
   return tester.getSize(railFinder).width;
 }
 
 void main() {
-  testWidgets('CupoXApp renders adaptive shell, onboarding, and settings tab',
+  testWidgets('KineoApp renders adaptive shell, onboarding, and settings tab',
       (WidgetTester tester) async {
     SharedPreferences.setMockInitialValues({});
-    final tempDir = Directory.systemTemp.createTempSync('cupox_widget_test_');
+    final tempDir = Directory.systemTemp.createTempSync('kineo_widget_test_');
     addTearDown(() => tempDir.deleteSync(recursive: true));
 
     final storage = StorageService(supportDirectory: tempDir);
@@ -143,11 +143,11 @@ void main() {
     addTearDown(tester.view.resetPhysicalSize);
     addTearDown(tester.view.resetDevicePixelRatio);
 
-    await tester.pumpWidget(CupoXApp(sourceManager: manager));
+    await tester.pumpWidget(KineoApp(sourceManager: manager));
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 300));
 
-    expect(find.text('欢迎来到 CupO-X 私人影院'), findsOneWidget);
+    expect(find.text('欢迎来到 Kineo 私人影院'), findsOneWidget);
     expect(find.text('导入订阅'), findsOneWidget);
     expect(find.text('绑定夸克 4K'), findsOneWidget);
 
@@ -160,13 +160,13 @@ void main() {
     expect(find.text('TV / 快捷操作'), findsOneWidget);
     expect(find.text('站源与订阅'), findsOneWidget);
     expect(find.text('网盘绑定 (夸克 / UC / 百度)'), findsOneWidget);
-    expect(find.text('CupO-X v1.0.17 · 跨平台原生 4K 影院'), findsOneWidget);
+    expect(find.text('Kineo v1.0.18 · 跨平台原生 4K 影院'), findsOneWidget);
   });
 
-  testWidgets('CupoXApp renders mobile bottom bar on narrow screen',
+  testWidgets('KineoApp renders mobile bottom bar on narrow screen',
       (WidgetTester tester) async {
     SharedPreferences.setMockInitialValues({});
-    final tempDir = Directory.systemTemp.createTempSync('cupox_mobile_test_');
+    final tempDir = Directory.systemTemp.createTempSync('kineo_mobile_test_');
     addTearDown(() => tempDir.deleteSync(recursive: true));
 
     final storage = StorageService(supportDirectory: tempDir);
@@ -179,7 +179,7 @@ void main() {
     addTearDown(tester.view.resetPhysicalSize);
     addTearDown(tester.view.resetDevicePixelRatio);
 
-    await tester.pumpWidget(CupoXApp(sourceManager: manager));
+    await tester.pumpWidget(KineoApp(sourceManager: manager));
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 300));
 
@@ -235,10 +235,10 @@ void main() {
     expect(find.text('默认画面比例'), findsOneWidget);
   });
 
-  testWidgets('CupoShell desktop rail expands smoothly with zero overflow',
+  testWidgets('KineoShell desktop rail expands smoothly with zero overflow',
       (WidgetTester tester) async {
     SharedPreferences.setMockInitialValues({});
-    final tempDir = Directory.systemTemp.createTempSync('cupox_rail_test_');
+    final tempDir = Directory.systemTemp.createTempSync('kineo_rail_test_');
     addTearDown(() => tempDir.deleteSync(recursive: true));
 
     final storage = StorageService(supportDirectory: tempDir);
@@ -251,7 +251,7 @@ void main() {
     addTearDown(tester.view.resetPhysicalSize);
     addTearDown(tester.view.resetDevicePixelRatio);
 
-    await tester.pumpWidget(CupoXApp(sourceManager: manager));
+    await tester.pumpWidget(KineoApp(sourceManager: manager));
     await tester.pump();
 
     final gesture = await tester.createGesture(kind: PointerDeviceKind.mouse);
@@ -279,7 +279,7 @@ void main() {
     addTearDown(tester.view.resetPhysicalSize);
     addTearDown(tester.view.resetDevicePixelRatio);
 
-    await tester.pumpWidget(CupoXApp(sourceManager: env.manager));
+    await tester.pumpWidget(KineoApp(sourceManager: env.manager));
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 300));
 
@@ -316,7 +316,7 @@ void main() {
     addTearDown(tester.view.resetPhysicalSize);
     addTearDown(tester.view.resetDevicePixelRatio);
 
-    await tester.pumpWidget(CupoXApp(sourceManager: env.manager));
+    await tester.pumpWidget(KineoApp(sourceManager: env.manager));
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 300));
 
@@ -347,14 +347,14 @@ void main() {
     expect(_railWidth(tester), closeTo(72.0, 1.0));
 
     // Verify BrowsePage category pills auto-switch on D-Pad right after 280ms.
-    final moviePill = tester.widget<CupoFocusPill>(
+    final moviePill = tester.widget<KineoFocusPill>(
       find.byKey(const ValueKey('browse_cat_movie')),
     );
     expect(moviePill.selected, isTrue);
 
     await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
     await tester.pump(const Duration(milliseconds: 320));
-    final tvPill = tester.widget<CupoFocusPill>(
+    final tvPill = tester.widget<KineoFocusPill>(
       find.byKey(const ValueKey('browse_cat_tv')),
     );
     expect(tvPill.selected, isTrue);
@@ -364,7 +364,7 @@ void main() {
     // arrowLeft returns to 热播电影 WITHOUT accidentally popping the left rail.
     await tester.sendKeyEvent(LogicalKeyboardKey.arrowLeft);
     await tester.pump(const Duration(milliseconds: 320));
-    final moviePillAgain = tester.widget<CupoFocusPill>(
+    final moviePillAgain = tester.widget<KineoFocusPill>(
       find.byKey(const ValueKey('browse_cat_movie')),
     );
     expect(moviePillAgain.selected, isTrue);
@@ -382,7 +382,7 @@ void main() {
     addTearDown(tester.view.resetPhysicalSize);
     addTearDown(tester.view.resetDevicePixelRatio);
 
-    await tester.pumpWidget(CupoXApp(sourceManager: env.manager));
+    await tester.pumpWidget(KineoApp(sourceManager: env.manager));
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 300));
 
@@ -482,7 +482,7 @@ void main() {
     await tester.binding.handlePopRoute();
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 150));
-    expect(find.text('再按一次返回键退出 CupO-X'), findsOneWidget);
+    expect(find.text('再按一次返回键退出 Kineo'), findsOneWidget);
     expect(_railWidth(tester), closeTo(72.0, 1.0));
   });
 
@@ -497,7 +497,7 @@ void main() {
     addTearDown(tester.view.resetPhysicalSize);
     addTearDown(tester.view.resetDevicePixelRatio);
 
-    await tester.pumpWidget(CupoXApp(sourceManager: env.manager));
+    await tester.pumpWidget(KineoApp(sourceManager: env.manager));
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 250));
 
@@ -566,8 +566,8 @@ void main() {
           padding: EdgeInsets.only(left: 59, right: 59, top: 20, bottom: 21),
         ),
         child: MaterialApp(
-          theme: CupoTheme.build(),
-          home: CupoShell(sourceManager: env.manager),
+          theme: KineoTheme.build(),
+          home: KineoShell(sourceManager: env.manager),
         ),
       ),
     );
@@ -577,10 +577,10 @@ void main() {
     // Rail total width must be 72 (net icon column) + 59 (left SafeArea) = 131.
     expect(_railWidth(tester), closeTo(131.0, 1.0));
 
-    final railFinder = find.byKey(const ValueKey('cupo_wide_rail'));
+    final railFinder = find.byKey(const ValueKey('kineo_wide_rail'));
     final logoFinder = find.descendant(
       of: railFinder,
-      matching: find.byType(CupoBrandMark),
+      matching: find.byType(KineoBrandMark),
     );
     expect(logoFinder, findsOneWidget);
     final logoSize = tester.getSize(logoFinder);
@@ -637,7 +637,7 @@ void main() {
       'SearchPage debounces Pinyin initials, triggers Chinese search on select, and focuses first result',
       (WidgetTester tester) async {
     SharedPreferences.setMockInitialValues({});
-    final tempDir = Directory.systemTemp.createTempSync('cupox_search_test_');
+    final tempDir = Directory.systemTemp.createTempSync('kineo_search_test_');
     addTearDown(() => tempDir.deleteSync(recursive: true));
 
     final storage = StorageService(supportDirectory: tempDir);
@@ -665,7 +665,7 @@ void main() {
 
     await tester.pumpWidget(
       MaterialApp(
-        theme: CupoTheme.build(),
+        theme: KineoTheme.build(),
         home: Scaffold(
           body: SearchPage(
             sourceManager: manager,
@@ -676,8 +676,8 @@ void main() {
     );
     await tester.pump();
 
-    // Activate CupoTvTextField and type pure Pinyin initials `QYN`.
-    await tester.tap(find.byType(CupoTvTextField));
+    // Activate KineoTvTextField and type pure Pinyin initials `QYN`.
+    await tester.tap(find.byType(KineoTvTextField));
     await tester.pump();
     await tester.enterText(find.byType(TextField), 'QYN');
     await tester.pump(const Duration(milliseconds: 250));
@@ -709,10 +709,10 @@ void main() {
   });
 
   testWidgets(
-      'Mobile CupoShell hides top bar on Search tab and SearchPage pins site filter on CustomScrollView scroll',
+      'Mobile KineoShell hides top bar on Search tab and SearchPage pins site filter on CustomScrollView scroll',
       (WidgetTester tester) async {
     SharedPreferences.setMockInitialValues({});
-    final tempDir = Directory.systemTemp.createTempSync('cupox_mobile_sliver_');
+    final tempDir = Directory.systemTemp.createTempSync('kineo_mobile_sliver_');
     addTearDown(() => tempDir.deleteSync(recursive: true));
 
     final storage = StorageService(supportDirectory: tempDir);
@@ -744,7 +744,7 @@ void main() {
     addTearDown(tester.view.resetPhysicalSize);
     addTearDown(tester.view.resetDevicePixelRatio);
 
-    await tester.pumpWidget(CupoXApp(sourceManager: manager));
+    await tester.pumpWidget(KineoApp(sourceManager: manager));
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 200));
 
@@ -758,7 +758,7 @@ void main() {
     expect(find.byIcon(Icons.swap_horiz_rounded), findsNothing);
 
     // Trigger search and confirm SliverCustomScrollView + pinned site header + wogg #1.
-    await tester.tap(find.byType(CupoTvTextField));
+    await tester.tap(find.byType(KineoTvTextField));
     await tester.pump();
     await tester.enterText(find.byType(TextField), '庆余年');
     await tester.tap(find.widgetWithText(FilledButton, '搜索'));
@@ -789,10 +789,10 @@ void main() {
     tester.view.devicePixelRatio = 1.0;
     addTearDown(tester.view.resetPhysicalSize);
     addTearDown(tester.view.resetDevicePixelRatio);
-    CupoFocusNavigationTracker.reset();
+    KineoFocusNavigationTracker.reset();
 
     SharedPreferences.setMockInitialValues({});
-    final tempDir = Directory.systemTemp.createTempSync('cupox_scroll_keep_');
+    final tempDir = Directory.systemTemp.createTempSync('kineo_scroll_keep_');
     addTearDown(() => tempDir.deleteSync(recursive: true));
 
     final setup = await tester.runAsync(() async {
@@ -821,7 +821,7 @@ void main() {
 
     await tester.pumpWidget(
       MaterialApp(
-        theme: CupoTheme.build(),
+        theme: KineoTheme.build(),
         home: Scaffold(
           body: BrowsePage(
             sourceManager: manager,
@@ -843,8 +843,8 @@ void main() {
     final offsetBeforeBackground = browseCtrl.offset;
 
     // 1. Simulate macOS window going background -> foreground + non-keyboard
-    // focus landing back onto top category 2 CupoFocusPill (without arrow keys).
-    CupoFocusNavigationTracker.reset();
+    // focus landing back onto top category 2 KineoFocusPill (without arrow keys).
+    KineoFocusNavigationTracker.reset();
     tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
     await tester.pump();
     tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
@@ -895,12 +895,12 @@ void main() {
     expect(browseCtrl.offset, lessThan(160));
 
     // 3. Also verify HomePage background/foreground + manager refresh keeps offset > 500.
-    CupoFocusNavigationTracker.reset();
+    KineoFocusNavigationTracker.reset();
     final homeCtrl = ScrollController();
     addTearDown(homeCtrl.dispose);
     await tester.pumpWidget(
       MaterialApp(
-        theme: CupoTheme.build(),
+        theme: KineoTheme.build(),
         home: Scaffold(
           body: HomePage(
             sourceManager: manager,
@@ -933,10 +933,10 @@ void main() {
     tester.view.devicePixelRatio = 1.0;
     addTearDown(tester.view.resetPhysicalSize);
     addTearDown(tester.view.resetDevicePixelRatio);
-    CupoFocusNavigationTracker.reset();
+    KineoFocusNavigationTracker.reset();
 
     SharedPreferences.setMockInitialValues({});
-    final tempDir = Directory.systemTemp.createTempSync('cupox_browse_filter_');
+    final tempDir = Directory.systemTemp.createTempSync('kineo_browse_filter_');
     addTearDown(() => tempDir.deleteSync(recursive: true));
 
     final manager = (await tester.runAsync(() async {
@@ -961,7 +961,7 @@ void main() {
 
     await tester.pumpWidget(
       MaterialApp(
-        theme: CupoTheme.build(),
+        theme: KineoTheme.build(),
         home: Scaffold(
           body: BrowsePage(
             sourceManager: manager,
@@ -1111,7 +1111,7 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
-  testWidgets('CupoShell Android Back closes Browse filter drawer & stays on Browse',
+  testWidgets('KineoShell Android Back closes Browse filter drawer & stays on Browse',
       (WidgetTester tester) async {
     final env = await _createSeededTvEnv(tester);
     addTearDown(() => env.tempDir.deleteSync(recursive: true));
@@ -1121,7 +1121,7 @@ void main() {
     addTearDown(tester.view.resetPhysicalSize);
     addTearDown(tester.view.resetDevicePixelRatio);
 
-    await tester.pumpWidget(CupoXApp(sourceManager: env.manager));
+    await tester.pumpWidget(KineoApp(sourceManager: env.manager));
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 300));
 
@@ -1153,7 +1153,7 @@ void main() {
       'BrowsePage rapid right-arrow traversal past 全球口碑 to Filter preserves settled 热播电影',
       (WidgetTester tester) async {
     SharedPreferences.setMockInitialValues({});
-    final tempDir = Directory.systemTemp.createTempSync('cupox_browse_guard_');
+    final tempDir = Directory.systemTemp.createTempSync('kineo_browse_guard_');
     addTearDown(() => tempDir.deleteSync(recursive: true));
 
     final manager = (await tester.runAsync(() async {
@@ -1183,7 +1183,7 @@ void main() {
 
     await tester.pumpWidget(
       MaterialApp(
-        theme: CupoTheme.build(),
+        theme: KineoTheme.build(),
         home: Scaffold(
           body: BrowsePage(
             sourceManager: manager,
@@ -1198,7 +1198,7 @@ void main() {
     // Focus starts / rests on 热播电影 (movie_hot_gaia), which is already settled.
     final hotMoviePill = find.byKey(const ValueKey('browse_cat_movie_hot_gaia'));
     expect(
-      tester.widget<CupoFocusPill>(hotMoviePill).selected,
+      tester.widget<KineoFocusPill>(hotMoviePill).selected,
       isTrue,
     );
     Focus.of(
@@ -1226,11 +1226,11 @@ void main() {
 
     // Guard MUST restore settled category back to 热播电影 & display scope!
     expect(
-      tester.widget<CupoFocusPill>(hotMoviePill).selected,
+      tester.widget<KineoFocusPill>(hotMoviePill).selected,
       isTrue,
     );
     expect(
-      tester.widget<CupoFocusPill>(tvGlobalPill).selected,
+      tester.widget<KineoFocusPill>(tvGlobalPill).selected,
       isFalse,
     );
     expect(find.textContaining('当前范围：热播电影'), findsOneWidget);
@@ -1241,7 +1241,7 @@ void main() {
       'BrowsePage row-0 频道 switches Douban pool immediately & preserves CMS filters across channels',
       (WidgetTester tester) async {
     SharedPreferences.setMockInitialValues({});
-    final tempDir = Directory.systemTemp.createTempSync('cupox_channel_row_');
+    final tempDir = Directory.systemTemp.createTempSync('kineo_channel_row_');
     addTearDown(() => tempDir.deleteSync(recursive: true));
 
     final doubanEngine = _MockChannelDoubanEngine();
@@ -1273,7 +1273,7 @@ void main() {
 
     await tester.pumpWidget(
       MaterialApp(
-        theme: CupoTheme.build(),
+        theme: KineoTheme.build(),
         home: Scaffold(
           body: BrowsePage(
             sourceManager: manager,
@@ -1293,7 +1293,7 @@ void main() {
     expect(find.byKey(const ValueKey('browse_filter_channel_')), findsOneWidget);
     expect(
       tester
-          .widget<CupoFocusPill>(
+          .widget<KineoFocusPill>(
             find.byKey(const ValueKey('browse_filter_channel_')),
           )
           .selected,
@@ -1347,7 +1347,7 @@ void main() {
     expect(find.byKey(const ValueKey('browse_filter_drawer')), findsOneWidget);
     expect(
       tester
-          .widget<CupoFocusPill>(
+          .widget<KineoFocusPill>(
             find.byKey(const ValueKey('browse_cat_2')),
           )
           .selected,
@@ -1361,7 +1361,7 @@ void main() {
       'SettingsPage renders Baidu Netdisk card, verifies SVIP/Free badge, opens QR modal & saves pasted Cookie',
       (WidgetTester tester) async {
     SharedPreferences.setMockInitialValues({});
-    final tempDir = Directory.systemTemp.createTempSync('cupox_bd_ui_');
+    final tempDir = Directory.systemTemp.createTempSync('kineo_bd_ui_');
     addTearDown(() => tempDir.deleteSync(recursive: true));
 
     final mockBaidu = _MockWidgetBaiduEngine();
@@ -1385,7 +1385,7 @@ void main() {
 
     await tester.pumpWidget(
       MaterialApp(
-        theme: CupoTheme.build(),
+        theme: KineoTheme.build(),
         home: Scaffold(
           body: SettingsPage(sourceManager: customManager),
         ),
@@ -1430,7 +1430,7 @@ void main() {
       'DetailPage prioritizes bound cloud routes, displays provider badges & PosterCard distinguishes Direct vs Pan',
       (WidgetTester tester) async {
     SharedPreferences.setMockInitialValues({});
-    final tempDir = Directory.systemTemp.createTempSync('cupox_detail_pan_ui_');
+    final tempDir = Directory.systemTemp.createTempSync('kineo_detail_pan_ui_');
     addTearDown(() => tempDir.deleteSync(recursive: true));
 
     final manager = (await tester.runAsync(() async {
@@ -1494,7 +1494,7 @@ void main() {
 
     await tester.pumpWidget(
       MaterialApp(
-        theme: CupoTheme.build(),
+        theme: KineoTheme.build(),
         home: Column(
           children: [
             SizedBox(
@@ -1544,7 +1544,7 @@ void main() {
     expect(find.text('非凡m3u8 (1) · 直连'), findsOneWidget);
     expect(find.text('夸克网盘 (1) · 未绑·点此扫码'), findsOneWidget);
     expect(
-      tester.widget<CupoFocusPill>(find.byKey(const ValueKey('detail_route_0'))).label,
+      tester.widget<KineoFocusPill>(find.byKey(const ValueKey('detail_route_0'))).label,
       contains('百度网盘'),
     );
 
@@ -1604,7 +1604,7 @@ void main() {
     final invalidUrls = <String>[];
     await tester.pumpWidget(
       MaterialApp(
-        theme: CupoTheme.build(),
+        theme: KineoTheme.build(),
         home: Scaffold(
           body: Row(
             children: [
@@ -1666,7 +1666,7 @@ void main() {
       'SearchPage backfills same-title missing poster from sibling & falls back to Douban MediaMetaService',
       (WidgetTester tester) async {
     SharedPreferences.setMockInitialValues({});
-    final tempDir = Directory.systemTemp.createTempSync('cupox_poster_backfill_');
+    final tempDir = Directory.systemTemp.createTempSync('kineo_poster_backfill_');
     const pathProviderChannel = MethodChannel('plugins.flutter.io/path_provider');
     TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
         .setMockMethodCallHandler(pathProviderChannel, (call) async {
@@ -1706,7 +1706,7 @@ void main() {
 
     await tester.pumpWidget(
       MaterialApp(
-        theme: CupoTheme.build(),
+        theme: KineoTheme.build(),
         home: Scaffold(
           body: SearchPage(
             sourceManager: env!.manager,
@@ -1736,6 +1736,135 @@ void main() {
     // Card 3 (`无图新剧`) had no sibling poster -> silently backfilled via MediaMetaService!
     expect(cards[2].posterUrl, 'https://img9.doubanio.com/douban_fallback.jpg');
     expect(env.metaService.queriedTitles, ['无图新剧']);
+  });
+
+  testWidgets(
+      'Light theme & dark/light/system mode switching persists and updates UI across desktop and mobile',
+      (WidgetTester tester) async {
+    SharedPreferences.setMockInitialValues({});
+    final tempDir = Directory.systemTemp.createTempSync('kineo_theme_test_');
+    addTearDown(() => tempDir.deleteSync(recursive: true));
+
+    final env = await tester.runAsync(() async {
+      final storage = StorageService(supportDirectory: tempDir);
+      await storage.init();
+      final manager = SourceManager(storage: storage);
+      await manager.init();
+      return (storage: storage, manager: manager);
+    });
+    final storage = env!.storage;
+    final manager = env.manager;
+
+    // Wide desktop viewport (1280x800)
+    tester.view.physicalSize = const Size(1280, 800);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    await tester.pumpWidget(KineoApp(sourceManager: manager));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 250));
+
+    // Defaults to dark obsidian theme.
+    expect(manager.themeMode, KineoThemeMode.dark);
+    final initialCtx = tester.element(find.byType(KineoShell));
+    expect(Theme.of(initialCtx).brightness, Brightness.dark);
+    expect(KineoPalette.of(initialCtx).canvas, KineoPalette.dark.canvas);
+
+    // Quick toggle from desktop rail switches immediately to light theme.
+    await tester.tap(find.byKey(const ValueKey('rail_theme_toggle')));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 280));
+
+    expect(manager.themeMode, KineoThemeMode.light);
+    expect(storage.themeMode, KineoThemeMode.light);
+    final lightCtx = tester.element(find.byType(KineoShell));
+    expect(Theme.of(lightCtx).brightness, Brightness.light);
+    expect(KineoPalette.of(lightCtx).canvas, KineoPalette.light.canvas);
+
+    // Navigate to Settings and verify 3-way selector (dark / light / system).
+    await tester.tap(find.text('导入订阅'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 260));
+    expect(find.text('外观与主题'), findsOneWidget);
+    expect(find.text('当前：晨雾白画廊亮色主题'), findsOneWidget);
+
+    // Switch to Follow System & verify platform brightness reactivity.
+    tester.platformDispatcher.platformBrightnessTestValue = Brightness.dark;
+    addTearDown(tester.platformDispatcher.clearPlatformBrightnessTestValue);
+
+    await tester.tap(find.byKey(const ValueKey('settings_theme_system')));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 280));
+    expect(manager.themeMode, KineoThemeMode.system);
+    expect(storage.themeMode, KineoThemeMode.system);
+    expect(
+      Theme.of(tester.element(find.byType(KineoShell))).brightness,
+      Brightness.dark,
+    );
+
+    tester.platformDispatcher.platformBrightnessTestValue = Brightness.light;
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 280));
+    expect(
+      Theme.of(tester.element(find.byType(KineoShell))).brightness,
+      Brightness.light,
+    );
+
+    // Switch back to explicit dark from Settings, then verify persistence on reload.
+    await tester.tap(find.byKey(const ValueKey('settings_theme_light')));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 260));
+    expect(storage.themeMode, KineoThemeMode.light);
+
+    final reloaded = await tester.runAsync(() async {
+      final m2 = SourceManager(storage: storage);
+      await m2.init();
+      return m2;
+    });
+    expect(reloaded!.themeMode, KineoThemeMode.light);
+
+    // Mobile narrow viewport (390x844) with a fresh cold-boot KineoApp key:
+    // verify persisted light theme restores on launch, mobile top-bar quick
+    // toggle works, and Settings theme card renders with zero overflow.
+    tester.view.physicalSize = const Size(390, 844);
+    await tester.pumpWidget(
+      KineoApp(
+        key: const ValueKey('reloaded_mobile_app'),
+        sourceManager: reloaded,
+      ),
+    );
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 260));
+
+    expect(
+      Theme.of(tester.element(find.byType(KineoShell))).brightness,
+      Brightness.light,
+    );
+    expect(find.byKey(const ValueKey('mobile_theme_toggle')), findsOneWidget);
+
+    // Traverse all mobile tabs while in light mode to confirm zero overflow/errors.
+    for (final tabLabel in const ['片库', '搜索', '片单', '直播', '设置', '首页']) {
+      await tester.tap(find.text(tabLabel).last);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 200));
+    }
+
+    // Quick toggle back to dark mode from mobile top bar.
+    await tester.tap(find.byKey(const ValueKey('mobile_theme_toggle')));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 280));
+    expect(reloaded.themeMode, KineoThemeMode.dark);
+    expect(
+      Theme.of(tester.element(find.byType(KineoShell))).brightness,
+      Brightness.dark,
+    );
+
+    await tester.tap(find.text('设置').last);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 260));
+    expect(find.text('外观与主题'), findsOneWidget);
+    expect(tester.takeException(), isNull);
   });
 }
 

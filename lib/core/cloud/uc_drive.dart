@@ -1,8 +1,11 @@
+import 'dart:typed_data';
+
 import 'package:dio/dio.dart';
 
 import '../models/playback_models.dart';
 import '../utils/http_client.dart';
 import '../utils/title_cleaner.dart';
+import 'cloud_subtitle_matcher.dart';
 import 'local_stream_proxy.dart';
 import 'quark_drive.dart';
 
@@ -15,12 +18,12 @@ class UcDriveException implements Exception {
 }
 
 /// UC Cloud Drive (`drive.uc.cn` / `pc-api.uc.cn`) Cookie verification,
-/// recursive share video enumeration, `/CupO-X_Temp` auto-cleanup & save,
+/// recursive share video enumeration, `/Kineo_Temp` auto-cleanup & save,
 /// and 4K lossless direct stream engine.
 class UcDriveEngine {
   UcDriveEngine({HttpClient? httpClient}) : _http = httpClient ?? HttpClient();
 
-  static const String tempFolderName = 'CupO-X_Temp';
+  static const String tempFolderName = 'Kineo_Temp';
   static const int _maxTempFiles = 8;
   static const int _maxDirDepth = 6;
   static const int _maxVisitedDirs = 40;
@@ -175,31 +178,48 @@ class UcDriveEngine {
     String stoken, {
     String cookie = '',
   }) async {
+    final media = await listShareMedia(pwdId, stoken, cookie: cookie);
+    return media.videos;
+  }
+
+  /// Recursively enumerates both video files and external subtitle files in a
+  /// UC share folder, recording each file's parent folder ID (`pdir`).
+  Future<({List<CloudShareFile> videos, List<CloudShareFile> subtitles})>
+      listShareMedia(
+    String pwdId,
+    String stoken, {
+    String cookie = '',
+  }) async {
     final videos = <CloudShareFile>[];
+    final subtitles = <CloudShareFile>[];
     final visitedFids = <String>{};
     await _listShareDirRecursive(
       pwdId: pwdId,
       stoken: stoken,
       pdirFid: '0',
+      currentPath: '',
       cookie: cookie,
       depth: 0,
       visitedFids: visitedFids,
       out: videos,
+      outSubtitles: subtitles,
     );
     videos.sort(
       (a, b) => TitleCleaner.naturalEpisodeCompare(a.fileName, b.fileName),
     );
-    return videos;
+    return (videos: videos, subtitles: subtitles);
   }
 
   Future<void> _listShareDirRecursive({
     required String pwdId,
     required String stoken,
     required String pdirFid,
+    required String currentPath,
     required String cookie,
     required int depth,
     required Set<String> visitedFids,
     required List<CloudShareFile> out,
+    List<CloudShareFile>? outSubtitles,
   }) async {
     if (depth > _maxDirDepth || visitedFids.length >= _maxVisitedDirs) return;
     if (!visitedFids.add(pdirFid)) return;
@@ -226,18 +246,20 @@ class UcDriveEngine {
       final list = data['list'];
       if (list is! List || list.isEmpty) break;
 
-      final subDirs = <String>[];
+      final subDirs = <({String fid, String name})>[];
       for (final item in list) {
         if (item is! Map) continue;
         final fid = (item['fid'] ?? '').toString().trim();
         final fileName = (item['file_name'] ?? '').toString().trim();
         final token = (item['share_fid_token'] ?? '').toString().trim();
         final size = _toInt(item['size']);
-        final isDir = item['dir'] == true || _toInt(item['file_type']) == 0;
+        final isDir = item['dir'] is bool
+            ? item['dir'] == true
+            : (item['file_type'] != null && _toInt(item['file_type']) == 0);
         if (fid.isEmpty) continue;
 
         if (isDir) {
-          subDirs.add(fid);
+          subDirs.add((fid: fid, name: fileName));
         } else if (QuarkDriveEngine.isVideoFileName(fileName)) {
           out.add(
             CloudShareFile(
@@ -245,21 +267,40 @@ class UcDriveEngine {
               fileName: fileName,
               shareFidToken: token,
               size: size,
+              pdir: pdirFid,
+              folderPath: currentPath,
+            ),
+          );
+        } else if (outSubtitles != null &&
+            CloudSubtitleMatcher.isSubtitleFileName(fileName)) {
+          outSubtitles.add(
+            CloudShareFile(
+              fid: fid,
+              fileName: fileName,
+              shareFidToken: token,
+              size: size,
+              pdir: pdirFid,
+              folderPath: currentPath,
             ),
           );
         }
       }
 
-      for (final dirFid in subDirs) {
+      for (final dir in subDirs) {
         if (visitedFids.length >= _maxVisitedDirs) break;
+        final nextPath = dir.name.isEmpty
+            ? currentPath
+            : (currentPath.isEmpty ? dir.name : '$currentPath/${dir.name}');
         await _listShareDirRecursive(
           pwdId: pwdId,
           stoken: stoken,
-          pdirFid: dirFid,
+          pdirFid: dir.fid,
+          currentPath: nextPath,
           cookie: cookie,
           depth: depth + 1,
           visitedFids: visitedFids,
           out: out,
+          outSubtitles: outSubtitles,
         );
       }
 
@@ -274,7 +315,7 @@ class UcDriveEngine {
   }
 
   // ---------------------------------------------------------------------------
-  // 3. `/CupO-X_Temp` Management, Save & 4K Direct Stream
+  // 3. `/Kineo_Temp` Management, Save & 4K Direct Stream
   // ---------------------------------------------------------------------------
 
   Future<PlayableStream> resolveDirectStream({
@@ -426,6 +467,117 @@ class UcDriveEngine {
     throw const UcDriveException('UC 网盘未能获取有效直链，请检查 Cookie 是否过期');
   }
 
+  /// Lazily saves (or reuses) a subtitle file from a UC share in `/Kineo_Temp`
+  /// and downloads its raw bytes (max 32 MiB).
+  Future<Uint8List?> downloadShareSubtitle({
+    required String pwdId,
+    required String passcode,
+    required String fid,
+    required String shareFidToken,
+    required String fileName,
+    required String cookie,
+    String stoken = '',
+    Future<void> Function(String updatedCookie)? onCookieUpdated,
+  }) async {
+    var activeCookie = cookie.trim();
+    if (activeCookie.isEmpty || fid.trim().isEmpty) return null;
+
+    Future<void> absorbSetCookies(List<String>? setCookies) async {
+      if (setCookies == null || setCookies.isEmpty) return;
+      final merged = HttpClient.mergeSetCookieHeaders(
+        setCookies,
+        existingCookie: activeCookie,
+      );
+      if (merged.isNotEmpty && merged != activeCookie) {
+        activeCookie = merged;
+        if (onCookieUpdated != null) {
+          await onCookieUpdated(activeCookie);
+        }
+      }
+    }
+
+    var effectiveStoken = stoken.trim();
+    var effectiveFid = fid.trim();
+    var effectiveFidToken = shareFidToken.trim();
+    if (effectiveStoken.isEmpty || effectiveFidToken.isEmpty) {
+      effectiveStoken = await getShareStoken(
+        pwdId,
+        passcode: passcode,
+        cookie: activeCookie,
+      );
+      final media = await listShareMedia(
+        pwdId,
+        effectiveStoken,
+        cookie: activeCookie,
+      );
+      final matched = _matchShareFile(media.subtitles, effectiveFid, fileName);
+      if (matched != null) {
+        effectiveFid = matched.fid;
+        effectiveFidToken = matched.shareFidToken;
+      }
+    }
+
+    final tempDirFid = await _ensureTempDirAndCleanup(activeCookie);
+    var savedFid = await _findFileInDir(tempDirFid, fileName, activeCookie);
+    if (savedFid.isEmpty) {
+      try {
+        savedFid = await _saveShareFileToTemp(
+          pwdId: pwdId,
+          stoken: effectiveStoken,
+          fid: effectiveFid,
+          shareFidToken: effectiveFidToken,
+          toPdirFid: tempDirFid,
+          cookie: activeCookie,
+          onSetCookies: absorbSetCookies,
+        );
+      } on DioException catch (e) {
+        final status = e.response?.statusCode ?? 0;
+        final raw = (e.response?.data ?? '').toString();
+        if (status != 403 && !raw.contains('41020') && !raw.contains('token')) {
+          return null;
+        }
+        effectiveStoken = await getShareStoken(
+          pwdId,
+          passcode: passcode,
+          cookie: activeCookie,
+        );
+        final media = await listShareMedia(
+          pwdId,
+          effectiveStoken,
+          cookie: activeCookie,
+        );
+        final matched =
+            _matchShareFile(media.subtitles, effectiveFid, fileName);
+        if (matched == null) return null;
+        savedFid = await _saveShareFileToTemp(
+          pwdId: pwdId,
+          stoken: effectiveStoken,
+          fid: matched.fid,
+          shareFidToken: matched.shareFidToken,
+          toPdirFid: tempDirFid,
+          cookie: activeCookie,
+          onSetCookies: absorbSetCookies,
+        );
+      }
+    }
+
+    final download = await _fetchDownloadUrl(
+      savedFid: savedFid,
+      title: fileName,
+      cookie: activeCookie,
+      onSetCookies: absorbSetCookies,
+    );
+    if (download == null || download.url.isEmpty) return null;
+
+    final bytes = await _http.getBytes(
+      download.url,
+      headers: download.headers,
+      receiveTimeout: const Duration(seconds: 15),
+      maxBytes: 32 * 1024 * 1024,
+    );
+    return bytes.isEmpty ? null : bytes;
+  }
+
   static CloudShareFile? _matchShareFile(
     List<CloudShareFile> files,
     String targetFid,
@@ -443,7 +595,7 @@ class UcDriveEngine {
     return files.first;
   }
 
-  /// Deletes all files inside `/CupO-X_Temp` and returns the deleted count.
+  /// Deletes all files inside `/Kineo_Temp` and returns the deleted count.
   Future<int> clearTempFolder(String cookie) async {
     final trimmed = cookie.trim();
     if (trimmed.isEmpty) {
@@ -547,7 +699,7 @@ class UcDriveEngine {
         tempFid = _readNestedString(createJson, ['data', 'fid']);
       }
       if (tempFid.isEmpty) {
-        throw const UcDriveException('创建 UC 临时转存目录 /CupO-X_Temp 失败');
+        throw const UcDriveException('创建 UC 临时转存目录 /Kineo_Temp 失败');
       }
       return tempFid;
     }

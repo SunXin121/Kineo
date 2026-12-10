@@ -1,11 +1,13 @@
 import 'dart:convert';
 import 'dart:math';
+import 'dart:typed_data';
 
 import 'package:dio/dio.dart';
 
 import '../models/playback_models.dart';
 import '../utils/http_client.dart';
 import '../utils/title_cleaner.dart';
+import 'cloud_subtitle_matcher.dart';
 import 'quark_drive.dart';
 
 class BaiduQrSession {
@@ -63,6 +65,7 @@ class BaiduShareListResult {
     required this.shareId,
     required this.uk,
     required this.files,
+    this.subtitles = const [],
     this.shareCookie = '',
     this.sekey = '',
   });
@@ -70,6 +73,7 @@ class BaiduShareListResult {
   final String shareId;
   final String uk;
   final List<BaiduShareFile> files;
+  final List<BaiduShareFile> subtitles;
   final String shareCookie;
   final String sekey;
 }
@@ -84,7 +88,7 @@ class BaiduDriveException implements Exception {
 
 /// Zero-AppKey official Baidu Netdisk (`pan.baidu.com` / `passport.baidu.com`)
 /// QR login, Cookie verification (`vip_type` detection), share parsing,
-/// `/CupO_Temp/<series>` auto-managed transfer, and dual-channel stream engine:
+/// `/Kineo_Temp/<series>` auto-managed transfer, and dual-channel stream engine:
 /// - SVIP (`vip_type >= 2`): prioritizes lossless original (`dlink`/`locatedownload`)
 ///   via 8-way accelerated Range proxy, with official HLS fallback.
 /// - Free / non-SVIP (`vip_type < 2`): automatically switches to official
@@ -93,8 +97,8 @@ class BaiduDriveEngine {
   BaiduDriveEngine({HttpClient? httpClient})
       : _http = httpClient ?? HttpClient();
 
-  static const String tempFolderName = 'CupO_Temp';
-  static const String tempFolderPath = '/CupO_Temp';
+  static const String tempFolderName = 'Kineo_Temp';
+  static const String tempFolderPath = '/Kineo_Temp';
   static const int _maxTempSeriesDirs = 4;
   static const int _maxFilesPerSeries = 8;
   static const int _maxDirDepth = 6;
@@ -753,6 +757,7 @@ class BaiduDriveEngine {
     String uk,
     String bdstoken,
     List<BaiduShareFile> inlineFiles,
+    List<BaiduShareFile> inlineSubtitles,
     List<String> subDirs,
   })> _warmupSharePage(
     String surl, {
@@ -822,17 +827,20 @@ class BaiduDriveEngine {
       uk: parsed.uk,
       bdstoken: parsed.bdstoken,
       inlineFiles: parsed.files,
+      inlineSubtitles: parsed.subtitles,
       subDirs: parsed.subDirs,
     );
   }
 
-  /// Extracts `shareid`, `uk`, `bdstoken`, video files, and subdirectory paths
-  /// embedded in Baidu share HTML (`locals.mset({...})` / `yunData.setData({...})`).
+  /// Extracts `shareid`, `uk`, `bdstoken`, video files, subtitles, and
+  /// subdirectory paths embedded in Baidu share HTML (`locals.mset({...})` /
+  /// `yunData.setData({...})`).
   static ({
     String shareId,
     String uk,
     String bdstoken,
     List<BaiduShareFile> files,
+    List<BaiduShareFile> subtitles,
     List<String> subDirs,
   }) parseInlineSharePageHtml(String html) {
     if (html.trim().isEmpty) {
@@ -841,6 +849,7 @@ class BaiduDriveEngine {
         uk: '',
         bdstoken: '',
         files: const [],
+        subtitles: const [],
         subDirs: const [],
       );
     }
@@ -848,6 +857,7 @@ class BaiduDriveEngine {
     var uk = '';
     var bdstoken = '';
     final files = <BaiduShareFile>[];
+    final subtitles = <BaiduShareFile>[];
     final subDirs = <String>[];
 
     final patterns = [
@@ -917,6 +927,16 @@ class BaiduDriveEngine {
                   size: size,
                 ),
               );
+            } else if (!isDir &&
+                CloudSubtitleMatcher.isSubtitleFileName(fileName)) {
+              subtitles.add(
+                BaiduShareFile(
+                  fsId: fsId,
+                  fileName: fileName,
+                  path: path,
+                  size: size,
+                ),
+              );
             }
           }
         } catch (_) {
@@ -929,6 +949,7 @@ class BaiduDriveEngine {
       uk: uk,
       bdstoken: bdstoken,
       files: files,
+      subtitles: subtitles,
       subDirs: subDirs,
     );
   }
@@ -1060,10 +1081,12 @@ class BaiduDriveEngine {
     }
 
     final videos = <BaiduShareFile>[];
+    final subtitles = <BaiduShareFile>[];
     final visitedDirs = <String>{};
     var shareId = warmup.shareId;
     var uk = warmup.uk;
     var inlineFallbackFiles = warmup.inlineFiles;
+    var inlineFallbackSubtitles = warmup.inlineSubtitles;
     var inlineFallbackDirs = warmup.subDirs;
     var useAnonCookie = false;
     var anonShareCookie = stripAuthCookiesForShare(shareCookie);
@@ -1087,6 +1110,10 @@ class BaiduDriveEngine {
       }
       if (inlineFallbackFiles.isEmpty && anonWarm.inlineFiles.isNotEmpty) {
         inlineFallbackFiles = anonWarm.inlineFiles;
+      }
+      if (inlineFallbackSubtitles.isEmpty &&
+          anonWarm.inlineSubtitles.isNotEmpty) {
+        inlineFallbackSubtitles = anonWarm.inlineSubtitles;
       }
       if (inlineFallbackDirs.isEmpty && anonWarm.subDirs.isNotEmpty) {
         inlineFallbackDirs = anonWarm.subDirs;
@@ -1210,6 +1237,16 @@ class BaiduDriveEngine {
               size: size,
             ),
           );
+        } else if (!isDir &&
+            CloudSubtitleMatcher.isSubtitleFileName(fileName)) {
+          subtitles.add(
+            BaiduShareFile(
+              fsId: fsId,
+              fileName: fileName,
+              path: path,
+              size: size,
+            ),
+          );
         }
       }
 
@@ -1324,6 +1361,9 @@ class BaiduDriveEngine {
     if (videos.isEmpty && inlineFallbackFiles.isNotEmpty) {
       videos.addAll(inlineFallbackFiles);
     }
+    if (subtitles.isEmpty && inlineFallbackSubtitles.isNotEmpty) {
+      subtitles.addAll(inlineFallbackSubtitles);
+    }
     if (videos.isEmpty && inlineFallbackDirs.isNotEmpty) {
       for (final subPath in inlineFallbackDirs) {
         if (visitedDirs.length >= _maxVisitedDirs) break;
@@ -1374,13 +1414,14 @@ class BaiduDriveEngine {
       shareId: shareId,
       uk: uk,
       files: videos,
+      subtitles: subtitles,
       shareCookie: useAnonCookie ? anonShareCookie : shareCookie,
       sekey: sekey,
     );
   }
 
   // ---------------------------------------------------------------------------
-  // 3. `/CupO_Temp/<series>` Transfer, Auto-Cleanup & Dual-Channel Playback
+  // 3. `/Kineo_Temp/<series>` Transfer, Auto-Cleanup & Dual-Channel Playback
   // ---------------------------------------------------------------------------
 
   /// Pure dual-channel decision helper:
@@ -1736,7 +1777,113 @@ class BaiduDriveEngine {
     );
   }
 
-  /// Deletes everything under `/CupO_Temp` and returns deleted item count.
+  /// Lazily transfers (or reuses) a Baidu share subtitle file inside
+  /// `/Kineo_Temp/<series>` and downloads its raw bytes (max 32 MiB).
+  Future<Uint8List?> downloadShareSubtitle({
+    required String surl,
+    required String passcode,
+    required String fsId,
+    required String fileName,
+    required String cookie,
+    String shareId = '',
+    String uk = '',
+    String seriesTitle = '',
+    String initialShareCookie = '',
+    String initialSekey = '',
+    Future<void> Function(String updatedCookie)? onCookieUpdated,
+  }) async {
+    var activeCookie = normalizeCookieInput(cookie);
+    if (activeCookie.isEmpty || !hasBduss(activeCookie) || fsId.trim().isEmpty) {
+      return null;
+    }
+
+    final tokenState = await _fetchBdstokenAndCookie(activeCookie);
+    var bdstoken = tokenState.bdstoken;
+    if (tokenState.cookie.isNotEmpty && tokenState.cookie != activeCookie) {
+      activeCookie = tokenState.cookie;
+      if (onCookieUpdated != null) {
+        await onCookieUpdated(activeCookie);
+      }
+    }
+
+    var effectiveShareId = shareId.trim();
+    var effectiveUk = uk.trim();
+    var shareCookie =
+        initialShareCookie.trim().isNotEmpty ? initialShareCookie.trim() : activeCookie;
+    var sekey = initialSekey.trim();
+    if (effectiveShareId.isEmpty || effectiveUk.isEmpty) {
+      final listed = await listShareVideos(
+        surl,
+        passcode: passcode,
+        cookie: activeCookie,
+        onCookieUpdated: onCookieUpdated,
+      );
+      effectiveShareId = listed.shareId;
+      effectiveUk = listed.uk;
+      if (listed.shareCookie.isNotEmpty) shareCookie = listed.shareCookie;
+      if (listed.sekey.isNotEmpty) sekey = listed.sekey;
+    }
+    if (effectiveShareId.isEmpty || effectiveUk.isEmpty) return null;
+
+    shareCookie = HttpClient.mergeSetCookieHeaders(
+      activeCookie
+          .split(';')
+          .map((x) => x.trim())
+          .where((x) => x.contains('='))
+          .toList(),
+      existingCookie: shareCookie,
+    );
+
+    final seriesSlug = sanitizeSeriesFolderName(
+      seriesTitle.trim().isNotEmpty ? seriesTitle : fileName,
+    );
+    final resolvedDestDir = await _ensureTempSeriesDirAndCleanup(
+      seriesDirPath: '$tempFolderPath/$seriesSlug',
+      cookie: activeCookie,
+      bdstoken: bdstoken,
+    );
+
+    var transferred = await _findFileInDir(resolvedDestDir, fileName, activeCookie);
+    if (transferred == null) {
+      await _transferShareFile(
+        surl: surl,
+        shareId: effectiveShareId,
+        uk: effectiveUk,
+        fsId: fsId.trim(),
+        destDirPath: resolvedDestDir,
+        shareCookie: shareCookie,
+        sekey: sekey,
+        bdstoken: bdstoken,
+      );
+      transferred = await _findFileInDir(resolvedDestDir, fileName, activeCookie);
+    }
+    if (transferred == null || transferred.path.isEmpty) return null;
+
+    final orig = await _fetchOriginalDownloadUrls(
+      fsId: transferred.fsId,
+      targetPath: transferred.path,
+      cookie: activeCookie,
+    );
+    if (orig.urls.isEmpty) return null;
+
+    final headers = originalHeadersFor(activeCookie, userAgent: orig.userAgent);
+    for (final url in orig.urls.take(3)) {
+      try {
+        final bytes = await _http.getBytes(
+          url,
+          headers: headers,
+          receiveTimeout: const Duration(seconds: 15),
+          maxBytes: 32 * 1024 * 1024,
+        );
+        if (bytes.isNotEmpty) return bytes;
+      } catch (_) {
+        // Try next mirror URL.
+      }
+    }
+    return null;
+  }
+
+  /// Deletes everything under `/Kineo_Temp` and returns deleted item count.
   Future<int> clearTempFolder(String cookie) async {
     var clean = normalizeCookieInput(cookie);
     if (clean.isEmpty) {
@@ -1773,7 +1920,7 @@ class BaiduDriveEngine {
       return verify.errno == 0;
     }
 
-    // 1. Ensure `/CupO_Temp` exists (with honest errno check & cleanup).
+    // 1. Ensure `/Kineo_Temp` exists (with honest errno check & cleanup).
     final tempRootReady = await ensureDirVerified(tempFolderPath);
     if (!tempRootReady) {
       // Fallback cleanly to `/` root so transfer never hits `-9` on nonexistent path.
@@ -1794,8 +1941,8 @@ class BaiduDriveEngine {
       }
     }
 
-    // 2. Ensure `/CupO_Temp/<series>` exists and verify after creation;
-    //    if subfolder creation fails, safely fall back to `/CupO_Temp`.
+    // 2. Ensure `/Kineo_Temp/<series>` exists and verify after creation;
+    //    if subfolder creation fails, safely fall back to `/Kineo_Temp`.
     try {
       final seriesReady = await ensureDirVerified(seriesDirPath);
       if (!seriesReady) return tempFolderPath;
@@ -2176,7 +2323,7 @@ class BaiduDriveEngine {
       -9 => '分享文件或目录不存在',
       -21 => '该百度分享链接已失效、违规或已被取消分享',
       -62 => '分享提取码错误，请核对后重试',
-      105 => '转存目录异常或空间不足，请清理 /CupO_Temp 后重试',
+      105 => '转存目录异常或空间不足，请清理 /Kineo_Temp 后重试',
       111 => '百度访问令牌已过期，请刷新重试',
       116 || 117 || 118 => '该百度分享链接已失效或已取消分享',
       9019 => '百度安全校验拦截，请刷新重试',

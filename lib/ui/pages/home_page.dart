@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:cached_network_image/cached_network_image.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -6,7 +8,7 @@ import '../../core/models/playback_models.dart';
 import '../../core/models/vod_item.dart';
 import '../../core/sources/source_manager.dart';
 import '../../core/utils/title_cleaner.dart';
-import '../theme/cupo_theme.dart';
+import '../theme/kineo_theme.dart';
 import '../widgets/cinema_backdrop.dart';
 import '../widgets/poster_card.dart';
 
@@ -21,6 +23,7 @@ class HomePage extends StatefulWidget {
     required this.onPlayItem,
     required this.onResumeHistory,
     required this.onGoSettings,
+    this.onOpenDuanju,
     this.scrollController,
   });
 
@@ -29,6 +32,7 @@ class HomePage extends StatefulWidget {
   final ValueChanged<VodItem> onPlayItem;
   final ValueChanged<WatchHistoryItem> onResumeHistory;
   final VoidCallback onGoSettings;
+  final VoidCallback? onOpenDuanju;
   final ScrollController? scrollController;
 
   @override
@@ -41,6 +45,8 @@ class _HomePageState extends State<HomePage> {
   VodItem? _featuredItem;
   MediaMeta? _featuredMeta;
   String _lastMetaKey = '';
+  List<VodItem> _duanjuRecommends = const [];
+  String _lastDuanjuSitesSig = '';
 
   @override
   void initState() {
@@ -49,6 +55,8 @@ class _HomePageState extends State<HomePage> {
     _scrollController = widget.scrollController ?? ScrollController();
     widget.sourceManager.addListener(_onManagerChanged);
     _syncDefaultFeatured();
+    _maybeLoadDuanjuRecommends();
+    unawaited(widget.sourceManager.backfillMissingHistoryPosters());
   }
 
   @override
@@ -63,7 +71,32 @@ class _HomePageState extends State<HomePage> {
   void _onManagerChanged() {
     if (!mounted) return;
     _syncDefaultFeatured();
+    _maybeLoadDuanjuRecommends();
+    unawaited(widget.sourceManager.backfillMissingHistoryPosters());
     setState(() {});
+  }
+
+  void _maybeLoadDuanjuRecommends() {
+    if (widget.onOpenDuanju == null) return;
+    final sites = widget.sourceManager.sites;
+    if (sites.isEmpty) {
+      if (_duanjuRecommends.isNotEmpty) {
+        _duanjuRecommends = const [];
+        _lastDuanjuSitesSig = '';
+      }
+      return;
+    }
+    final sig = sites.map((s) => '${s.key}:${s.enabled}').join('|');
+    if (sig == _lastDuanjuSitesSig) return;
+    _lastDuanjuSitesSig = sig;
+    widget.sourceManager
+        .loadDuanjuRecommends(limit: 12, allowNetworkProbe: false)
+        .then((list) {
+      if (!mounted || sig != _lastDuanjuSitesSig) return;
+      if (list.isNotEmpty || _duanjuRecommends.isNotEmpty) {
+        setState(() => _duanjuRecommends = list);
+      }
+    }).catchError((_) {});
   }
 
   void _syncDefaultFeatured() {
@@ -99,13 +132,14 @@ class _HomePageState extends State<HomePage> {
 
   @override
   Widget build(BuildContext context) {
+    final p = context.kineo;
     final manager = widget.sourceManager;
     final sites = manager.sites;
     final items = manager.homeData.items;
     final history = manager.storage.isInitialized
         ? manager.storage.getWatchHistory()
         : const <WatchHistoryItem>[];
-    final isWide = CupoBreakpoints.isWide(context);
+    final isWide = KineoBreakpoints.isWide(context);
     final viewPadding = MediaQuery.paddingOf(context);
     final rightInset = viewPadding.right;
     final topInset = viewPadding.top;
@@ -114,29 +148,29 @@ class _HomePageState extends State<HomePage> {
     final rightPad = (isWide ? 32.0 : 16.0) + rightInset;
 
     if (sites.isEmpty && items.isEmpty && !manager.isLoadingHome) {
-      return _buildOnboarding(isWide, viewPadding);
+      return _buildOnboarding(p, isWide, viewPadding);
     }
 
     final heroItem = _featuredItem ?? (items.isNotEmpty ? items.first : null);
 
     return RefreshIndicator(
-      color: CupoColors.red,
-      backgroundColor: CupoColors.surface,
+      color: p.red,
+      backgroundColor: p.surface,
       onRefresh: () => manager.loadHome(forceRefresh: true),
       child: CustomScrollView(
-        key: const PageStorageKey('cupo_home_scroll'),
+        key: const PageStorageKey('kineo_home_scroll'),
         controller: _scrollController,
         slivers: [
           if (heroItem != null)
             SliverToBoxAdapter(
-              child: _buildHeroStage(heroItem, isWide, topInset, rightInset),
+              child: _buildHeroStage(p, heroItem, isWide, topInset, rightInset),
             )
           else if (manager.isLoadingHome)
-            const SliverToBoxAdapter(
+            SliverToBoxAdapter(
               child: SizedBox(
                 height: 300,
                 child: Center(
-                  child: CircularProgressIndicator(color: CupoColors.red),
+                  child: CircularProgressIndicator(color: p.red),
                 ),
               ),
             ),
@@ -156,19 +190,19 @@ class _HomePageState extends State<HomePage> {
                     vertical: 12,
                   ),
                   decoration: BoxDecoration(
-                    color: CupoColors.surface,
+                    color: p.surface,
                     borderRadius: BorderRadius.circular(14),
-                    border: Border.all(color: CupoColors.hairline),
+                    border: Border.all(color: p.hairline),
                   ),
                   child: Wrap(
                     spacing: 12,
                     runSpacing: 8,
                     crossAxisAlignment: WrapCrossAlignment.center,
                     children: [
-                      const Text(
-                        '欢迎来到 CupO-X 私人影院 · 当前正在浏览豆瓣热播榜单，导入订阅后点片即搜即播',
+                      Text(
+                        '欢迎来到 Kineo 私人影院 · 当前正在浏览豆瓣热播榜单，导入订阅后点片即搜即播',
                         style: TextStyle(
-                          color: CupoColors.textSecondary,
+                          color: p.textSecondary,
                           fontSize: 13,
                         ),
                       ),
@@ -198,25 +232,25 @@ class _HomePageState extends State<HomePage> {
                 child: Container(
                   padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
                   decoration: BoxDecoration(
-                    color: CupoColors.red.withValues(alpha: 0.14),
+                    color: p.red.withValues(alpha: p.isDark ? 0.14 : 0.08),
                     borderRadius: BorderRadius.circular(10),
                     border: Border.all(
-                      color: CupoColors.red.withValues(alpha: 0.4),
+                      color: p.red.withValues(alpha: 0.4),
                     ),
                   ),
                   child: Row(
                     children: [
-                      const Icon(
+                      Icon(
                         Icons.warning_amber_rounded,
-                        color: CupoColors.red,
+                        color: p.red,
                         size: 18,
                       ),
                       const SizedBox(width: 10),
                       Expanded(
                         child: Text(
                           manager.homeError,
-                          style: const TextStyle(
-                            color: CupoColors.textPrimary,
+                          style: TextStyle(
+                            color: p.textPrimary,
                             fontSize: 12.5,
                           ),
                         ),
@@ -241,10 +275,10 @@ class _HomePageState extends State<HomePage> {
                   rightPad,
                   12,
                 ),
-                child: const Text(
+                child: Text(
                   '继续观看',
                   style: TextStyle(
-                    color: CupoColors.textPrimary,
+                    color: p.textPrimary,
                     fontSize: 18,
                     fontWeight: FontWeight.w700,
                   ),
@@ -270,7 +304,14 @@ class _HomePageState extends State<HomePage> {
                           ? '已看 ${formatPlaybackTime(h.positionMs)}'
                           : h.siteName,
                       progress: h.progress > 0 ? h.progress : 0.05,
-                      isPanSource: widget.sourceManager.isPanSiteKey(h.siteKey),
+                      isPanSource: widget.sourceManager.isPanSiteKey(h.siteKey) ??
+                          (h.panProvider.isNotEmpty ? true : null),
+                      onPosterInvalid: (badUrl) => unawaited(
+                        widget.sourceManager.reportBrokenHistoryPoster(
+                          h.vodKey,
+                          badUrl,
+                        ),
+                      ),
                       onTap: () => widget.onResumeHistory(h),
                     );
                   },
@@ -290,10 +331,10 @@ class _HomePageState extends State<HomePage> {
               ),
               child: Row(
                 children: [
-                  const Text(
+                  Text(
                     '热门推荐',
                     style: TextStyle(
-                      color: CupoColors.textPrimary,
+                      color: p.textPrimary,
                       fontSize: 18,
                       fontWeight: FontWeight.w700,
                     ),
@@ -302,19 +343,28 @@ class _HomePageState extends State<HomePage> {
                   if (manager.activeSite != null)
                     Text(
                       manager.activeSite!.name,
-                      style: const TextStyle(
-                        color: CupoColors.textSecondary,
+                      style: TextStyle(
+                        color: p.textSecondary,
                         fontSize: 13,
                       ),
                     ),
                   const Spacer(),
+                  if (widget.onOpenDuanju != null) ...[
+                    TextButton.icon(
+                      key: const ValueKey('home_duanju_hub_btn'),
+                      onPressed: widget.onOpenDuanju,
+                      icon: Icon(Icons.bolt_rounded, size: 16, color: p.red),
+                      label: const Text('短剧聚合'),
+                    ),
+                    const SizedBox(width: 6),
+                  ],
                   if (manager.isLoadingHome)
-                    const SizedBox(
+                    SizedBox(
                       width: 15,
                       height: 15,
                       child: CircularProgressIndicator(
                         strokeWidth: 2,
-                        color: CupoColors.red,
+                        color: p.red,
                       ),
                     ),
                 ],
@@ -329,15 +379,15 @@ class _HomePageState extends State<HomePage> {
                 child: Center(
                   child: Column(
                     children: [
-                      const Icon(
+                      Icon(
                         Icons.movie_filter_outlined,
-                        color: CupoColors.textMuted,
+                        color: p.textMuted,
                         size: 40,
                       ),
                       const SizedBox(height: 10),
-                      const Text(
+                      Text(
                         '当前站源暂无推荐片单，可下拉刷新或切换其他站源',
-                        style: TextStyle(color: CupoColors.textSecondary),
+                        style: TextStyle(color: p.textSecondary),
                       ),
                       const SizedBox(height: 12),
                       OutlinedButton.icon(
@@ -384,12 +434,70 @@ class _HomePageState extends State<HomePage> {
                 ),
               ),
             ),
+          // Hot Short Dramas (热门短剧) aggregated rail when short-drama sites exist
+          if (_duanjuRecommends.isNotEmpty) ...[
+            SliverToBoxAdapter(
+              child: Padding(
+                padding: EdgeInsets.fromLTRB(leftPad, 8, rightPad, 12),
+                child: Row(
+                  children: [
+                    Icon(Icons.bolt_rounded, color: p.red, size: 20),
+                    const SizedBox(width: 6),
+                    Text(
+                      '热门短剧',
+                      style: TextStyle(
+                        color: p.textPrimary,
+                        fontSize: 18,
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                    const Spacer(),
+                    if (widget.onOpenDuanju != null)
+                      TextButton(
+                        onPressed: widget.onOpenDuanju,
+                        child: const Text('全部短剧 ›'),
+                      ),
+                  ],
+                ),
+              ),
+            ),
+            SliverToBoxAdapter(
+              child: SizedBox(
+                height: 244,
+                child: ListView.separated(
+                  scrollDirection: Axis.horizontal,
+                  padding: EdgeInsets.fromLTRB(
+                    leftPad,
+                    0,
+                    rightPad,
+                    24 + bottomInset,
+                  ),
+                  itemCount: _duanjuRecommends.length,
+                  separatorBuilder: (_, _) => const SizedBox(width: 14),
+                  itemBuilder: (_, idx) {
+                    final item = _duanjuRecommends[idx];
+                    return PosterCard(
+                      width: 122,
+                      title: item.title,
+                      posterUrl: item.posterUrl,
+                      remarks: item.remarks.isNotEmpty ? item.remarks : '短剧',
+                      subtitle: item.siteName,
+                      isPanSource:
+                          widget.sourceManager.isPanSiteKey(item.siteKey),
+                      onTap: () => widget.onOpenDetail(item),
+                    );
+                  },
+                ),
+              ),
+            ),
+          ],
         ],
       ),
     );
   }
 
   Widget _buildHeroStage(
+    KineoPalette p,
     VodItem item,
     bool isWide,
     double topInset,
@@ -443,7 +551,7 @@ class _HomePageState extends State<HomePage> {
                         maxLines: 2,
                         overflow: TextOverflow.ellipsis,
                         style: TextStyle(
-                          color: CupoColors.textPrimary,
+                          color: p.textPrimary,
                           fontSize: isWide ? 32 : 24,
                           fontWeight: FontWeight.w800,
                         ),
@@ -456,7 +564,7 @@ class _HomePageState extends State<HomePage> {
                     maxLines: 2,
                     overflow: TextOverflow.ellipsis,
                     style: TextStyle(
-                      color: CupoColors.textPrimary,
+                      color: p.textPrimary,
                       fontSize: isWide ? 32 : 24,
                       fontWeight: FontWeight.w800,
                       height: 1.15,
@@ -470,8 +578,8 @@ class _HomePageState extends State<HomePage> {
                     if (score != null)
                       _HeroTag(
                         label: '★ ${score.toStringAsFixed(1)}',
-                        color: CupoColors.gold,
-                        bg: CupoColors.gold.withValues(alpha: 0.16),
+                        color: p.gold,
+                        bg: p.gold.withValues(alpha: p.isDark ? 0.16 : 0.14),
                       ),
                     if (year.isNotEmpty) _HeroTag(label: year),
                     for (final g in genres.take(3)) _HeroTag(label: g),
@@ -484,8 +592,8 @@ class _HomePageState extends State<HomePage> {
                     overview,
                     maxLines: 2,
                     overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(
-                      color: CupoColors.textSecondary,
+                    style: TextStyle(
+                      color: p.textSecondary,
                       fontSize: 13.5,
                       height: 1.5,
                     ),
@@ -503,7 +611,7 @@ class _HomePageState extends State<HomePage> {
                     OutlinedButton.icon(
                       onPressed: () => widget.onOpenDetail(item),
                       style: OutlinedButton.styleFrom(
-                        backgroundColor: const Color(0x8814171F),
+                        backgroundColor: p.heroOutlinedBg,
                       ),
                       icon: const Icon(Icons.info_outline_rounded, size: 18),
                       label: const Text('更多详情'),
@@ -518,7 +626,11 @@ class _HomePageState extends State<HomePage> {
     );
   }
 
-  Widget _buildOnboarding(bool isWide, EdgeInsets viewPadding) {
+  Widget _buildOnboarding(
+    KineoPalette p,
+    bool isWide,
+    EdgeInsets viewPadding,
+  ) {
     return Center(
       child: SingleChildScrollView(
         padding: EdgeInsets.fromLTRB(
@@ -531,14 +643,14 @@ class _HomePageState extends State<HomePage> {
           constraints: const BoxConstraints(maxWidth: 640),
           padding: EdgeInsets.all(isWide ? 36 : 24),
           decoration: BoxDecoration(
-            color: CupoColors.surface,
+            color: p.surface,
             borderRadius: BorderRadius.circular(22),
-            border: Border.all(color: CupoColors.hairline),
+            border: Border.all(color: p.hairline),
             boxShadow: [
               BoxShadow(
-                color: Colors.black.withValues(alpha: 0.5),
-                blurRadius: 36,
-                offset: const Offset(0, 16),
+                color: p.shadowColor,
+                blurRadius: p.isDark ? 36 : 24,
+                offset: const Offset(0, 14),
               ),
             ],
           ),
@@ -546,21 +658,21 @@ class _HomePageState extends State<HomePage> {
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              const CupoBrandMark(logoSize: 42, fontSize: 24),
+              const KineoBrandMark(logoSize: 42, fontSize: 24),
               const SizedBox(height: 18),
-              const Text(
-                '欢迎来到 CupO-X 私人影院',
+              Text(
+                '欢迎来到 Kineo 私人影院',
                 style: TextStyle(
-                  color: CupoColors.textPrimary,
+                  color: p.textPrimary,
                   fontSize: 24,
                   fontWeight: FontWeight.w800,
                 ),
               ),
               const SizedBox(height: 10),
-              const Text(
+              Text(
                 '当前尚未导入任何站源。你可以一键导入跨平台 TVBox JSON 订阅、手动添加网盘目录站或苹果 CMS 接口，并扫码绑定夸克 / UC 网盘畅享无损 4K 原画硬解播放。',
                 style: TextStyle(
-                  color: CupoColors.textSecondary,
+                  color: p.textSecondary,
                   fontSize: 14,
                   height: 1.65,
                 ),
@@ -598,27 +710,28 @@ class _HomePageState extends State<HomePage> {
 class _HeroTag extends StatelessWidget {
   const _HeroTag({
     required this.label,
-    this.color = CupoColors.textPrimary,
-    this.bg = const Color(0x991C202B),
+    this.color,
+    this.bg,
   });
 
   final String label;
-  final Color color;
-  final Color bg;
+  final Color? color;
+  final Color? bg;
 
   @override
   Widget build(BuildContext context) {
+    final p = context.kineo;
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 3.5),
       decoration: BoxDecoration(
-        color: bg,
+        color: bg ?? p.heroTagBg,
         borderRadius: BorderRadius.circular(7),
-        border: Border.all(color: CupoColors.hairline),
+        border: Border.all(color: p.hairline),
       ),
       child: Text(
         label,
         style: TextStyle(
-          color: color,
+          color: color ?? p.textPrimary,
           fontSize: 11.5,
           fontWeight: FontWeight.w600,
         ),

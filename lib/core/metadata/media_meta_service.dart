@@ -1,10 +1,21 @@
 import 'dart:collection';
 
+import 'package:html/parser.dart' as html_parser;
+
 import '../models/media_meta.dart';
 import '../storage/storage_service.dart';
 import '../utils/http_client.dart';
 import '../utils/poster_url_sanitizer.dart';
 import '../utils/title_cleaner.dart';
+
+class _TimedCacheEntry<T> {
+  const _TimedCacheEntry(this.value, this.expiresAtMs);
+
+  final T value;
+  final int expiresAtMs;
+
+  bool get isFresh => DateTime.now().millisecondsSinceEpoch < expiresAtMs;
+}
 
 class _ScrapeOutcome {
   const _ScrapeOutcome({this.meta, this.networkError = false});
@@ -31,6 +42,10 @@ class MediaMetaService {
 
   final LinkedHashMap<String, MediaMeta> _memLru = LinkedHashMap();
   final Map<String, Future<MediaMeta?>> _inflight = {};
+  final Map<String, _TimedCacheEntry<String>> _doubanIdCache = {};
+  final Map<String, _TimedCacheEntry<DoubanCommentsPage>> _commentsCache = {};
+  final Map<String, _TimedCacheEntry<SmartRecommendationsResult>> _recsCache =
+      {};
   bool _prunedOnce = false;
 
   /// Returns required HTTP headers for loading scraped artwork.
@@ -78,6 +93,9 @@ class MediaMetaService {
 
   void clearMemoryCache() {
     _memLru.clear();
+    _doubanIdCache.clear();
+    _commentsCache.clear();
+    _recsCache.clear();
   }
 
   Future<void> clearAllCache() async {
@@ -144,7 +162,7 @@ class MediaMetaService {
   }
 
   // ---------------------------------------------------------------------------
-  // Keyless Douban Mobile Rexxar Pipeline (CupO 2.0.6)
+  // Keyless Douban Mobile Rexxar Pipeline (Kineo)
   // ---------------------------------------------------------------------------
 
   Future<_ScrapeOutcome> _scrapeDouban(ParsedTitle parsed) async {
@@ -238,16 +256,24 @@ class MediaMetaService {
       }
 
       var rating = 0.0;
+      var voteCount = 0;
+      var runtimeMinutes = 0;
       var overview = '';
       var year = bestYear;
+      var area = '';
+      var director = '';
+      var actor = '';
       var genres = <String>[];
       var posterUrl = bestPoster;
 
       if (detail != null) {
         final ratingObj = detail['rating'];
-        if (ratingObj is Map && ratingObj['value'] is num) {
-          final v = (ratingObj['value'] as num).toDouble();
-          if (v > 0.05) rating = v;
+        if (ratingObj is Map) {
+          if (ratingObj['value'] is num) {
+            final v = (ratingObj['value'] as num).toDouble();
+            if (v > 0.05) rating = v;
+          }
+          voteCount = _toInt(ratingObj['count']);
         }
         final intro = (detail['intro'] ?? '').toString();
         if (intro.trim().isNotEmpty) {
@@ -263,6 +289,23 @@ class MediaMetaService {
               .take(4)
               .toList();
         }
+        final rawCountries = detail['countries'];
+        if (rawCountries is List) {
+          area = rawCountries
+              .map((e) => e.toString().trim())
+              .where((e) => e.isNotEmpty)
+              .take(3)
+              .join(' / ');
+        }
+        final rawDurations = detail['durations'];
+        if (rawDurations is List && rawDurations.isNotEmpty) {
+          final m = RegExp(r'(\d+)').firstMatch(rawDurations.first.toString());
+          if (m != null) {
+            runtimeMinutes = int.tryParse(m.group(1)!) ?? 0;
+          }
+        }
+        director = _extractPeopleNames(detail['directors'], limit: 3);
+        actor = _extractPeopleNames(detail['actors'], limit: 6);
         final detailPoster = _extractDoubanPoster(detail);
         if (detailPoster.isNotEmpty) posterUrl = detailPoster;
       }
@@ -290,10 +333,16 @@ class MediaMetaService {
         meta: MediaMeta(
           cleanTitle: parsed.cleanTitle,
           doubanId: doubanId,
+          mediaType: kind,
           backdropUrl: backdropUrl,
           posterUrl: sanitizedPoster,
           rating: rating,
+          voteCount: voteCount,
+          runtimeMinutes: runtimeMinutes,
           year: year,
+          area: area,
+          director: director,
+          actor: actor,
           genres: genres,
           overview: overview,
           cachedAt: DateTime.now().millisecondsSinceEpoch,
@@ -449,7 +498,7 @@ class MediaMetaService {
       if (id <= 0) return const _ScrapeOutcome();
 
       final detailUrl =
-          'https://api.tmdb.org/3/$mediaType/$id?language=zh-CN&append_to_response=images&include_image_language=zh,en,null$authSuffix';
+          'https://api.tmdb.org/3/$mediaType/$id?language=zh-CN&append_to_response=images,credits&include_image_language=zh,en,null$authSuffix';
       final detail = await _http.getJson(
         detailUrl,
         headers: headers,
@@ -461,6 +510,13 @@ class MediaMetaService {
       final rating = detail['vote_average'] is num
           ? (detail['vote_average'] as num).toDouble()
           : 0.0;
+      final voteCount = _toInt(detail['vote_count']);
+      var runtimeMinutes = _toInt(detail['runtime']);
+      if (runtimeMinutes <= 0 && detail['episode_run_time'] is List) {
+        final ert = detail['episode_run_time'] as List;
+        if (ert.isNotEmpty) runtimeMinutes = _toInt(ert.first);
+      }
+      final status = (detail['status'] ?? '').toString().trim();
       final dateField = mediaType == 'movie' ? 'release_date' : 'first_air_date';
       final dateStr = (detail[dateField] ?? '').toString();
       final year = dateStr.length >= 4 ? dateStr.substring(0, 4) : parsed.year;
@@ -473,6 +529,47 @@ class MediaMetaService {
             if (name.isNotEmpty) genres.add(name);
           }
         }
+      }
+
+      var area = '';
+      if (detail['production_countries'] is List) {
+        final names = <String>[];
+        for (final c in detail['production_countries'] as List) {
+          if (c is Map) {
+            final n = (c['name'] ?? c['iso_3166_1'] ?? '').toString().trim();
+            if (n.isNotEmpty) names.add(n);
+          }
+        }
+        area = names.take(3).join(' / ');
+      } else if (detail['origin_country'] is List) {
+        area = (detail['origin_country'] as List)
+            .map((e) => e.toString().trim())
+            .where((e) => e.isNotEmpty)
+            .take(3)
+            .join(' / ');
+      }
+
+      var director = '';
+      var actor = '';
+      final credits = detail['credits'];
+      if (credits is Map) {
+        if (credits['crew'] is List) {
+          final dirs = <String>[];
+          for (final c in credits['crew'] as List) {
+            if (c is Map &&
+                (c['job'] ?? '').toString().toLowerCase() == 'director') {
+              final n = (c['name'] ?? '').toString().trim();
+              if (n.isNotEmpty && !dirs.contains(n)) dirs.add(n);
+            }
+          }
+          director = dirs.take(3).join(' / ');
+        }
+        if (credits['cast'] is List) {
+          actor = _extractPeopleNames(credits['cast'], limit: 6);
+        }
+      }
+      if (director.isEmpty && detail['created_by'] is List) {
+        director = _extractPeopleNames(detail['created_by'], limit: 3);
       }
 
       var backdropUrl = '';
@@ -499,10 +596,18 @@ class MediaMetaService {
       return _ScrapeOutcome(
         meta: MediaMeta(
           cleanTitle: parsed.cleanTitle,
+          tmdbId: id,
+          mediaType: mediaType,
           backdropUrl: backdropUrl,
           posterUrl: posterUrl,
           rating: rating,
+          voteCount: voteCount,
+          runtimeMinutes: runtimeMinutes,
           year: year,
+          area: area,
+          director: director,
+          actor: actor,
+          status: status,
           genres: genres.take(4).toList(),
           overview: overview,
           clearLogoUrl: clearLogoUrl,
@@ -693,6 +798,674 @@ class MediaMetaService {
     while (_memLru.length > memoryCacheCapacity) {
       _memLru.remove(_memLru.keys.first);
     }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Douban Short Comments & Multi-Source Smart Recommendations (moontv parity)
+  // ---------------------------------------------------------------------------
+
+  /// Resolves a Douban subject ID from a clean/raw title with in-memory caching.
+  Future<String?> resolveDoubanId(
+    String rawTitle, {
+    String rawYear = '',
+  }) async {
+    final parsed = TitleCleaner.parse(rawTitle, rawYear);
+    if (parsed.cleanTitle.isEmpty) return null;
+
+    final memMeta = _lruGet(parsed.cacheKey);
+    if (memMeta != null &&
+        !memMeta.isMiss &&
+        memMeta.doubanId.trim().isNotEmpty) {
+      return memMeta.doubanId.trim();
+    }
+
+    final cached = _doubanIdCache[parsed.cacheKey];
+    if (cached != null && cached.isFresh) {
+      return cached.value.isEmpty ? null : cached.value;
+    }
+
+    final encodedQ = Uri.encodeQueryComponent(parsed.cleanTitle);
+    var doubanId = '';
+
+    try {
+      final decoded = await _http.getJson(
+        'https://m.douban.com/rexxar/api/v2/search/weixin?q=$encodedQ&start=0&count=3',
+        headers: const {'Referer': 'https://m.douban.com/'},
+        mobileUa: true,
+        receiveTimeout: const Duration(seconds: 8),
+      );
+      if (decoded is Map && decoded['items'] is List) {
+        final best = _pickBestDoubanRexxar(decoded['items'] as List, parsed);
+        if (best != null) {
+          doubanId = (best['id'] ?? '').toString().trim();
+        }
+      }
+    } catch (_) {}
+
+    if (doubanId.isEmpty) {
+      try {
+        final decoded = await _http.getJson(
+          'https://movie.douban.com/j/subject_suggest?q=$encodedQ',
+          headers: const {'Referer': 'https://movie.douban.com/'},
+          mobileUa: true,
+          receiveTimeout: const Duration(seconds: 8),
+        );
+        if (decoded is List && decoded.isNotEmpty) {
+          final best = _pickBestDoubanSuggest(decoded, parsed);
+          if (best != null) {
+            doubanId = (best['id'] ?? '').toString().trim();
+          }
+        }
+      } catch (_) {}
+    }
+
+    _doubanIdCache[parsed.cacheKey] = _TimedCacheEntry(
+      doubanId,
+      DateTime.now().millisecondsSinceEpoch +
+          Duration(minutes: doubanId.isEmpty ? 5 : 30).inMilliseconds,
+    );
+    return doubanId.isEmpty ? null : doubanId;
+  }
+
+  /// Fetches paginated Douban short comments using mobile Rexxar `interests`
+  /// JSON API first and falling back to desktop `comments` HTML when needed.
+  Future<DoubanCommentsPage> fetchDoubanComments({
+    String? doubanId,
+    required String title,
+    String rawYear = '',
+    String mediaType = 'movie',
+    int start = 0,
+    int limit = 20,
+    String sort = 'hot', // 'hot' | 'time'
+  }) async {
+    var cleanId = (doubanId ?? '').trim();
+    if (cleanId.isEmpty) {
+      cleanId = (await resolveDoubanId(title, rawYear: rawYear)) ?? '';
+    }
+    if (cleanId.isEmpty) {
+      throw const FormatException('未自动匹配到豆瓣条目');
+    }
+
+    final safeLimit = limit.clamp(1, 50);
+    final safeStart = start < 0 ? 0 : start;
+    final orderBy = sort == 'time' ? 'time' : 'hot';
+    final htmlSort = sort == 'time' ? 'time' : 'new_score';
+    final cacheKey = 'cmt:$cleanId:$safeStart:$safeLimit:$orderBy';
+
+    final cached = _commentsCache[cacheKey];
+    if (cached != null && cached.isFresh) {
+      return cached.value;
+    }
+
+    final kinds =
+        mediaType == 'tv' ? const ['tv', 'movie'] : const ['movie', 'tv'];
+    final referer = 'https://m.douban.com/movie/subject/$cleanId/';
+    Object? lastError;
+
+    for (final kind in kinds) {
+      final apiUrl =
+          'https://m.douban.com/rexxar/api/v2/$kind/$cleanId/interests'
+          '?start=$safeStart&count=$safeLimit&order_by=$orderBy&status=done&for_mobile=1';
+      try {
+        final decoded = await _http.getJson(
+          apiUrl,
+          headers: {'Referer': referer},
+          mobileUa: true,
+          receiveTimeout: const Duration(seconds: 9),
+        );
+        final parsed = parseDoubanRexxarInterests(
+          decoded,
+          start: safeStart,
+          limit: safeLimit,
+          doubanId: cleanId,
+          channel: 'rexxar:$kind',
+        );
+        if (parsed != null && (parsed.comments.isNotEmpty || parsed.total > 0)) {
+          _commentsCache[cacheKey] = _TimedCacheEntry(
+            parsed,
+            DateTime.now().millisecondsSinceEpoch +
+                const Duration(minutes: 10).inMilliseconds,
+          );
+          return parsed;
+        }
+      } catch (e) {
+        lastError = e;
+      }
+    }
+
+    // Fallback: desktop comments HTML (never bypasses anti-bot/CAPTCHA walls)
+    try {
+      final htmlUrl =
+          'https://movie.douban.com/subject/$cleanId/comments'
+          '?start=$safeStart&limit=$safeLimit&status=P&sort=$htmlSort';
+      final html = await _http.getText(
+        htmlUrl,
+        headers: {'Referer': 'https://movie.douban.com/subject/$cleanId/'},
+        mobileUa: false,
+        receiveTimeout: const Duration(seconds: 9),
+      );
+      final parsed = parseDoubanCommentsHtml(
+        html,
+        start: safeStart,
+        limit: safeLimit,
+        doubanId: cleanId,
+        channel: 'html',
+      );
+      if (parsed.comments.isNotEmpty || parsed.total > 0) {
+        _commentsCache[cacheKey] = _TimedCacheEntry(
+          parsed,
+          DateTime.now().millisecondsSinceEpoch +
+              const Duration(minutes: 10).inMilliseconds,
+        );
+        return parsed;
+      }
+    } catch (e) {
+      lastError ??= e;
+    }
+
+    if (lastError != null) {
+      throw FormatException('获取豆瓣短评失败（可能触发频控或网络超时）');
+    }
+    return DoubanCommentsPage(
+      comments: const [],
+      total: 0,
+      start: safeStart,
+      limit: safeLimit,
+      hasMore: false,
+      doubanId: cleanId,
+    );
+  }
+
+  /// Fetches multi-source smart recommendations (`mixed` | `douban` | `tmdb`)
+  /// with deduplication and 20-minute in-memory TTL caching.
+  Future<SmartRecommendationsResult> fetchSmartRecommendations({
+    required String title,
+    String? doubanId,
+    int? tmdbId,
+    String mediaType = 'movie',
+    String year = '',
+    String mode = 'mixed',
+  }) async {
+    final effMode = switch (mode.trim().toLowerCase()) {
+      'douban' => 'douban',
+      'tmdb' => 'tmdb',
+      _ => 'mixed',
+    };
+    final cleanTitle = TitleCleaner.cleanTitle(title);
+    if (cleanTitle.isEmpty &&
+        (doubanId == null || doubanId.trim().isEmpty) &&
+        tmdbId == null) {
+      return SmartRecommendationsResult(mode: effMode, items: const []);
+    }
+
+    final cacheKey =
+        '$effMode|${doubanId ?? ''}|${tmdbId ?? ''}|$mediaType|$cleanTitle';
+    final cached = _recsCache[cacheKey];
+    if (cached != null && cached.isFresh) {
+      return cached.value;
+    }
+
+    final resolvedSources = <String>[];
+    final items = <SmartRecommendationItem>[];
+    final seenTitles = <String>{};
+
+    void pushUnique(SmartRecommendationItem item) {
+      final key = TitleCleaner.normalizeKey(item.title);
+      if (key.isEmpty || !seenTitles.add(key)) return;
+      items.add(item);
+    }
+
+    final wantDouban = effMode == 'douban' || effMode == 'mixed';
+    final wantTmdb = effMode == 'tmdb' || effMode == 'mixed';
+    final tmdbToken = storage.isInitialized ? storage.tmdbToken.trim() : '';
+
+    if (wantDouban) {
+      var effDoubanId = (doubanId ?? '').trim();
+      if (effDoubanId.isEmpty && cleanTitle.isNotEmpty) {
+        effDoubanId =
+            (await resolveDoubanId(cleanTitle, rawYear: year)) ?? '';
+      }
+      if (effDoubanId.isNotEmpty) {
+        final drecs = await _fetchDoubanRecommendations(
+          effDoubanId,
+          mediaType: mediaType,
+        );
+        if (drecs.isNotEmpty) {
+          resolvedSources.add('douban');
+          for (final r in drecs) {
+            pushUnique(r);
+          }
+        }
+      }
+    }
+
+    if (wantTmdb && tmdbToken.isNotEmpty) {
+      final pair = await _resolveTmdbPair(
+        tmdbToken: tmdbToken,
+        tmdbId: tmdbId,
+        mediaType: mediaType,
+        rawTitle: cleanTitle,
+        year: year,
+      );
+      if (pair != null) {
+        final trecs = await _fetchTmdbRecommendations(
+          tmdbToken: tmdbToken,
+          mediaType: pair.mediaType,
+          tmdbId: pair.id,
+        );
+        if (trecs.isNotEmpty) {
+          resolvedSources.add('tmdb');
+          for (final r in trecs) {
+            pushUnique(r);
+          }
+        }
+      }
+    }
+
+    final result = SmartRecommendationsResult(
+      mode: effMode,
+      items: items.take(24).toList(),
+      resolvedSources: resolvedSources,
+    );
+    if (result.items.isNotEmpty) {
+      _recsCache[cacheKey] = _TimedCacheEntry(
+        result,
+        DateTime.now().millisecondsSinceEpoch +
+            const Duration(minutes: 20).inMilliseconds,
+      );
+    }
+    return result;
+  }
+
+  Future<List<SmartRecommendationItem>> _fetchDoubanRecommendations(
+    String doubanId, {
+    String mediaType = 'movie',
+  }) async {
+    final kinds =
+        mediaType == 'tv' ? const ['tv', 'movie'] : const ['movie', 'tv'];
+    final referer = 'https://m.douban.com/movie/subject/$doubanId/';
+    for (final kind in kinds) {
+      try {
+        final decoded = await _http.getJson(
+          'https://m.douban.com/rexxar/api/v2/$kind/$doubanId/recommendations',
+          headers: {'Referer': referer},
+          mobileUa: true,
+          receiveTimeout: const Duration(seconds: 8),
+        );
+        final items = parseDoubanRexxarRecommendations(
+          decoded,
+          defaultMediaType: kind,
+        );
+        if (items.isNotEmpty) return items;
+      } catch (_) {}
+    }
+
+    // HTML fallback
+    try {
+      final html = await _http.getText(
+        'https://movie.douban.com/subject/$doubanId/',
+        headers: {'Referer': 'https://movie.douban.com/'},
+        mobileUa: false,
+        receiveTimeout: const Duration(seconds: 8),
+      );
+      return parseDoubanRecommendationsHtml(html);
+    } catch (_) {
+      return const [];
+    }
+  }
+
+  Future<({String mediaType, int id})?> _resolveTmdbPair({
+    required String tmdbToken,
+    int? tmdbId,
+    required String mediaType,
+    required String rawTitle,
+    required String year,
+  }) async {
+    if (tmdbId != null && tmdbId > 0) {
+      final mt = mediaType == 'tv' ? 'tv' : 'movie';
+      return (mediaType: mt, id: tmdbId);
+    }
+    if (rawTitle.isEmpty) return null;
+    try {
+      final parsed = TitleCleaner.parse(rawTitle, year);
+      final isBearer = tmdbToken.length > 40 || tmdbToken.contains('.');
+      final authSuffix =
+          isBearer ? '' : '&api_key=${Uri.encodeQueryComponent(tmdbToken)}';
+      final headers = <String, String>{
+        if (isBearer) 'Authorization': 'Bearer $tmdbToken',
+      };
+      final q = Uri.encodeQueryComponent(parsed.cleanTitle);
+      final searchData = await _http.getJson(
+        'https://api.tmdb.org/3/search/multi?language=zh-CN&include_adult=false&query=$q$authSuffix',
+        headers: headers,
+        receiveTimeout: const Duration(seconds: 8),
+      );
+      if (searchData is! Map || searchData['results'] is! List) return null;
+      final best = _pickBestTmdb(searchData['results'] as List, parsed);
+      if (best == null) return null;
+      final mt = (best['media_type'] ?? '').toString();
+      final id = _toInt(best['id']);
+      if ((mt != 'movie' && mt != 'tv') || id <= 0) return null;
+      return (mediaType: mt, id: id);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<List<SmartRecommendationItem>> _fetchTmdbRecommendations({
+    required String tmdbToken,
+    required String mediaType,
+    required int tmdbId,
+  }) async {
+    try {
+      final isBearer = tmdbToken.length > 40 || tmdbToken.contains('.');
+      final authSuffix =
+          isBearer ? '' : '&api_key=${Uri.encodeQueryComponent(tmdbToken)}';
+      final headers = <String, String>{
+        if (isBearer) 'Authorization': 'Bearer $tmdbToken',
+      };
+      final decoded = await _http.getJson(
+        'https://api.tmdb.org/3/$mediaType/$tmdbId/recommendations?language=zh-CN&page=1$authSuffix',
+        headers: headers,
+        receiveTimeout: const Duration(seconds: 8),
+      );
+      return parseTmdbRecommendations(decoded, defaultMediaType: mediaType);
+    } catch (_) {
+      return const [];
+    }
+  }
+
+  /// Pure parser for Douban Rexxar `/interests` JSON response.
+  static DoubanCommentsPage? parseDoubanRexxarInterests(
+    dynamic data, {
+    required int start,
+    required int limit,
+    String doubanId = '',
+    String channel = 'rexxar',
+  }) {
+    if (data is! Map) return null;
+    final raw = data['interests'];
+    if (raw is! List) return null;
+    final total = _toInt(data['total']);
+    final comments = <DoubanComment>[];
+
+    for (final it in raw) {
+      if (it is! Map) continue;
+      final content = (it['comment'] ?? '').toString().trim();
+      if (content.isEmpty) continue;
+      final id = (it['id'] ?? '').toString().trim();
+      final user = it['user'];
+      var userName = '豆瓣用户';
+      var userAvatar = '';
+      if (user is Map) {
+        final name = (user['name'] ?? '').toString().trim();
+        if (name.isNotEmpty) userName = name;
+        userAvatar = _normalizeHttpsUrl((user['avatar'] ?? '').toString());
+      }
+      int? rating;
+      final ratingObj = it['rating'];
+      if (ratingObj is Map && ratingObj['value'] is num) {
+        final v = (ratingObj['value'] as num).round().clamp(1, 5);
+        rating = v;
+      }
+      final time = (it['create_time'] ?? '').toString().trim();
+      final votes = _toInt(it['vote_count']);
+      comments.add(
+        DoubanComment(
+          id: id.isNotEmpty ? id : 'cmt_${comments.length}_$start',
+          userName: userName,
+          userAvatar: userAvatar,
+          rating: rating,
+          content: content,
+          time: time,
+          votes: votes,
+        ),
+      );
+    }
+
+    final hasMore =
+        total > 0 ? (start + comments.length < total) : comments.length >= limit;
+    return DoubanCommentsPage(
+      comments: comments,
+      total: total,
+      start: start,
+      limit: limit,
+      hasMore: hasMore,
+      channel: channel,
+      doubanId: doubanId,
+    );
+  }
+
+  /// Pure parser for Douban desktop `/subject/{id}/comments` HTML fallback.
+  static DoubanCommentsPage parseDoubanCommentsHtml(
+    String html, {
+    required int start,
+    required int limit,
+    String doubanId = '',
+    String channel = 'html',
+  }) {
+    final doc = html_parser.parse(html);
+    final items = doc.querySelectorAll('.comment-item');
+    final comments = <DoubanComment>[];
+    final starRe = RegExp(r'allstar(\d)0');
+
+    for (final item in items) {
+      final content = (item.querySelector('.short')?.text ?? '').trim();
+      if (content.isEmpty) continue;
+      final id = (item.attributes['data-cid'] ?? '').trim();
+      final userName =
+          (item.querySelector('.avatar a')?.attributes['title'] ??
+                  item.querySelector('.comment-info a')?.text ??
+                  '豆瓣用户')
+              .trim();
+      final userAvatar = _normalizeHttpsUrl(
+        item.querySelector('.avatar img')?.attributes['src'] ?? '',
+      );
+      int? rating;
+      final ratingClass =
+          item.querySelector('.rating')?.attributes['class'] ?? '';
+      final starMatch = starRe.firstMatch(ratingClass);
+      if (starMatch != null) {
+        rating = int.tryParse(starMatch.group(1)!)?.clamp(1, 5);
+      }
+      final time =
+          (item.querySelector('.comment-info .comment-time')?.text ?? '')
+              .trim();
+      final votesText =
+          (item.querySelector('.votes.vote-count, .votes')?.text ?? '').trim();
+      final votes = int.tryParse(votesText) ?? 0;
+
+      comments.add(
+        DoubanComment(
+          id: id.isNotEmpty ? id : 'html_${comments.length}_$start',
+          userName: userName.isNotEmpty ? userName : '豆瓣用户',
+          userAvatar: userAvatar,
+          rating: rating,
+          content: content,
+          time: time,
+          votes: votes,
+        ),
+      );
+    }
+
+    var total = 0;
+    final totalMatch = RegExp(r'(?:全部\s*(\d+)\s*条|看过\s*\((\d+)\))')
+        .firstMatch(html);
+    if (totalMatch != null) {
+      total =
+          int.tryParse(totalMatch.group(1) ?? totalMatch.group(2) ?? '') ?? 0;
+    }
+
+    final hasMore =
+        total > 0 ? (start + comments.length < total) : comments.length >= limit;
+    return DoubanCommentsPage(
+      comments: comments,
+      total: total,
+      start: start,
+      limit: limit,
+      hasMore: hasMore,
+      channel: channel,
+      doubanId: doubanId,
+    );
+  }
+
+  /// Pure parser for Douban Rexxar `/recommendations` JSON payload.
+  static List<SmartRecommendationItem> parseDoubanRexxarRecommendations(
+    dynamic data, {
+    String defaultMediaType = 'movie',
+  }) {
+    final List<dynamic>? list = data is List
+        ? data
+        : (data is Map && data['items'] is List
+            ? data['items'] as List<dynamic>
+            : null);
+    if (list == null || list.isEmpty) return const [];
+
+    final out = <SmartRecommendationItem>[];
+    for (final raw in list) {
+      if (raw is! Map) continue;
+      final id = (raw['id'] ?? '').toString().trim();
+      final title = (raw['title'] ?? '').toString().trim();
+      if (id.isEmpty || title.isEmpty) continue;
+      var poster = '';
+      if (raw['pic'] is Map) {
+        final pic = raw['pic'] as Map;
+        poster = (pic['large'] ?? pic['normal'] ?? '').toString().trim();
+      }
+      if (poster.isEmpty) {
+        poster = (raw['cover_url'] ?? '').toString().trim();
+      }
+      poster = PosterUrlSanitizer.sanitize(_normalizeHttpsUrl(poster));
+
+      var rating = 0.0;
+      if (raw['rating'] is Map && (raw['rating'] as Map)['value'] is num) {
+        rating = ((raw['rating'] as Map)['value'] as num).toDouble();
+      }
+      final year = (raw['year'] ?? '').toString().trim();
+      final rawType = (raw['type'] ?? '').toString().trim();
+      final mt =
+          (rawType == 'movie' || rawType == 'tv') ? rawType : defaultMediaType;
+
+      out.add(
+        SmartRecommendationItem(
+          title: title,
+          posterUrl: poster,
+          rating: rating > 0.05 ? rating : 0.0,
+          year: year,
+          mediaType: mt,
+          source: 'douban',
+          doubanId: id,
+        ),
+      );
+    }
+    return out;
+  }
+
+  /// Pure parser for Douban desktop `.recommendations-bd dl` HTML fallback.
+  static List<SmartRecommendationItem> parseDoubanRecommendationsHtml(
+    String html,
+  ) {
+    final doc = html_parser.parse(html);
+    final dls = doc.querySelectorAll('.recommendations-bd dl');
+    final idRe = RegExp(r'subject/(\d+)');
+    final out = <SmartRecommendationItem>[];
+
+    for (final dl in dls) {
+      final link = dl.querySelector('dt a');
+      if (link == null) continue;
+      final href = link.attributes['href'] ?? '';
+      final idMatch = idRe.firstMatch(href);
+      if (idMatch == null) continue;
+      final id = idMatch.group(1)!;
+      final title = (dl.querySelector('dd a')?.text ?? '').trim();
+      if (title.isEmpty) continue;
+      final poster = PosterUrlSanitizer.sanitize(
+        _normalizeHttpsUrl(link.querySelector('img')?.attributes['src'] ?? ''),
+      );
+      final rateText = (dl.querySelector('dd .subject-rate')?.text ?? '').trim();
+      final rating = double.tryParse(rateText) ?? 0.0;
+
+      out.add(
+        SmartRecommendationItem(
+          title: title,
+          posterUrl: poster,
+          rating: rating > 0.05 ? rating : 0.0,
+          mediaType: 'movie',
+          source: 'douban',
+          doubanId: id,
+        ),
+      );
+    }
+    return out;
+  }
+
+  /// Pure parser for TMDB `/{movie|tv}/{id}/recommendations` JSON response.
+  static List<SmartRecommendationItem> parseTmdbRecommendations(
+    dynamic data, {
+    String defaultMediaType = 'movie',
+  }) {
+    if (data is! Map || data['results'] is! List) return const [];
+    final out = <SmartRecommendationItem>[];
+    for (final raw in data['results'] as List) {
+      if (raw is! Map) continue;
+      final id = _toInt(raw['id']);
+      if (id <= 0) continue;
+      final rawType = (raw['media_type'] ?? '').toString().trim();
+      final mt =
+          (rawType == 'movie' || rawType == 'tv') ? rawType : defaultMediaType;
+      final title = (raw['title'] ?? raw['name'] ?? '').toString().trim();
+      if (title.isEmpty) continue;
+      final posterPath = (raw['poster_path'] ?? '').toString().trim();
+      final poster =
+          posterPath.isNotEmpty ? 'https://image.tmdb.org/t/p/w342$posterPath' : '';
+      final rating = raw['vote_average'] is num
+          ? (raw['vote_average'] as num).toDouble()
+          : 0.0;
+      final dateStr =
+          (raw['release_date'] ?? raw['first_air_date'] ?? '').toString();
+      final year = dateStr.length >= 4 ? dateStr.substring(0, 4) : '';
+
+      out.add(
+        SmartRecommendationItem(
+          title: title,
+          posterUrl: poster,
+          rating: rating > 0.05 ? rating : 0.0,
+          year: year,
+          mediaType: mt,
+          source: 'tmdb',
+          tmdbId: id,
+        ),
+      );
+    }
+    return out;
+  }
+
+  static String _extractPeopleNames(dynamic rawList, {int limit = 5}) {
+    if (rawList is! List) return '';
+    final names = <String>[];
+    for (final item in rawList) {
+      String name = '';
+      if (item is Map) {
+        name = (item['name'] ?? '').toString().trim();
+      } else {
+        name = item.toString().trim();
+      }
+      if (name.isNotEmpty && !names.contains(name)) {
+        names.add(name);
+        if (names.length >= limit) break;
+      }
+    }
+    return names.join(' / ');
+  }
+
+  static String _normalizeHttpsUrl(String url) {
+    final trimmed = url.trim();
+    if (trimmed.isEmpty) return '';
+    if (trimmed.startsWith('//')) return 'https:$trimmed';
+    if (trimmed.startsWith('http://')) {
+      return 'https://${trimmed.substring(7)}';
+    }
+    return trimmed;
   }
 
   static int _toInt(dynamic value) {

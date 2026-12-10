@@ -1,5 +1,5 @@
-name: cupo_x
-description: "CupO-X — Cross-platform native 4K cinema player (macOS / Windows / iOS / Android / Android TV)."
+name: kineo
+description: "Kineo — Cross-platform native 4K cinema player (macOS / Windows / Linux / iOS / Android / Android TV)."
 # The following line prevents the package from being accidentally published to
 # pub.dev using `flutter pub publish`. This is preferred for private packages.
 publish_to: 'none' # Remove this line if you wish to publish to pub.dev
@@ -16,7 +16,7 @@ publish_to: 'none' # Remove this line if you wish to publish to pub.dev
 # https://developer.apple.com/library/archive/documentation/General/Reference/InfoPlistKeyReference/Articles/CoreFoundationKeys.html
 # In Windows, build-name is used as the major, minor, and patch parts
 # of the product and file versions while build-number is used as the build suffix.
-version: 1.0.17+18
+version: 1.0.18+19
 
 environment:
   sdk: ^3.14.0
@@ -70,7 +70,7 @@ dev_dependencies:
 hooks:
   user_defines:
     cnativeapi:
-      skip_platforms: [android, ios, linux]
+      skip_platforms: [android, ios]
 
 # For information on the generic Dart part of this file, see the
 # following page: https://dart.dev/tools/pub/pubspec

@@ -1,9 +1,11 @@
+import 'dart:async';
+
 import 'package:material_ui/material_ui.dart';
 
 import '../../core/models/playback_models.dart';
 import '../../core/models/vod_item.dart';
 import '../../core/sources/source_manager.dart';
-import '../theme/cupo_theme.dart';
+import '../theme/kineo_theme.dart';
 import '../widgets/poster_card.dart';
 import '../widgets/tv_focusable.dart';
 
@@ -33,6 +35,7 @@ class _LibraryPageState extends State<LibraryPage> {
   void initState() {
     super.initState();
     widget.sourceManager.addListener(_refresh);
+    unawaited(widget.sourceManager.backfillMissingHistoryPosters());
   }
 
   @override
@@ -42,7 +45,9 @@ class _LibraryPageState extends State<LibraryPage> {
   }
 
   void _refresh() {
-    if (mounted) setState(() {});
+    if (!mounted) return;
+    unawaited(widget.sourceManager.backfillMissingHistoryPosters());
+    setState(() {});
   }
 
   Future<void> _confirmClearHistory() async {
@@ -65,13 +70,15 @@ class _LibraryPageState extends State<LibraryPage> {
     );
     if (ok == true) {
       await widget.sourceManager.storage.clearWatchHistory();
+      widget.sourceManager.notifyWatchHistoryChanged();
       if (mounted) setState(() {});
     }
   }
 
   @override
   Widget build(BuildContext context) {
-    final isWide = CupoBreakpoints.isWide(context);
+    final p = context.kineo;
+    final isWide = KineoBreakpoints.isWide(context);
     final storage = widget.sourceManager.storage;
     final history = storage.isInitialized
         ? storage.getWatchHistory()
@@ -102,7 +109,7 @@ class _LibraryPageState extends State<LibraryPage> {
                   padding: const EdgeInsets.symmetric(vertical: 4),
                   child: Row(
                     children: [
-                      CupoFocusPill(
+                      KineoFocusPill(
                         key: const ValueKey('library_seg_history'),
                         label: '观影历史 (${history.length})',
                         selected: _segment == 0,
@@ -115,7 +122,7 @@ class _LibraryPageState extends State<LibraryPage> {
                         onSelect: () => setState(() => _segment = 0),
                       ),
                       const SizedBox(width: 10),
-                      CupoFocusPill(
+                      KineoFocusPill(
                         key: const ValueKey('library_seg_favorites'),
                         label: '我的收藏 (${favorites.length})',
                         selected: _segment == 1,
@@ -139,14 +146,14 @@ class _LibraryPageState extends State<LibraryPage> {
                     padding: const EdgeInsets.symmetric(horizontal: 8),
                     minimumSize: const Size(0, 36),
                   ),
-                  icon: const Icon(
+                  icon: Icon(
                     Icons.delete_sweep_outlined,
                     size: 18,
-                    color: CupoColors.textSecondary,
+                    color: p.textSecondary,
                   ),
                   label: Text(
                     isWide ? '清空历史' : '清空',
-                    style: const TextStyle(color: CupoColors.textSecondary),
+                    style: TextStyle(color: p.textSecondary),
                   ),
                 ),
               ],
@@ -155,8 +162,8 @@ class _LibraryPageState extends State<LibraryPage> {
           const SizedBox(height: 18),
           Expanded(
             child: _segment == 0
-                ? _buildHistoryGrid(history, columns, isWide)
-                : _buildFavoritesGrid(favorites, columns, isWide),
+                ? _buildHistoryGrid(p, history, columns, isWide)
+                : _buildFavoritesGrid(p, favorites, columns, isWide),
           ),
         ],
       ),
@@ -164,24 +171,25 @@ class _LibraryPageState extends State<LibraryPage> {
   }
 
   Widget _buildHistoryGrid(
+    KineoPalette p,
     List<WatchHistoryItem> history,
     int columns,
     bool isWide,
   ) {
     if (history.isEmpty) {
-      return const Center(
+      return Center(
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
             Icon(
               Icons.history_rounded,
               size: 46,
-              color: CupoColors.textMuted,
+              color: p.textMuted,
             ),
-            SizedBox(height: 10),
+            const SizedBox(height: 10),
             Text(
               '还没有观影记录，开始看片后会自动记录精确断点',
-              style: TextStyle(color: CupoColors.textSecondary),
+              style: TextStyle(color: p.textSecondary),
             ),
           ],
         ),
@@ -211,34 +219,40 @@ class _LibraryPageState extends State<LibraryPage> {
               remarks: item.episodeName,
               subtitle: timeStr,
               progress: item.progress > 0 ? item.progress : 0.04,
-              isPanSource: widget.sourceManager.isPanSiteKey(item.siteKey),
+              isPanSource: widget.sourceManager.isPanSiteKey(item.siteKey) ??
+                  (item.panProvider.isNotEmpty ? true : null),
+              onPosterInvalid: (badUrl) => unawaited(
+                widget.sourceManager.reportBrokenHistoryPoster(
+                  item.vodKey,
+                  badUrl,
+                ),
+              ),
               onTap: () => widget.onResumeHistory(item),
             ),
             Positioned(
               top: 6,
               right: 6,
-              child: CupoFocusableBox(
+              child: KineoFocusableBox(
                 onTap: () async {
                   await widget.sourceManager.storage
                       .removeWatchHistory(item.vodKey);
+                  widget.sourceManager.notifyWatchHistoryChanged();
                   if (mounted) setState(() {});
                 },
                 builder: (_, focused, hovered) => Container(
                   padding: const EdgeInsets.all(4),
                   decoration: BoxDecoration(
-                    color: focused
-                        ? CupoColors.red
-                        : const Color(0xCC0A0B0E),
+                    color: focused ? p.red : const Color(0xCC0A0B0E),
                     borderRadius: BorderRadius.circular(14),
                     border: Border.all(
-                      color: focused ? Colors.white : CupoColors.hairline,
+                      color: focused ? Colors.white : KineoColors.hairline,
                       width: focused ? 1.8 : 1.0,
                     ),
                   ),
                   child: const Icon(
                     Icons.close_rounded,
                     size: 14,
-                    color: CupoColors.textPrimary,
+                    color: Colors.white,
                   ),
                 ),
               ),
@@ -250,24 +264,25 @@ class _LibraryPageState extends State<LibraryPage> {
   }
 
   Widget _buildFavoritesGrid(
+    KineoPalette p,
     List<FavoriteItem> favorites,
     int columns,
     bool isWide,
   ) {
     if (favorites.isEmpty) {
-      return const Center(
+      return Center(
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
             Icon(
               Icons.bookmark_border_rounded,
               size: 46,
-              color: CupoColors.textMuted,
+              color: p.textMuted,
             ),
-            SizedBox(height: 10),
+            const SizedBox(height: 10),
             Text(
               '我的片单为空，在影片详情页点击「收藏」即可加入',
-              style: TextStyle(color: CupoColors.textSecondary),
+              style: TextStyle(color: p.textSecondary),
             ),
           ],
         ),
@@ -293,6 +308,12 @@ class _LibraryPageState extends State<LibraryPage> {
               remarks: fav.remarks,
               subtitle: fav.siteName,
               isPanSource: widget.sourceManager.isPanSiteKey(fav.siteKey),
+              onPosterInvalid: (badUrl) => unawaited(
+                widget.sourceManager.reportBrokenHistoryPoster(
+                  fav.vodKey,
+                  badUrl,
+                ),
+              ),
               onTap: () => widget.onOpenDetail(
                 VodItem(
                   id: fav.vodId,
@@ -308,7 +329,7 @@ class _LibraryPageState extends State<LibraryPage> {
             Positioned(
               top: 6,
               right: 6,
-              child: CupoFocusableBox(
+              child: KineoFocusableBox(
                 onTap: () async {
                   await widget.sourceManager.storage
                       .removeFavorite(fav.siteKey, fav.vodId);
@@ -317,19 +338,17 @@ class _LibraryPageState extends State<LibraryPage> {
                 builder: (_, focused, hovered) => Container(
                   padding: const EdgeInsets.all(4),
                   decoration: BoxDecoration(
-                    color: focused
-                        ? CupoColors.red
-                        : const Color(0xCC0A0B0E),
+                    color: focused ? p.red : const Color(0xCC0A0B0E),
                     borderRadius: BorderRadius.circular(14),
                     border: Border.all(
-                      color: focused ? Colors.white : CupoColors.hairline,
+                      color: focused ? Colors.white : KineoColors.hairline,
                       width: focused ? 1.8 : 1.0,
                     ),
                   ),
                   child: const Icon(
                     Icons.close_rounded,
                     size: 14,
-                    color: CupoColors.textPrimary,
+                    color: Colors.white,
                   ),
                 ),
               ),

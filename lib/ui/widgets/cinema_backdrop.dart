@@ -5,10 +5,10 @@ import 'package:material_ui/material_ui.dart';
 
 import '../../core/metadata/media_meta_service.dart';
 import '../../core/models/media_meta.dart';
-import '../theme/cupo_theme.dart';
+import '../theme/kineo_theme.dart';
 
-/// 1:1 Flutter replica of CupO 2.0.4+'s signature top-right 16:9 cinema stage
-/// with 3-direction 100% cloud-mist obsidian feathering and anti-stretch dual
+/// 1:1 Flutter replica of Kineo's signature top-right 16:9 cinema stage
+/// with 3-direction 100% cloud-mist canvas feathering and anti-stretch dual
 /// mode (Mode A: high-res 16:9 landscape still; Mode B: blurred ambient canvas
 /// + crisp original-aspect 2:3 poster card).
 class CinemaBackdrop extends StatelessWidget {
@@ -29,16 +29,16 @@ class CinemaBackdrop extends StatelessWidget {
   final bool compact;
   final Widget? overlay;
 
-  // Exact 8-stop left-edge S-curve feather from CupO CinemaBackdropView.java.
-  static const List<Color> _leftFeatherColors = [
-    Color(0xFF0A0B0E),
-    Color(0xF70A0B0E),
-    Color(0xD90A0B0E),
-    Color(0x990A0B0E),
-    Color(0x470A0B0E),
-    Color(0x140A0B0E),
-    Color(0x000A0B0E),
-    Color(0x000A0B0E),
+  // Exact 8-stop left-edge S-curve feather alpha curve.
+  static const List<int> _leftFeatherAlphas = [
+    0xFF,
+    0xF7,
+    0xD9,
+    0x99,
+    0x47,
+    0x14,
+    0x00,
+    0x00,
   ];
   static const List<double> _leftFeatherStops = [
     0.00,
@@ -51,16 +51,16 @@ class CinemaBackdrop extends StatelessWidget {
     1.00,
   ];
 
-  // Exact 8-stop bottom-edge feather from CupO CinemaBackdropView.java.
-  static const List<Color> _bottomFeatherColors = [
-    Color(0x380A0B0E),
-    Color(0x000A0B0E),
-    Color(0x000A0B0E),
-    Color(0x2E0A0B0E),
-    Color(0x800A0B0E),
-    Color(0xCC0A0B0E),
-    Color(0xF20A0B0E),
-    Color(0xFF0A0B0E),
+  // Exact 8-stop bottom-edge feather alpha curve.
+  static const List<int> _bottomFeatherAlphas = [
+    0x38,
+    0x00,
+    0x00,
+    0x2E,
+    0x80,
+    0xCC,
+    0xF2,
+    0xFF,
   ];
   static const List<double> _bottomFeatherStops = [
     0.00,
@@ -73,19 +73,37 @@ class CinemaBackdrop extends StatelessWidget {
     1.00,
   ];
 
-  // Exact 4-stop bottom-left diagonal corner feather.
-  static const List<Color> _cornerFeatherColors = [
-    Color(0xF20A0B0E),
-    Color(0x9E0A0B0E),
-    Color(0x330A0B0E),
-    Color(0x000A0B0E),
-  ];
+  // Exact 4-stop bottom-left diagonal corner feather alpha curve.
+  static const List<int> _cornerFeatherAlphas = [0xF2, 0x9E, 0x33, 0x00];
   static const List<double> _cornerFeatherStops = [0.00, 0.30, 0.60, 1.00];
+
+  static const List<int> _mobileDarkAlphas = [
+    0x99,
+    0x26,
+    0x22,
+    0x99,
+    0xE6,
+    0xFF,
+  ];
+  static const List<int> _mobileLightAlphas = [
+    0x78,
+    0x1A,
+    0x26,
+    0xBA,
+    0xF0,
+    0xFF,
+  ];
+  static const List<double> _mobileStops = [0.0, 0.16, 0.42, 0.70, 0.88, 1.0];
+
+  static List<Color> _featherColors(Color base, List<int> alphas) => [
+        for (final a in alphas) base.withAlpha(a),
+      ];
 
   @override
   Widget build(BuildContext context) {
+    final p = context.kineo;
     final screenWidth = MediaQuery.sizeOf(context).width;
-    final isWide = screenWidth >= CupoBreakpoints.wide;
+    final isWide = screenWidth >= KineoBreakpoints.wide;
     final backdropUrl = meta?.backdropUrl.trim() ?? '';
     final effectivePoster =
         posterUrl.trim().isNotEmpty ? posterUrl.trim() : (meta?.posterUrl ?? '');
@@ -96,7 +114,7 @@ class CinemaBackdrop extends StatelessWidget {
     );
 
     return Container(
-      color: CupoColors.canvas,
+      color: p.canvas,
       height: height,
       width: double.infinity,
       child: Stack(
@@ -104,6 +122,7 @@ class CinemaBackdrop extends StatelessWidget {
         children: [
           if (isWide)
             _buildWideStage(
+              palette: p,
               stageKey: stageKey,
               hasLandscapeStill: hasLandscapeStill,
               backdropUrl: backdropUrl,
@@ -112,6 +131,7 @@ class CinemaBackdrop extends StatelessWidget {
             )
           else
             _buildMobileStage(
+              palette: p,
               stageKey: stageKey,
               hasLandscapeStill: hasLandscapeStill,
               backdropUrl: backdropUrl,
@@ -127,6 +147,7 @@ class CinemaBackdrop extends StatelessWidget {
   }
 
   Widget _buildWideStage({
+    required KineoPalette palette,
     required Key stageKey,
     required bool hasLandscapeStill,
     required String backdropUrl,
@@ -134,6 +155,7 @@ class CinemaBackdrop extends StatelessWidget {
     required double screenWidth,
   }) {
     final stageWidth = (screenWidth * (compact ? 0.56 : 0.64)).clamp(460.0, 920.0);
+    final canvas = palette.canvas;
 
     return Align(
       alignment: Alignment.topRight,
@@ -171,40 +193,40 @@ class CinemaBackdrop extends StatelessWidget {
                       isWide: true,
                     ),
             ),
-            // Layer 1: Left-edge 8-stop S-curve feather -> 100% obsidian at x=0
-            const IgnorePointer(
+            // Layer 1: Left-edge 8-stop S-curve feather -> 100% canvas at x=0
+            IgnorePointer(
               child: DecoratedBox(
                 decoration: BoxDecoration(
                   gradient: LinearGradient(
                     begin: Alignment.centerLeft,
                     end: Alignment.centerRight,
-                    colors: _leftFeatherColors,
+                    colors: _featherColors(canvas, _leftFeatherAlphas),
                     stops: _leftFeatherStops,
                   ),
                 ),
               ),
             ),
-            // Layer 2: Bottom-edge 8-stop feather -> 100% obsidian at y=h
-            const IgnorePointer(
+            // Layer 2: Bottom-edge 8-stop feather -> 100% canvas at y=h
+            IgnorePointer(
               child: DecoratedBox(
                 decoration: BoxDecoration(
                   gradient: LinearGradient(
                     begin: Alignment.topCenter,
                     end: Alignment.bottomCenter,
-                    colors: _bottomFeatherColors,
+                    colors: _featherColors(canvas, _bottomFeatherAlphas),
                     stops: _bottomFeatherStops,
                   ),
                 ),
               ),
             ),
             // Layer 3: Bottom-left diagonal corner feather melting the lower-left right angle
-            const IgnorePointer(
+            IgnorePointer(
               child: DecoratedBox(
                 decoration: BoxDecoration(
                   gradient: LinearGradient(
                     begin: Alignment.bottomLeft,
-                    end: Alignment(0.16, -0.30),
-                    colors: _cornerFeatherColors,
+                    end: const Alignment(0.16, -0.30),
+                    colors: _featherColors(canvas, _cornerFeatherAlphas),
                     stops: _cornerFeatherStops,
                   ),
                 ),
@@ -217,11 +239,14 @@ class CinemaBackdrop extends StatelessWidget {
   }
 
   Widget _buildMobileStage({
+    required KineoPalette palette,
     required Key stageKey,
     required bool hasLandscapeStill,
     required String backdropUrl,
     required String posterUrl,
   }) {
+    final alphas = palette.isDark ? _mobileDarkAlphas : _mobileLightAlphas;
+
     return Stack(
       fit: StackFit.expand,
       children: [
@@ -253,22 +278,15 @@ class CinemaBackdrop extends StatelessWidget {
                   isWide: false,
                 ),
         ),
-        // Top vignette + smooth bottom fade into obsidian canvas
-        const IgnorePointer(
+        // Top mist + smooth bottom fade into canvas
+        IgnorePointer(
           child: DecoratedBox(
             decoration: BoxDecoration(
               gradient: LinearGradient(
                 begin: Alignment.topCenter,
                 end: Alignment.bottomCenter,
-                colors: [
-                  Color(0x990A0B0E),
-                  Color(0x260A0B0E),
-                  Color(0x220A0B0E),
-                  Color(0x990A0B0E),
-                  Color(0xE60A0B0E),
-                  Color(0xFF0A0B0E),
-                ],
-                stops: [0.0, 0.16, 0.42, 0.70, 0.88, 1.0],
+                colors: _featherColors(palette.canvas, alphas),
+                stops: _mobileStops,
               ),
             ),
           ),
@@ -319,6 +337,7 @@ class _ModeBVerticalPosterStage extends StatelessWidget {
       return const _AmbientFallbackGradient();
     }
 
+    final p = context.kineo;
     final headers = MediaMetaService.imageHeadersFor(posterUrl);
     final posterHeight = compact ? 156.0 : (isWide ? 228.0 : 186.0);
     final posterWidth = posterHeight * 2 / 3;
@@ -331,7 +350,7 @@ class _ModeBVerticalPosterStage extends StatelessWidget {
           child: ImageFiltered(
             imageFilter: ImageFilter.blur(sigmaX: 28, sigmaY: 28),
             child: Opacity(
-              opacity: 0.42,
+              opacity: p.isDark ? 0.42 : 0.24,
               child: CachedNetworkImage(
                 imageUrl: posterUrl,
                 httpHeaders: headers,
@@ -356,12 +375,12 @@ class _ModeBVerticalPosterStage extends StatelessWidget {
               height: posterHeight,
               decoration: BoxDecoration(
                 borderRadius: BorderRadius.circular(14),
-                border: Border.all(color: CupoColors.hairlineStrong),
+                border: Border.all(color: p.hairlineStrong),
                 boxShadow: [
                   BoxShadow(
-                    color: Colors.black.withValues(alpha: 0.65),
-                    blurRadius: 28,
-                    offset: const Offset(0, 12),
+                    color: p.shadowColor,
+                    blurRadius: p.isDark ? 28 : 22,
+                    offset: const Offset(0, 10),
                   ),
                 ],
               ),
@@ -371,13 +390,13 @@ class _ModeBVerticalPosterStage extends StatelessWidget {
                   imageUrl: posterUrl,
                   httpHeaders: headers,
                   fit: BoxFit.cover,
-                  placeholder: (_, _) => Container(color: CupoColors.surface),
+                  placeholder: (_, _) => Container(color: p.surface),
                   errorWidget: (_, _, _) => Container(
-                    color: CupoColors.surface,
+                    color: p.surface,
                     alignment: Alignment.center,
-                    child: const Icon(
+                    child: Icon(
                       Icons.movie_outlined,
-                      color: CupoColors.textMuted,
+                      color: p.textMuted,
                       size: 32,
                     ),
                   ),
@@ -396,15 +415,16 @@ class _AmbientFallbackGradient extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final p = context.kineo;
     return DecoratedBox(
       decoration: BoxDecoration(
         gradient: RadialGradient(
           center: const Alignment(0.55, -0.35),
           radius: 1.1,
           colors: [
-            CupoColors.red.withValues(alpha: 0.16),
-            const Color(0xFF141824),
-            CupoColors.canvas,
+            p.red.withValues(alpha: p.isDark ? 0.16 : 0.08),
+            p.backdropFallbackMid,
+            p.canvas,
           ],
           stops: const [0.0, 0.45, 1.0],
         ),

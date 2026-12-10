@@ -1,0 +1,558 @@
+import 'dart:async';
+
+import 'package:material_ui/material_ui.dart';
+
+import '../../core/models/vod_item.dart';
+import '../../core/sources/duanju_engine.dart';
+import '../../core/sources/source_manager.dart';
+import '../theme/kineo_theme.dart';
+import '../widgets/poster_card.dart';
+import '../widgets/tv_focusable.dart';
+
+/// Dedicated Short Drama (短剧聚合) cinema discovery hub.
+/// Auto-detects short-drama categories across all enabled CMS and Pan HTML
+/// sites, aggregates deduplicated hot recommendations, and supports per-source
+/// & sub-category infinite-scroll browsing plus instant title filtering.
+class DuanjuPage extends StatefulWidget {
+  const DuanjuPage({
+    super.key,
+    required this.sourceManager,
+    required this.onOpenDetail,
+    this.onGoSettings,
+  });
+
+  final SourceManager sourceManager;
+  final ValueChanged<VodItem> onOpenDetail;
+  final VoidCallback? onGoSettings;
+
+  @override
+  State<DuanjuPage> createState() => _DuanjuPageState();
+}
+
+class _DuanjuPageState extends State<DuanjuPage> {
+  final ScrollController _scrollController = ScrollController();
+  final TextEditingController _filterCtrl = TextEditingController();
+
+  List<DuanjuSourceInfo> _sources = const [];
+  final List<VodItem> _items = [];
+  int _selectedSourceIdx = -1; // -1 = aggregated hot recommends across all sources
+  String _selectedSubTypeId = '';
+  int _page = 1;
+  bool _isDetecting = false;
+  bool _isLoading = false;
+  bool _hasMore = false;
+  String _error = '';
+  String _filterQuery = '';
+  int _requestSeq = 0;
+
+  @override
+  void initState() {
+    super.initState();
+    _scrollController.addListener(_onScroll);
+    _detectAndLoad();
+  }
+
+  @override
+  void dispose() {
+    _scrollController.removeListener(_onScroll);
+    _scrollController.dispose();
+    _filterCtrl.dispose();
+    super.dispose();
+  }
+
+  void _onScroll() {
+    if (_selectedSourceIdx < 0 || _isLoading || !_hasMore) return;
+    if (!_scrollController.hasClients) return;
+    final pos = _scrollController.position;
+    if (pos.pixels >= pos.maxScrollExtent - 360) {
+      _loadSourcePage(append: true);
+    }
+  }
+
+  Future<void> _detectAndLoad({bool forceRefresh = false}) async {
+    final seq = ++_requestSeq;
+    setState(() {
+      _isDetecting = true;
+      _error = '';
+    });
+
+    try {
+      final detected = await widget.sourceManager
+          .detectDuanjuSources(forceRefresh: forceRefresh);
+      if (!mounted || seq != _requestSeq) return;
+      setState(() {
+        _sources = detected;
+        _isDetecting = false;
+        if (_selectedSourceIdx >= detected.length) {
+          _selectedSourceIdx = -1;
+          _selectedSubTypeId = '';
+        }
+      });
+
+      if (detected.isEmpty) {
+        setState(() {
+          _items.clear();
+          _hasMore = false;
+        });
+        return;
+      }
+
+      if (_selectedSourceIdx < 0) {
+        await _loadAggregatedRecommends(forceRefresh: forceRefresh);
+      } else {
+        await _loadSourcePage(append: false);
+      }
+    } catch (e) {
+      if (!mounted || seq != _requestSeq) return;
+      setState(() {
+        _isDetecting = false;
+        _error = '扫描短剧源失败：$e';
+      });
+    }
+  }
+
+  Future<void> _loadAggregatedRecommends({bool forceRefresh = false}) async {
+    final seq = ++_requestSeq;
+    setState(() {
+      _selectedSourceIdx = -1;
+      _selectedSubTypeId = '';
+      _isLoading = true;
+      _error = '';
+      _hasMore = false;
+    });
+
+    try {
+      final list = await widget.sourceManager.loadDuanjuRecommends(
+        limit: 36,
+        forceRefresh: forceRefresh,
+      );
+      if (!mounted || seq != _requestSeq) return;
+      setState(() {
+        _items
+          ..clear()
+          ..addAll(list);
+        _isLoading = false;
+      });
+    } catch (e) {
+      if (!mounted || seq != _requestSeq) return;
+      setState(() {
+        _isLoading = false;
+        _error = '加载热门短剧失败：$e';
+      });
+    }
+  }
+
+  Future<void> _selectSource(int idx, {String subTypeId = ''}) async {
+    if (idx < 0 || idx >= _sources.length) {
+      await _loadAggregatedRecommends();
+      return;
+    }
+    setState(() {
+      _selectedSourceIdx = idx;
+      _selectedSubTypeId = subTypeId;
+      _page = 1;
+      _hasMore = true;
+    });
+    await _loadSourcePage(append: false);
+  }
+
+  Future<void> _loadSourcePage({required bool append}) async {
+    if (_selectedSourceIdx < 0 || _selectedSourceIdx >= _sources.length) return;
+    final src = _sources[_selectedSourceIdx];
+    final nextPage = append ? _page + 1 : 1;
+    final seq = ++_requestSeq;
+
+    setState(() {
+      _isLoading = true;
+      if (!append) _error = '';
+    });
+
+    try {
+      final list = await widget.sourceManager.loadDuanjuPage(
+        src,
+        typeId: _selectedSubTypeId.isNotEmpty ? _selectedSubTypeId : src.typeId,
+        page: nextPage,
+      );
+      if (!mounted || seq != _requestSeq) return;
+      setState(() {
+        if (!append) _items.clear();
+        final existing = _items.map((e) => e.vodKey).toSet();
+        var added = 0;
+        for (final item in list) {
+          if (existing.add(item.vodKey)) {
+            _items.add(item);
+            added++;
+          }
+        }
+        _page = nextPage;
+        _hasMore = list.isNotEmpty && added > 0;
+        _isLoading = false;
+      });
+    } catch (e) {
+      if (!mounted || seq != _requestSeq) return;
+      setState(() {
+        _isLoading = false;
+        _hasMore = false;
+        if (!append) _error = '加载「${src.siteName}」短剧失败：$e';
+      });
+    }
+  }
+
+  List<VodItem> get _filteredItems {
+    final kw = _filterQuery.trim().toLowerCase();
+    if (kw.isEmpty) return _items;
+    return _items.where((item) {
+      return item.title.toLowerCase().contains(kw) ||
+          item.remarks.toLowerCase().contains(kw) ||
+          item.typeName.toLowerCase().contains(kw) ||
+          item.siteName.toLowerCase().contains(kw);
+    }).toList();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final p = context.kineo;
+    final isWide = KineoBreakpoints.isWide(context);
+    final viewPadding = MediaQuery.paddingOf(context);
+    final activeSource = (_selectedSourceIdx >= 0 &&
+            _selectedSourceIdx < _sources.length)
+        ? _sources[_selectedSourceIdx]
+        : null;
+    final visibleItems = _filteredItems;
+
+    return Scaffold(
+      backgroundColor: p.canvas,
+      body: Padding(
+        padding: EdgeInsets.fromLTRB(
+          isWide ? 32 : 16,
+          16 + viewPadding.top,
+          (isWide ? 32 : 16) + viewPadding.right,
+          viewPadding.bottom,
+        ),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            // Header row
+            Row(
+              children: [
+                IconButton(
+                  onPressed: () => Navigator.of(context).pop(),
+                  icon: Icon(
+                    Icons.arrow_back_rounded,
+                    color: p.textPrimary,
+                  ),
+                  tooltip: '返回',
+                ),
+                const SizedBox(width: 4),
+                Icon(Icons.bolt_rounded, color: p.red, size: 22),
+                const SizedBox(width: 6),
+                Text(
+                  '短剧聚合',
+                  style: TextStyle(
+                    color: p.textPrimary,
+                    fontSize: 20,
+                    fontWeight: FontWeight.w800,
+                  ),
+                ),
+                const SizedBox(width: 10),
+                if (_sources.isNotEmpty)
+                  Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 9,
+                      vertical: 3,
+                    ),
+                    decoration: BoxDecoration(
+                      color: p.red.withValues(alpha: p.isDark ? 0.18 : 0.10),
+                      borderRadius: BorderRadius.circular(20),
+                    ),
+                    child: Text(
+                      '已发现 ${_sources.length} 个短剧源',
+                      style: TextStyle(
+                        color: p.red,
+                        fontSize: 11.5,
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                  ),
+                const Spacer(),
+                if (isWide)
+                  SizedBox(
+                    width: 220,
+                    height: 36,
+                    child: TextField(
+                      controller: _filterCtrl,
+                      onChanged: (v) => setState(() => _filterQuery = v),
+                      style: TextStyle(color: p.textPrimary, fontSize: 12.5),
+                      decoration: InputDecoration(
+                        hintText: '筛选当前短剧...',
+                        prefixIcon: Icon(
+                          Icons.search_rounded,
+                          size: 16,
+                          color: p.textMuted,
+                        ),
+                        suffixIcon: _filterQuery.isNotEmpty
+                            ? IconButton(
+                                icon: const Icon(Icons.close_rounded, size: 15),
+                                onPressed: () {
+                                  _filterCtrl.clear();
+                                  setState(() => _filterQuery = '');
+                                },
+                              )
+                            : null,
+                        contentPadding: const EdgeInsets.symmetric(
+                          horizontal: 10,
+                          vertical: 0,
+                        ),
+                        isDense: true,
+                      ),
+                    ),
+                  ),
+                const SizedBox(width: 8),
+                OutlinedButton.icon(
+                  key: const ValueKey('duanju_rescan_btn'),
+                  onPressed: _isDetecting
+                      ? null
+                      : () => _detectAndLoad(forceRefresh: true),
+                  icon: _isDetecting
+                      ? SizedBox(
+                          width: 14,
+                          height: 14,
+                          child: CircularProgressIndicator(
+                            strokeWidth: 2,
+                            color: p.red,
+                          ),
+                        )
+                      : const Icon(Icons.radar_rounded, size: 16),
+                  label: Text(_isDetecting ? '扫描中...' : '重新扫描'),
+                ),
+              ],
+            ),
+
+            if (_sources.isNotEmpty) ...[
+              const SizedBox(height: 12),
+              SizedBox(
+                height: 44,
+                child: ListView(
+                  scrollDirection: Axis.horizontal,
+                  padding: const EdgeInsets.symmetric(vertical: 4),
+                  children: [
+                    KineoFocusPill(
+                      key: const ValueKey('duanju_src_all'),
+                      label: '热门聚合',
+                      selected: _selectedSourceIdx == -1,
+                      fontSize: 12.5,
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 14,
+                        vertical: 7,
+                      ),
+                      onSelect: () => _loadAggregatedRecommends(),
+                    ),
+                    for (var i = 0; i < _sources.length; i++) ...[
+                      const SizedBox(width: 8),
+                      KineoFocusPill(
+                        key: ValueKey('duanju_src_$i'),
+                        label:
+                            '${_sources[i].siteName} · ${_sources[i].typeName}',
+                        selected: _selectedSourceIdx == i,
+                        fontSize: 12.5,
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 14,
+                          vertical: 7,
+                        ),
+                        onSelect: () => _selectSource(i),
+                      ),
+                    ],
+                  ],
+                ),
+              ),
+            ],
+
+            if (activeSource != null && activeSource.subCategories.isNotEmpty) ...[
+              const SizedBox(height: 6),
+              SizedBox(
+                height: 38,
+                child: ListView(
+                  scrollDirection: Axis.horizontal,
+                  padding: const EdgeInsets.symmetric(vertical: 3),
+                  children: [
+                    KineoFocusPill(
+                      label: activeSource.typeName,
+                      selected: _selectedSubTypeId.isEmpty,
+                      fontSize: 11.5,
+                      selectedColor: p.secondarySelectedBg,
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 12,
+                        vertical: 5,
+                      ),
+                      onSelect: () =>
+                          _selectSource(_selectedSourceIdx, subTypeId: ''),
+                    ),
+                    for (final sub in activeSource.subCategories) ...[
+                      const SizedBox(width: 6),
+                      KineoFocusPill(
+                        label: sub.typeName,
+                        selected: _selectedSubTypeId == sub.typeId,
+                        fontSize: 11.5,
+                        selectedColor: p.secondarySelectedBg,
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 12,
+                          vertical: 5,
+                        ),
+                        onSelect: () => _selectSource(
+                          _selectedSourceIdx,
+                          subTypeId: sub.typeId,
+                        ),
+                      ),
+                    ],
+                  ],
+                ),
+              ),
+            ],
+
+            const SizedBox(height: 14),
+
+            Expanded(
+              child: _buildBody(p, isWide, visibleItems),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildBody(KineoPalette p, bool isWide, List<VodItem> visibleItems) {
+    if (_isDetecting && _items.isEmpty) {
+      return Center(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            CircularProgressIndicator(color: p.red),
+            const SizedBox(height: 14),
+            Text(
+              '正在并发嗅探站源中的短剧分类...',
+              style: TextStyle(color: p.textSecondary, fontSize: 13.5),
+            ),
+          ],
+        ),
+      );
+    }
+
+    if (_error.isNotEmpty && _items.isEmpty) {
+      return Center(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(Icons.error_outline_rounded, color: p.red, size: 40),
+            const SizedBox(height: 10),
+            Text(
+              _error,
+              textAlign: TextAlign.center,
+              style: TextStyle(color: p.textSecondary, fontSize: 13.5),
+            ),
+            const SizedBox(height: 14),
+            OutlinedButton.icon(
+              onPressed: () => _detectAndLoad(forceRefresh: true),
+              icon: const Icon(Icons.refresh_rounded, size: 16),
+              label: const Text('重试'),
+            ),
+          ],
+        ),
+      );
+    }
+
+    if (_sources.isEmpty) {
+      return Center(
+        child: Padding(
+          padding: const EdgeInsets.all(28),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(Icons.bolt_rounded, color: p.textMuted, size: 48),
+              const SizedBox(height: 12),
+              Text(
+                '暂未发现包含短剧分类的站源',
+                style: TextStyle(
+                  color: p.textPrimary,
+                  fontSize: 16.5,
+                  fontWeight: FontWeight.w700,
+                ),
+              ),
+              const SizedBox(height: 6),
+              Text(
+                '短剧聚合会自动识别已导入苹果 CMS 或网盘站中的「短剧 / 爽剧 / 微短剧」分类。',
+                textAlign: TextAlign.center,
+                style: TextStyle(color: p.textSecondary, fontSize: 13),
+              ),
+              const SizedBox(height: 18),
+              Wrap(
+                spacing: 10,
+                runSpacing: 8,
+                alignment: WrapAlignment.center,
+                children: [
+                  OutlinedButton.icon(
+                    onPressed: () => _detectAndLoad(forceRefresh: true),
+                    icon: const Icon(Icons.radar_rounded, size: 16),
+                    label: const Text('重新扫描'),
+                  ),
+                  if (widget.onGoSettings != null)
+                    FilledButton.icon(
+                      onPressed: () {
+                        Navigator.of(context).pop();
+                        widget.onGoSettings!.call();
+                      },
+                      icon: const Icon(Icons.settings_rounded, size: 16),
+                      label: const Text('前往设置导入站源'),
+                    ),
+                ],
+              ),
+            ],
+          ),
+        ),
+      );
+    }
+
+    if (_isLoading && visibleItems.isEmpty) {
+      return Center(child: CircularProgressIndicator(color: p.red));
+    }
+
+    if (visibleItems.isEmpty) {
+      return Center(
+        child: Text(
+          _filterQuery.trim().isNotEmpty ? '没有匹配该关键词的短剧' : '当前短剧分类暂无片单',
+          style: TextStyle(color: p.textSecondary, fontSize: 13.5),
+        ),
+      );
+    }
+
+    return GridView.builder(
+      controller: _scrollController,
+      padding: const EdgeInsets.only(bottom: 36),
+      gridDelegate: SliverGridDelegateWithMaxCrossAxisExtent(
+        maxCrossAxisExtent: isWide ? 172 : 138,
+        mainAxisSpacing: 16,
+        crossAxisSpacing: 14,
+        childAspectRatio: isWide ? 0.52 : 0.47,
+      ),
+      itemCount: visibleItems.length + (_isLoading ? 1 : 0),
+      itemBuilder: (_, idx) {
+        if (idx >= visibleItems.length) {
+          return Center(
+            child: Padding(
+              padding: const EdgeInsets.all(12),
+              child: CircularProgressIndicator(strokeWidth: 2, color: p.red),
+            ),
+          );
+        }
+        final item = visibleItems[idx];
+        return PosterCard(
+          title: item.title,
+          posterUrl: item.posterUrl,
+          remarks: item.remarks.isNotEmpty ? item.remarks : '短剧',
+          subtitle: item.siteName,
+          isPanSource: widget.sourceManager.isPanSiteKey(item.siteKey),
+          onTap: () => widget.onOpenDetail(item),
+        );
+      },
+    );
+  }
+}

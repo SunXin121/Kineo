@@ -3,7 +3,7 @@ import Cocoa
 import FlutterMacOS
 
 class MainFlutterWindow: NSWindow {
-  private var nativeEdrController: CupoMacNativeEdrController?
+  private var nativeEdrController: KineoMacNativeEdrController?
 
   override func awakeFromNib() {
     let flutterViewController = FlutterViewController()
@@ -20,19 +20,19 @@ class MainFlutterWindow: NSWindow {
 
     RegisterGeneratedPlugins(registry: flutterViewController)
 
-    let registrar = flutterViewController.registrar(forPlugin: "CupoNativeEdrPlugin")
-    let controller = CupoMacNativeEdrController(messenger: registrar.messenger)
+    let registrar = flutterViewController.registrar(forPlugin: "KineoNativeEdrPlugin")
+    let controller = KineoMacNativeEdrController(messenger: registrar.messenger)
     self.nativeEdrController = controller
     registrar.register(
-      CupoMacNativeEdrViewFactory(controller: controller),
-      withId: "com.cupox.player/native_edr_view"
+      KineoMacNativeEdrViewFactory(controller: controller),
+      withId: "com.kineo.app/native_edr_view"
     )
 
     super.awakeFromNib()
   }
 }
 
-private final class CupoMacNativeEdrView: NSView {
+private final class KineoMacNativeEdrView: NSView {
   let playerLayer = AVPlayerLayer()
 
   override init(frame frameRect: NSRect) {
@@ -60,22 +60,22 @@ private final class CupoMacNativeEdrView: NSView {
   }
 }
 
-private final class CupoMacNativeEdrViewFactory: NSObject, FlutterPlatformViewFactory {
-  private weak var controller: CupoMacNativeEdrController?
+private final class KineoMacNativeEdrViewFactory: NSObject, FlutterPlatformViewFactory {
+  private weak var controller: KineoMacNativeEdrController?
 
-  init(controller: CupoMacNativeEdrController) {
+  init(controller: KineoMacNativeEdrController) {
     self.controller = controller
     super.init()
   }
 
   func create(withViewIdentifier viewId: Int64, arguments args: Any?) -> NSView {
-    let view = CupoMacNativeEdrView(frame: .zero)
+    let view = KineoMacNativeEdrView(frame: .zero)
     controller?.attach(layer: view.playerLayer)
     return view
   }
 }
 
-private final class CupoMacNativeEdrController: NSObject {
+private final class KineoMacNativeEdrController: NSObject {
   private let channel: FlutterMethodChannel
   private let player = AVPlayer()
   private weak var attachedLayer: AVPlayerLayer?
@@ -95,7 +95,7 @@ private final class CupoMacNativeEdrController: NSObject {
 
   init(messenger: FlutterBinaryMessenger) {
     self.channel = FlutterMethodChannel(
-      name: "com.cupox.player/native_edr_channel",
+      name: "com.kineo.app/native_edr_channel",
       binaryMessenger: messenger
     )
     super.init()

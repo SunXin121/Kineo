@@ -89,13 +89,13 @@ BEGIN
     BEGIN
         BLOCK "040904e4"
         BEGIN
-            VALUE "CompanyName", "com.cupo" "\0"
-            VALUE "FileDescription", "CupO-X" "\0"
+            VALUE "CompanyName", "com.kineo" "\0"
+            VALUE "FileDescription", "Kineo" "\0"
             VALUE "FileVersion", VERSION_AS_STRING "\0"
-            VALUE "InternalName", "CupO-X" "\0"
-            VALUE "LegalCopyright", "Copyright (C) 2026 com.cupo. All rights reserved." "\0"
-            VALUE "OriginalFilename", "CupO-X.exe" "\0"
-            VALUE "ProductName", "CupO-X" "\0"
+            VALUE "InternalName", "Kineo" "\0"
+            VALUE "LegalCopyright", "Copyright (C) 2026 Kineo Contributors. All rights reserved." "\0"
+            VALUE "OriginalFilename", "Kineo.exe" "\0"
+            VALUE "ProductName", "Kineo" "\0"
             VALUE "ProductVersion", VERSION_AS_STRING "\0"
         END
     END

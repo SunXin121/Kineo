@@ -1,3 +1,81 @@
+class CloudSubtitleRef {
+  const CloudSubtitleRef({
+    required this.provider,
+    required this.fid,
+    required this.fileName,
+    this.fileToken = '',
+    this.pdir = '',
+    this.size = 0,
+    this.language = '',
+    this.label = '',
+  });
+
+  /// Cloud drive provider identifier: `'quark'`, `'uc'`, or `'baidu'`.
+  final String provider;
+
+  /// Cloud file ID (`fid` for Quark/UC, `fs_id` for Baidu).
+  final String fid;
+
+  /// Original subtitle file name including extension (e.g. `S01E01.chs.ass`).
+  final String fileName;
+
+  /// Share file token (`share_fid_token` for Quark/UC, or full share path for Baidu).
+  final String fileToken;
+
+  /// Parent folder ID (Quark/UC) or parent directory path (Baidu).
+  final String pdir;
+
+  final int size;
+  final String language;
+  final String label;
+
+  CloudSubtitleRef copyWith({
+    String? provider,
+    String? fid,
+    String? fileName,
+    String? fileToken,
+    String? pdir,
+    int? size,
+    String? language,
+    String? label,
+  }) {
+    return CloudSubtitleRef(
+      provider: provider ?? this.provider,
+      fid: fid ?? this.fid,
+      fileName: fileName ?? this.fileName,
+      fileToken: fileToken ?? this.fileToken,
+      pdir: pdir ?? this.pdir,
+      size: size ?? this.size,
+      language: language ?? this.language,
+      label: label ?? this.label,
+    );
+  }
+
+  Map<String, dynamic> toJson() => {
+        'provider': provider,
+        'fid': fid,
+        'fileName': fileName,
+        if (fileToken.isNotEmpty) 'fileToken': fileToken,
+        if (pdir.isNotEmpty) 'pdir': pdir,
+        if (size > 0) 'size': size,
+        if (language.isNotEmpty) 'language': language,
+        if (label.isNotEmpty) 'label': label,
+      };
+
+  factory CloudSubtitleRef.fromJson(Map<String, dynamic> json) {
+    return CloudSubtitleRef(
+      provider: (json['provider'] ?? '').toString(),
+      fid: (json['fid'] ?? '').toString(),
+      fileName: (json['fileName'] ?? '').toString(),
+      fileToken: (json['fileToken'] ?? '').toString(),
+      pdir: (json['pdir'] ?? '').toString(),
+      size: json['size'] is num ? (json['size'] as num).toInt() : 0,
+      language: (json['language'] ?? '').toString(),
+      label: (json['label'] ?? '').toString(),
+    );
+  }
+}
+
 class PlayEpisode {
   const PlayEpisode({
     required this.name,
@@ -8,6 +86,9 @@ class PlayEpisode {
     this.panFileToken = '',
     this.panFileName = '',
     this.panStoken = '',
+    this.panFolderPath = '',
+    this.panFileSize = 0,
+    this.panSubtitles = const [],
   });
 
   final String name;
@@ -29,6 +110,15 @@ class PlayEpisode {
   /// Share page `stoken` bound to [panFileToken] during share expansion.
   final String panStoken;
 
+  /// Parent folder path inside the cloud share (e.g. `三体/4K高码` or `1080P`).
+  final String panFolderPath;
+
+  /// Original cloud file size in bytes (used to prefer higher-bitrate copies).
+  final int panFileSize;
+
+  /// Matched external subtitle files discovered in the same cloud share.
+  final List<CloudSubtitleRef> panSubtitles;
+
   bool get isPanLink => panProvider.isNotEmpty;
 
   /// Whether this episode points to an already-expanded individual cloud file
@@ -44,6 +134,9 @@ class PlayEpisode {
     String? panFileToken,
     String? panFileName,
     String? panStoken,
+    String? panFolderPath,
+    int? panFileSize,
+    List<CloudSubtitleRef>? panSubtitles,
   }) {
     return PlayEpisode(
       name: name ?? this.name,
@@ -54,6 +147,9 @@ class PlayEpisode {
       panFileToken: panFileToken ?? this.panFileToken,
       panFileName: panFileName ?? this.panFileName,
       panStoken: panStoken ?? this.panStoken,
+      panFolderPath: panFolderPath ?? this.panFolderPath,
+      panFileSize: panFileSize ?? this.panFileSize,
+      panSubtitles: panSubtitles ?? this.panSubtitles,
     );
   }
 
@@ -66,9 +162,21 @@ class PlayEpisode {
         'panFileToken': panFileToken,
         'panFileName': panFileName,
         'panStoken': panStoken,
+        if (panFolderPath.isNotEmpty) 'panFolderPath': panFolderPath,
+        if (panFileSize > 0) 'panFileSize': panFileSize,
+        if (panSubtitles.isNotEmpty)
+          'panSubtitles': panSubtitles.map((s) => s.toJson()).toList(),
       };
 
   factory PlayEpisode.fromJson(Map<String, dynamic> json) {
+    final subs = <CloudSubtitleRef>[];
+    if (json['panSubtitles'] is List) {
+      for (final item in json['panSubtitles'] as List) {
+        if (item is Map) {
+          subs.add(CloudSubtitleRef.fromJson(Map<String, dynamic>.from(item)));
+        }
+      }
+    }
     return PlayEpisode(
       name: (json['name'] ?? '').toString(),
       url: (json['url'] ?? '').toString(),
@@ -78,6 +186,11 @@ class PlayEpisode {
       panFileToken: (json['panFileToken'] ?? '').toString(),
       panFileName: (json['panFileName'] ?? '').toString(),
       panStoken: (json['panStoken'] ?? '').toString(),
+      panFolderPath: (json['panFolderPath'] ?? '').toString(),
+      panFileSize: json['panFileSize'] is num
+          ? (json['panFileSize'] as num).toInt()
+          : 0,
+      panSubtitles: subs,
     );
   }
 }

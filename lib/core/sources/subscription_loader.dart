@@ -129,7 +129,7 @@ class SubscriptionLoader {
     return parseSubscriptionText(rawText, baseUrl: url);
   }
 
-  /// Pure offline parser for TVBox / CupO-X subscription text (handles comments,
+  /// Pure offline parser for TVBox / Kineo subscription text (handles comments,
   /// BOM, Base64 wrapping, `.jar` filtering, and `lives` extraction).
   SubscriptionImportResult parseSubscriptionText(
     String rawText, {
@@ -333,6 +333,14 @@ class SubscriptionLoader {
     String? baseUrl,
     List<LiveSourceConfig> out,
   ) {
+    final rawEpg = (entry['epg'] ?? entry['epgUrl'] ?? '').toString().trim();
+    final resolvedEpg =
+        rawEpg.isNotEmpty ? _resolveRelativeUrl(baseUrl, rawEpg) : '';
+    final effectiveEpg =
+        (resolvedEpg.startsWith('http://') || resolvedEpg.startsWith('https://'))
+            ? resolvedEpg
+            : '';
+
     final directUrl = (entry['url'] ?? '').toString().trim();
     if (directUrl.isNotEmpty) {
       final resolved = _resolveRelativeUrl(baseUrl, directUrl);
@@ -340,7 +348,13 @@ class SubscriptionLoader {
         final name = (entry['name'] ?? entry['group'] ?? '直播源')
             .toString()
             .trim();
-        out.add(LiveSourceConfig(name: name.isEmpty ? '直播源' : name, url: resolved));
+        out.add(
+          LiveSourceConfig(
+            name: name.isEmpty ? '直播源' : name,
+            url: resolved,
+            epgUrl: effectiveEpg,
+          ),
+        );
       }
       return;
     }
@@ -351,12 +365,20 @@ class SubscriptionLoader {
       for (final ch in channels) {
         if (ch is! Map) continue;
         final chName = (ch['name'] ?? '直播源').toString().trim();
+        final chRawEpg = (ch['epg'] ?? ch['epgUrl'] ?? '').toString().trim();
+        final chResolvedEpg = chRawEpg.isNotEmpty
+            ? _resolveRelativeUrl(baseUrl, chRawEpg)
+            : effectiveEpg;
+        final chEpg = (chResolvedEpg.startsWith('http://') ||
+                chResolvedEpg.startsWith('https://'))
+            ? chResolvedEpg
+            : effectiveEpg;
         final urls = ch['urls'];
         if (urls is! List) continue;
         for (final raw in urls) {
           final s = raw.toString().trim();
           if (s.startsWith('http://') || s.startsWith('https://')) {
-            out.add(LiveSourceConfig(name: chName, url: s));
+            out.add(LiveSourceConfig(name: chName, url: s, epgUrl: chEpg));
           } else if (s.contains('ext=')) {
             final idx = s.indexOf('ext=');
             final b64 = s.substring(idx + 4).split('&').first;
@@ -365,7 +387,9 @@ class SubscriptionLoader {
               final resolved = _resolveRelativeUrl(baseUrl, decoded);
               if (resolved.startsWith('http://') ||
                   resolved.startsWith('https://')) {
-                out.add(LiveSourceConfig(name: chName, url: resolved));
+                out.add(
+                  LiveSourceConfig(name: chName, url: resolved, epgUrl: chEpg),
+                );
               }
             } catch (_) {
               // Ignore invalid base64 ext.

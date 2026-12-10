@@ -12,7 +12,7 @@ class ParsedTitle {
   final String cacheKey;
 }
 
-/// Faithful cross-platform Dart port of CupO TV's battle-tested title/remark cleaner.
+/// Faithful cross-platform Dart port of Kineo's battle-tested title/remark cleaner.
 abstract final class TitleCleaner {
   static final RegExp _yearPattern = RegExp(
     r'(?:^|[\s(\[（【\-_/·])((?:19|20)\d{2})(?:$|[\s)\]）】\-_/·年])',

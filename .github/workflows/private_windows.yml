@@ -32,12 +32,12 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $defines = @{}
           if (-not [string]::IsNullOrWhiteSpace($env:PRIVATE_SUB_URL)) {
-            $defines['CUPO_DEFAULT_SUB_URL'] = $env:PRIVATE_SUB_URL.Trim()
+            $defines['KINEO_DEFAULT_SUB_URL'] = $env:PRIVATE_SUB_URL.Trim()
           }
           if (-not [string]::IsNullOrWhiteSpace($env:PRIVATE_SUB_B64)) {
-            $defines['CUPO_DEFAULT_SUB_B64'] = $env:PRIVATE_SUB_B64.Trim()
+            $defines['KINEO_DEFAULT_SUB_B64'] = $env:PRIVATE_SUB_B64.Trim()
           }
-          $defineFile = Join-Path $env:RUNNER_TEMP 'cupo_private_defines.json'
+          $defineFile = Join-Path $env:RUNNER_TEMP 'kineo_private_defines.json'
           try {
             if ($defines.Count -gt 0) {
               $defines | ConvertTo-Json -Compress | Set-Content -Path $defineFile -Encoding utf8NoBOM
@@ -59,18 +59,18 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $releaseDir = 'build\windows\x64\runner\Release'
-          if (-not (Test-Path "$releaseDir\CupO-X.exe")) {
-            throw "Expected CupO-X.exe not found in $releaseDir"
+          if (-not (Test-Path "$releaseDir\Kineo.exe")) {
+            throw "Expected Kineo.exe not found in $releaseDir"
           }
           New-Item -ItemType Directory -Force -Path dist | Out-Null
-          $zipPath = 'dist\CupO-X-windows-x64-private.zip'
+          $zipPath = 'dist\Kineo-windows-x64-private.zip'
           Compress-Archive -Path "$releaseDir\*" -DestinationPath $zipPath -Force
           Get-Item $zipPath | Format-List Name, Length
 
       - name: Upload private Windows artifact
         uses: actions/upload-artifact@v4
         with:
-          name: CupO-X-windows-x64-private
-          path: dist/CupO-X-windows-x64-private.zip
+          name: Kineo-windows-x64-private
+          path: dist/Kineo-windows-x64-private.zip
           retention-days: 7
           if-no-files-found: error

@@ -4,17 +4,26 @@ import 'package:flutter/foundation.dart';
 
 import '../cloud/local_stream_proxy.dart';
 import '../cloud/pan_resolver.dart';
+import '../danmaku/danmaku_models.dart';
+import '../danmaku/danmaku_service.dart';
 import '../metadata/media_meta_service.dart';
 import '../models/live_models.dart';
 import '../models/playback_models.dart';
 import '../models/site_config.dart';
 import '../models/vod_item.dart';
+import '../pansou/pancheck_service.dart';
+import '../pansou/pansou_models.dart';
+import '../pansou/pansou_service.dart';
+import '../player/m3u8_ad_filter.dart';
+import '../storage/config_backup_service.dart';
 import '../storage/storage_service.dart';
 import '../utils/http_client.dart';
 import '../utils/poster_url_sanitizer.dart';
 import '../utils/title_cleaner.dart';
 import 'cms_source_engine.dart';
 import 'douban_discovery_engine.dart';
+import 'duanju_engine.dart';
+import 'epg_service.dart';
 import 'live_engine.dart';
 import 'pan_site_engine.dart';
 import 'pinyin_suggest_service.dart';
@@ -33,9 +42,15 @@ class SourceManager extends ChangeNotifier {
     PanResolver? panResolver,
     SubscriptionLoader? subscriptionLoader,
     LiveEngine? liveEngine,
+    EpgService? epgService,
+    DuanjuEngine? duanjuEngine,
     MediaMetaService? mediaMetaService,
     DoubanDiscoveryEngine? doubanDiscoveryEngine,
     PinyinSuggestService? pinyinSuggestService,
+    DanmakuService? danmakuService,
+    PansouService? pansouService,
+    PancheckService? pancheckService,
+    ConfigBackupService? configBackupService,
   }) : _http = httpClient ?? HttpClient() {
     _cmsEngine = cmsEngine ?? CmsSourceEngine(httpClient: _http);
     _panResolver = panResolver ??
@@ -51,12 +66,26 @@ class SourceManager extends ChangeNotifier {
     _subscriptionLoader =
         subscriptionLoader ?? SubscriptionLoader(httpClient: _http);
     _liveEngine = liveEngine ?? LiveEngine(httpClient: _http);
+    _epgService = epgService ?? EpgService(storage: storage, httpClient: _http);
+    _duanjuEngine = duanjuEngine ??
+        DuanjuEngine(
+          storage: storage,
+          cmsEngine: _cmsEngine,
+          panSiteEngine: _panSiteEngine,
+        );
     _mediaMetaService = mediaMetaService ??
         MediaMetaService(storage: storage, httpClient: _http);
     _doubanDiscovery =
         doubanDiscoveryEngine ?? DoubanDiscoveryEngine(httpClient: _http);
     _pinyinSuggest =
         pinyinSuggestService ?? PinyinSuggestService(httpClient: _http);
+    _danmakuService =
+        danmakuService ?? DanmakuService(storage: storage, httpClient: _http);
+    _pansouService =
+        pansouService ?? PansouService(storage: storage, httpClient: _http);
+    _pancheckService =
+        pancheckService ?? PancheckService(storage: storage, httpClient: _http);
+    _configBackupService = configBackupService ?? const ConfigBackupService();
   }
 
   final StorageService storage;
@@ -66,9 +95,15 @@ class SourceManager extends ChangeNotifier {
   late final PanResolver _panResolver;
   late final SubscriptionLoader _subscriptionLoader;
   late final LiveEngine _liveEngine;
+  late final EpgService _epgService;
+  late final DuanjuEngine _duanjuEngine;
   late final MediaMetaService _mediaMetaService;
   late final DoubanDiscoveryEngine _doubanDiscovery;
   late final PinyinSuggestService _pinyinSuggest;
+  late final DanmakuService _danmakuService;
+  late final PansouService _pansouService;
+  late final PancheckService _pancheckService;
+  late final ConfigBackupService _configBackupService;
 
   List<SiteConfig> _sites = const [];
   List<LiveSourceConfig> _liveSources = const [];
@@ -77,12 +112,190 @@ class SourceManager extends ChangeNotifier {
   bool _isLoadingHome = false;
   String _homeError = '';
   bool _initialized = false;
+  KineoThemeMode _themeMode = KineoThemeMode.dark;
+  final Set<String> _brokenHistoryPosterUrls = {};
+  final Set<String> _historyPosterBackfillAttempted = {};
+  final Set<String> _historyPosterBackfillInFlight = {};
 
   PanResolver get panResolver => _panResolver;
   LiveEngine get liveEngine => _liveEngine;
+  EpgService get epgService => _epgService;
+  DuanjuEngine get duanjuEngine => _duanjuEngine;
   MediaMetaService get mediaMetaService => _mediaMetaService;
   SubscriptionLoader get subscriptionLoader => _subscriptionLoader;
   PinyinSuggestService get pinyinSuggest => _pinyinSuggest;
+  DanmakuService get danmakuService => _danmakuService;
+  PansouService get pansouService => _pansouService;
+  PancheckService get pancheckService => _pancheckService;
+  ConfigBackupService get configBackupService => _configBackupService;
+
+  /// Set of canonical PanSou cloud codes (`quark`, `uc`, `baidu`) that currently
+  /// have user credentials configured in storage.
+  Set<String> get configuredPanCloudCodes {
+    if (!storage.isInitialized) return const {};
+    return {
+      if (storage.quarkCookie.trim().isNotEmpty) 'quark',
+      if (storage.ucCookie.trim().isNotEmpty) 'uc',
+      if (storage.baiduCookie.trim().isNotEmpty) 'baidu',
+    };
+  }
+
+  Future<void> saveDanmakuSettings(DanmakuSettings settings) async {
+    if (storage.isInitialized) {
+      await storage.saveDanmakuSettings(settings);
+    }
+    _danmakuService.clearMemoryCache();
+    notifyListeners();
+  }
+
+  Future<void> savePansouSettings(PansouSettings settings) async {
+    if (storage.isInitialized) {
+      await storage.savePansouSettings(settings);
+    }
+    _pansouService.clearToken();
+    _pancheckService.clearCache();
+    notifyListeners();
+  }
+
+  Future<void> saveAdFilterConfig(M3u8AdFilterConfig config) async {
+    if (storage.isInitialized) {
+      await storage.saveAdFilterConfig(config);
+    }
+    notifyListeners();
+  }
+
+  Future<void> setDefaultEpgUrl(String url) async {
+    if (storage.isInitialized) {
+      await storage.setDefaultEpgUrl(url);
+    }
+    _epgService.clearMemoryCache();
+    notifyListeners();
+  }
+
+  /// Resolves the effective XMLTV EPG URL for [source] using priority:
+  /// 1. Per-source `source.epgUrl`
+  /// 2. Playlist header `x-tvg-url` / `url-tvg`
+  /// 3. Global default EPG URL in settings
+  String resolveEffectiveEpgUrl({
+    LiveSourceConfig? source,
+    String playlistTvgUrl = '',
+  }) {
+    final sUrl = source?.epgUrl.trim() ?? '';
+    if (sUrl.isNotEmpty) return sUrl;
+    final pUrl = playlistTvgUrl.trim();
+    if (pUrl.isNotEmpty) return pUrl;
+    return storage.isInitialized ? storage.defaultEpgUrl.trim() : '';
+  }
+
+  Future<List<SubtitleTrack>> resolveEpisodeSubtitles(
+    PlayEpisode episode, {
+    int maxTracks = 3,
+  }) {
+    return _panResolver.resolveEpisodeSubtitles(episode, maxTracks: maxTracks);
+  }
+
+  Future<List<DuanjuSourceInfo>> detectDuanjuSources({
+    bool forceRefresh = false,
+  }) {
+    return _duanjuEngine.detectSources(_sites, forceRefresh: forceRefresh);
+  }
+
+  Future<List<VodItem>> loadDuanjuRecommends({
+    int limit = 24,
+    bool forceRefresh = false,
+    bool allowNetworkProbe = true,
+  }) {
+    return _duanjuEngine.fetchRecommends(
+      _sites,
+      limit: limit,
+      forceRefresh: forceRefresh,
+      allowNetworkProbe: allowNetworkProbe,
+    );
+  }
+
+  Future<List<VodItem>> loadDuanjuPage(
+    DuanjuSourceInfo source, {
+    String? typeId,
+    int page = 1,
+  }) async {
+    final site = _findSiteByKey(source.siteKey);
+    if (site == null) return const [];
+    final effectiveTypeId =
+        (typeId != null && typeId.trim().isNotEmpty) ? typeId.trim() : source.typeId;
+    return _duanjuEngine.fetchPage(site, effectiveTypeId, page: page);
+  }
+
+  /// Expands a cloud share link (e.g. from PanSou or direct URL paste) into a
+  /// playable [VodItem] ready for [PlayerPage] or [DetailPage].
+  Future<VodItem> buildPlayableVodFromPanLink({
+    required String shareUrl,
+    String passcode = '',
+    String title = '',
+    String posterUrl = '',
+    String year = '',
+    String cloudCode = '',
+  }) async {
+    final parsed = PanResolver.parsePanUrl(
+      shareUrl,
+      fallbackPasscode: passcode,
+    );
+    if (parsed == null) {
+      throw const FormatException('仅支持直接播放夸克、UC 或百度网盘分享链接');
+    }
+    final cleanTitle = TitleCleaner.cleanTitle(title);
+    var displayTitle = cleanTitle.isNotEmpty
+        ? cleanTitle
+        : (title.trim().isNotEmpty ? title.trim() : '${parsed.provider.displayName}分享');
+
+    final seedEp = PlayEpisode(
+      name: displayTitle,
+      url: parsed.canonicalUrl,
+      passcode: parsed.passcode,
+      panProvider: parsed.provider.id,
+    );
+
+    List<PlaySource> playSources = [
+      PlaySource(
+        name: parsed.provider.displayName,
+        episodes: [seedEp],
+      ),
+    ];
+    try {
+      final expanded = await _panResolver.expandShareEpisodes(seedEp);
+      if (expanded.isNotEmpty) {
+        if (cleanTitle.isEmpty && title.trim().isEmpty) {
+          final inferred = PanResolver.inferTitleFromEpisodes(expanded);
+          if (inferred.isNotEmpty) {
+            displayTitle = inferred;
+          }
+        }
+        final grouped = PanResolver.groupEpisodesByVersion(
+          expanded,
+          baseSourceName: parsed.provider.displayName,
+        );
+        if (grouped.isNotEmpty) {
+          playSources = grouped;
+        }
+      }
+    } catch (_) {
+      // Keep unexpanded share link so PlayerPage surfaces clear auth/error UI.
+    }
+
+    final primaryEpCount =
+        playSources.isNotEmpty ? playSources.first.episodes.length : 1;
+    final siteName = '盘搜 · ${parsed.provider.displayName}';
+    final vodId = '${parsed.provider.id}_${parsed.pwdId}';
+    return VodItem(
+      id: vodId,
+      siteKey: 'pansou',
+      siteName: siteName,
+      title: displayTitle,
+      posterUrl: posterUrl,
+      year: year,
+      remarks: primaryEpCount > 1 ? '共 $primaryEpCount 集' : '网盘直链',
+      playSources: playSources,
+    );
+  }
 
   List<SiteConfig> get sites => List<SiteConfig>.unmodifiable(_sites);
 
@@ -99,6 +312,7 @@ class SourceManager extends ChangeNotifier {
   bool get isLoadingHome => _isLoadingHome;
   String get homeError => _homeError;
   bool get isInitialized => _initialized;
+  KineoThemeMode get themeMode => _themeMode;
 
   /// Returns true once the user has bound Quark, UC, or Baidu cloud drive Cookie.
   bool get hasCloudDriveBound =>
@@ -114,6 +328,9 @@ class SourceManager extends ChangeNotifier {
     final trimmed = siteKey.trim();
     if (trimmed.isEmpty || DoubanDiscoveryEngine.isDoubanSiteKey(trimmed)) {
       return null;
+    }
+    if (trimmed == 'pansou' || trimmed.startsWith('pansou:')) {
+      return true;
     }
     for (final s in _sites) {
       if (s.key == trimmed) return s.type == SiteType.panHtml;
@@ -148,6 +365,7 @@ class SourceManager extends ChangeNotifier {
           .toList(),
     );
     _liveSources = storage.getLiveSources();
+    _themeMode = storage.themeMode;
     _activeSiteKey = storage.activeSiteKey;
     if (_activeSiteKey.isEmpty) {
       _activeSiteKey = DoubanDiscoveryEngine.siteKey;
@@ -162,7 +380,56 @@ class SourceManager extends ChangeNotifier {
     }
 
     _initialized = true;
+    unawaited(storage.clearDanmakuCache(expiredOnly: true).catchError((_) => 0));
+    unawaited(storage.clearSubtitleCache(expiredOnly: true).catchError((_) => 0));
     notifyListeners();
+  }
+
+  /// Synchronizes all in-memory sites, live sources, theme mode, active site,
+  /// and service caches with [storage] after a full configuration import.
+  Future<void> reloadFromStorage({bool refreshHome = false}) async {
+    if (!storage.isInitialized) {
+      await storage.init();
+    }
+    final previousActiveKey = _activeSiteKey;
+    _sites = _sortSitesByOrder(
+      storage
+          .getSites()
+          .where((s) => !DoubanDiscoveryEngine.isDoubanSiteKey(s.key))
+          .toList(),
+    );
+    _liveSources = storage.getLiveSources();
+    _themeMode = storage.themeMode;
+    _activeSiteKey = storage.activeSiteKey.trim();
+    if (_activeSiteKey.isEmpty ||
+        (!DoubanDiscoveryEngine.isDoubanSiteKey(_activeSiteKey) &&
+            !_sites.any((s) => s.key == _activeSiteKey))) {
+      _activeSiteKey = DoubanDiscoveryEngine.siteKey;
+      await storage.setActiveSiteKey(_activeSiteKey);
+    }
+
+    _danmakuService.clearMemoryCache();
+    _pansouService.clearToken();
+    _pancheckService.clearCache();
+    _epgService.clearMemoryCache();
+    _duanjuEngine.invalidateCache();
+    unawaited(storage.clearDuanjuSourcesCache().catchError((_) {}));
+
+    final current = activeSite;
+    if (current != null) {
+      final cached = await storage.readHomeSnapshot(current.key);
+      if (cached != null && !cached.isEmpty) {
+        _homeData = cached;
+      } else if (previousActiveKey != _activeSiteKey) {
+        _homeData = const HomePageData();
+      }
+    }
+
+    _initialized = true;
+    notifyListeners();
+    if (refreshHome) {
+      unawaited(loadHome(forceRefresh: true));
+    }
   }
 
   /// Imports a remote subscription / single CMS / Pan HTML URL, persists sites
@@ -224,6 +491,8 @@ class SourceManager extends ChangeNotifier {
     updated.insert(0, site);
     _sites = updated;
     await storage.saveSites(_sites);
+    _duanjuEngine.invalidateCache();
+    unawaited(storage.clearDuanjuSourcesCache().catchError((_) {}));
     if (_activeSiteKey.isEmpty) {
       _activeSiteKey = site.key;
       await storage.setActiveSiteKey(_activeSiteKey);
@@ -245,6 +514,8 @@ class SourceManager extends ChangeNotifier {
       ..removeWhere((s) => s.key == siteKey);
     _sites = updated;
     await storage.saveSites(_sites);
+    _duanjuEngine.invalidateCache();
+    unawaited(storage.clearDuanjuSourcesCache().catchError((_) {}));
     if (_activeSiteKey == siteKey) {
       _activeSiteKey = _sites.isNotEmpty ? _sites.first.key : '';
       await storage.setActiveSiteKey(_activeSiteKey);
@@ -305,6 +576,173 @@ class SourceManager extends ChangeNotifier {
         concurrency: concurrency,
         sitesOverride: sitesOverride,
       );
+
+  Future<void> setThemeMode(KineoThemeMode mode) async {
+    if (_themeMode == mode &&
+        (!storage.isInitialized || storage.themeMode == mode)) {
+      return;
+    }
+    _themeMode = mode;
+    if (storage.isInitialized) {
+      await storage.setThemeMode(mode);
+    }
+    notifyListeners();
+  }
+
+  Future<void> toggleDarkLight({required bool isCurrentlyDark}) {
+    return setThemeMode(
+      isCurrentlyDark ? KineoThemeMode.light : KineoThemeMode.dark,
+    );
+  }
+
+  /// Notifies listeners (HomePage "继续观看" & LibraryPage "观影历史") when
+  /// watch history is updated, consolidated, or cleared.
+  void notifyWatchHistoryChanged() {
+    notifyListeners();
+  }
+
+  static bool _isGenericCloudTitle(String title) {
+    final t = title.trim();
+    if (t.isEmpty || t.contains('://')) return true;
+    return RegExp(
+      r'^(?:夸克|UC|百度)(?:\s*网盘)?\s*分享(?:\s+[A-Za-z0-9_-]+)?$',
+      caseSensitive: false,
+    ).hasMatch(t);
+  }
+
+  /// Marks [badUrl] as broken for a history/favorite card and immediately
+  /// attempts to replace it with a scraped Douban/TMDB cover poster.
+  Future<void> reportBrokenHistoryPoster(String vodKey, String badUrl) async {
+    final trimmed = badUrl.trim();
+    if (trimmed.isNotEmpty) {
+      _brokenHistoryPosterUrls.add(trimmed);
+    }
+    _historyPosterBackfillAttempted
+        .removeWhere((sig) => sig.startsWith('$vodKey::'));
+    await backfillMissingHistoryPosters();
+  }
+
+  /// Lazily scrapes and persists cover posters (via [MediaMetaService]) for any
+  /// watch history or favorite items whose `posterUrl` is empty, a lazy-load
+  /// placeholder, or failed to load at runtime (common for PanSou / cloud-drive
+  /// items). Deduplicated and bounded so it never hammers remote metadata APIs.
+  Future<void> backfillMissingHistoryPosters({int maxItems = 12}) async {
+    if (!storage.isInitialized) return;
+    final canScrape =
+        storage.doubanScrapeEnabled || storage.tmdbToken.trim().isNotEmpty;
+    if (!canScrape) return;
+
+    final jobs = <({
+      bool isHistory,
+      String vodKey,
+      String title,
+      String year,
+      String currentPoster,
+      bool forceReplace,
+    })>[];
+
+    bool needsCover(String rawUrl) {
+      final sanitized = PosterUrlSanitizer.sanitize(rawUrl);
+      if (sanitized.isEmpty) return true;
+      return _brokenHistoryPosterUrls.contains(sanitized) ||
+          _brokenHistoryPosterUrls.contains(rawUrl.trim());
+    }
+
+    for (final h in storage.getWatchHistory()) {
+      if (jobs.length >= maxItems) break;
+      if (!needsCover(h.posterUrl)) continue;
+      final cleanTitle = TitleCleaner.cleanTitle(h.title);
+      if (_isGenericCloudTitle(cleanTitle)) continue;
+      final sig = '${h.vodKey}::${h.posterUrl.trim()}';
+      if (_historyPosterBackfillAttempted.contains(sig) ||
+          _historyPosterBackfillInFlight.contains(sig)) {
+        continue;
+      }
+      jobs.add((
+        isHistory: true,
+        vodKey: h.vodKey,
+        title: cleanTitle,
+        year: h.year,
+        currentPoster: h.posterUrl.trim(),
+        forceReplace: h.posterUrl.trim().isNotEmpty,
+      ));
+    }
+
+    for (final f in storage.getFavorites()) {
+      if (jobs.length >= maxItems) break;
+      if (!needsCover(f.posterUrl)) continue;
+      final cleanTitle = TitleCleaner.cleanTitle(f.title);
+      if (_isGenericCloudTitle(cleanTitle)) continue;
+      final sig = 'fav::${f.vodKey}::${f.posterUrl.trim()}';
+      if (_historyPosterBackfillAttempted.contains(sig) ||
+          _historyPosterBackfillInFlight.contains(sig)) {
+        continue;
+      }
+      jobs.add((
+        isHistory: false,
+        vodKey: f.vodKey,
+        title: cleanTitle,
+        year: f.year,
+        currentPoster: f.posterUrl.trim(),
+        forceReplace: f.posterUrl.trim().isNotEmpty,
+      ));
+    }
+
+    if (jobs.isEmpty) return;
+
+    var nextIdx = 0;
+    const concurrency = 2;
+    final workerCount = jobs.length < concurrency ? jobs.length : concurrency;
+    var anyUpdated = false;
+
+    Future<void> worker() async {
+      while (true) {
+        if (nextIdx >= jobs.length) return;
+        final job = jobs[nextIdx++];
+        final sig = job.isHistory
+            ? '${job.vodKey}::${job.currentPoster}'
+            : 'fav::${job.vodKey}::${job.currentPoster}';
+        if (!_historyPosterBackfillInFlight.add(sig)) continue;
+        try {
+          final meta = await _mediaMetaService.fetchMeta(
+            job.title,
+            rawYear: job.year,
+          );
+          final scrapedPoster = PosterUrlSanitizer.sanitize(
+            meta?.posterUrl ?? '',
+          );
+          if (scrapedPoster.isNotEmpty &&
+              !_brokenHistoryPosterUrls.contains(scrapedPoster)) {
+            final changed = job.isHistory
+                ? await storage.patchWatchHistoryMetadata(
+                    vodKey: job.vodKey,
+                    posterUrl: scrapedPoster,
+                    year: meta?.year,
+                    tmdbId: meta?.tmdbId?.toString(),
+                    mediaType: meta?.mediaType,
+                    forceReplacePoster: job.forceReplace,
+                  )
+                : await storage.patchFavoritePoster(
+                    vodKey: job.vodKey,
+                    posterUrl: scrapedPoster,
+                    forceReplace: job.forceReplace,
+                  );
+            if (changed) anyUpdated = true;
+          }
+        } catch (_) {
+          // Best-effort cover backfill; ignore transient scrape failures.
+        } finally {
+          _historyPosterBackfillInFlight.remove(sig);
+          _historyPosterBackfillAttempted.add(sig);
+        }
+      }
+    }
+
+    await Future.wait(List.generate(workerCount, (_) => worker()));
+    if (anyUpdated) {
+      notifyWatchHistoryChanged();
+    }
+  }
 
   Future<void> setActiveSite(String siteKey, {bool refreshHome = true}) async {
     if (siteKey == _activeSiteKey && !_homeData.isEmpty && !refreshHome) return;
@@ -442,22 +880,90 @@ class SourceManager extends ChangeNotifier {
     }
 
     final expandedSources = <PlaySource>[];
+    final usedSourceNames = <String>{};
+    void addUniqueSource(PlaySource src) {
+      var name = src.name.trim().isNotEmpty ? src.name.trim() : '播放线路';
+      if (!usedSourceNames.add(name)) {
+        var suffix = 2;
+        while (!usedSourceNames.add('$name #$suffix')) {
+          suffix++;
+        }
+        name = '$name #$suffix';
+      }
+      expandedSources.add(src.copyWith(name: name));
+    }
+
     for (final source in detailed.playSources) {
-      final expandedEpisodes = <PlayEpisode>[];
+      final hasUnexpandedPan =
+          source.episodes.any((ep) => ep.isPanLink && !ep.isExpandedPanFile);
+      final hasExpandedPan =
+          source.episodes.any((ep) => ep.isExpandedPanFile);
+
+      if (!hasUnexpandedPan && !hasExpandedPan) {
+        addUniqueSource(source);
+        continue;
+      }
+
+      if (!hasUnexpandedPan && hasExpandedPan) {
+        final grouped = PanResolver.groupEpisodesByVersion(
+          source.episodes,
+          baseSourceName: source.name,
+        );
+        for (final g in grouped) {
+          addUniqueSource(g);
+        }
+        continue;
+      }
+
+      final unexpandedCount = source.episodes
+          .where((ep) => ep.isPanLink && !ep.isExpandedPanFile)
+          .length;
+      final remainingEpisodes = <PlayEpisode>[];
+      final splitSources = <PlaySource>[];
+
       for (final ep in source.episodes) {
         if (ep.isPanLink && !ep.isExpandedPanFile) {
           try {
             final children = await _panResolver.expandShareEpisodes(ep);
-            expandedEpisodes.addAll(children);
+            final grouped = PanResolver.groupEpisodesByVersion(
+              children,
+              baseSourceName: source.name,
+              fallbackVersionLabel: unexpandedCount > 1 ? ep.name : '',
+            );
+            if (grouped.length > 1 ||
+                (unexpandedCount > 1 &&
+                    grouped.length == 1 &&
+                    grouped.first.episodes.length > 1)) {
+              splitSources.addAll(grouped);
+            } else if (grouped.isNotEmpty) {
+              remainingEpisodes.addAll(grouped.first.episodes);
+            }
           } catch (_) {
             // Keep unexpanded share link so user still sees it and gets a clear message on play.
-            expandedEpisodes.add(ep);
+            remainingEpisodes.add(ep);
           }
         } else {
-          expandedEpisodes.add(ep);
+          remainingEpisodes.add(ep);
         }
       }
-      expandedSources.add(source.copyWith(episodes: expandedEpisodes));
+
+      if (remainingEpisodes.isNotEmpty) {
+        final groupedRemaining = remainingEpisodes.any((e) => e.isExpandedPanFile)
+            ? PanResolver.groupEpisodesByVersion(
+                remainingEpisodes,
+                baseSourceName: source.name,
+              )
+            : [source.copyWith(episodes: remainingEpisodes)];
+        splitSources.addAll(groupedRemaining);
+      }
+
+      if (splitSources.isEmpty) {
+        addUniqueSource(source);
+      } else {
+        for (final s in splitSources) {
+          addUniqueSource(s);
+        }
+      }
     }
 
     return detailed.copyWith(playSources: expandedSources);
@@ -469,6 +975,10 @@ class SourceManager extends ChangeNotifier {
 
   Future<List<LiveGroup>> loadLivePlaylist(LiveSourceConfig source) {
     return _liveEngine.fetchFromUrl(source.url);
+  }
+
+  Future<LivePlaylistData> loadLivePlaylistWithMeta(LiveSourceConfig source) {
+    return _liveEngine.fetchWithMeta(source.url);
   }
 
   /// Concurrent multi-site real-time aggregate search.
@@ -830,6 +1340,8 @@ class SourceManager extends ChangeNotifier {
             .toList(),
       );
       await storage.saveSites(_sites);
+      _duanjuEngine.invalidateCache();
+      unawaited(storage.clearDuanjuSourcesCache().catchError((_) {}));
       if (_activeSiteKey.isEmpty) {
         _activeSiteKey = DoubanDiscoveryEngine.siteKey;
         await storage.setActiveSiteKey(_activeSiteKey);

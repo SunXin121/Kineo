@@ -4,13 +4,15 @@ import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../core/cloud/pan_resolver.dart';
+import '../../core/history/play_record_matcher.dart';
 import '../../core/models/media_meta.dart';
 import '../../core/models/playback_models.dart';
 import '../../core/models/vod_item.dart';
 import '../../core/sources/source_manager.dart';
 import '../../core/utils/title_cleaner.dart';
-import '../theme/cupo_theme.dart';
+import '../theme/kineo_theme.dart';
 import '../widgets/cinema_backdrop.dart';
+import '../widgets/pansou_panel.dart';
 import '../widgets/tv_focusable.dart';
 import 'player_page.dart';
 
@@ -246,12 +248,14 @@ class _DetailPageState extends State<DetailPage> {
   late VodItem _vod;
   MediaMeta? _meta;
   WatchHistoryItem? _history;
+  SyncedResumeResult? _syncedResume;
   bool _isFavorite = false;
   bool _isLoadingDetail = true;
   bool _synopsisExpanded = false;
   bool _reversedOrder = false;
   int _selectedRouteIndex = 0;
   int _selectedChunkIndex = 0;
+  int _resourceTab = 0; // 0 = 站源线路, 1 = 网盘搜索 (PanSou)
 
   @override
   void initState() {
@@ -263,11 +267,14 @@ class _DetailPageState extends State<DetailPage> {
 
   void _refreshLocalState() {
     final storage = widget.sourceManager.storage;
-    _history = storage.findWatchHistory(_vod.siteKey, _vod.id);
+    _history = storage.findWatchHistoryForVod(_vod);
+    _syncedResume = _history != null
+        ? PlayRecordMatcher.resolveSyncedResume(_history!, _vod)
+        : null;
     _isFavorite = storage.isFavorite(_vod.siteKey, _vod.id);
-    if (_history != null && _vod.playSources.isNotEmpty) {
+    if (_syncedResume != null && _vod.playSources.isNotEmpty) {
       _selectedRouteIndex =
-          _history!.routeIndex.clamp(0, _vod.playSources.length - 1);
+          _syncedResume!.routeIndex.clamp(0, _vod.playSources.length - 1);
     }
   }
 
@@ -283,7 +290,10 @@ class _DetailPageState extends State<DetailPage> {
 
     metaFuture.then((meta) {
       if (mounted && meta != null) {
-        setState(() => _meta = meta);
+        setState(() {
+          _meta = meta;
+          _refreshLocalState();
+        });
       }
     }).catchError((_) {});
 
@@ -293,10 +303,8 @@ class _DetailPageState extends State<DetailPage> {
       setState(() {
         _vod = detailed;
         _isLoadingDetail = false;
-        if (_history != null && _vod.playSources.isNotEmpty) {
-          _selectedRouteIndex =
-              _history!.routeIndex.clamp(0, _vod.playSources.length - 1);
-        } else {
+        _refreshLocalState();
+        if (_syncedResume == null) {
           _selectedRouteIndex = 0;
         }
       });
@@ -306,6 +314,9 @@ class _DetailPageState extends State<DetailPage> {
   }
 
   Future<void> _toggleFavorite() async {
+    final poster = _vod.posterUrl.trim().isNotEmpty
+        ? _vod.posterUrl
+        : (_meta?.posterUrl ?? '');
     final added = await widget.sourceManager.storage.toggleFavorite(
       FavoriteItem(
         vodKey: _vod.vodKey,
@@ -313,9 +324,9 @@ class _DetailPageState extends State<DetailPage> {
         siteName: _vod.siteName,
         vodId: _vod.id,
         title: TitleCleaner.cleanTitle(_vod.title),
-        posterUrl: _vod.posterUrl,
+        posterUrl: poster,
         remarks: _vod.remarks,
-        year: _vod.year,
+        year: _vod.year.isNotEmpty ? _vod.year : (_meta?.year ?? ''),
         addedAt: DateTime.now().millisecondsSinceEpoch,
       ),
     );
@@ -345,10 +356,17 @@ class _DetailPageState extends State<DetailPage> {
           initialRouteIndex: routeIndex,
           initialEpisodeIndex: episodeIndex,
           initialPositionMs: positionMs,
+          initialMeta: _meta,
           onOpenCloudSettings: () {
             Navigator.of(context).maybePop();
             widget.onOpenCloudSettings?.call();
           },
+          onSearchTitle: widget.onSearchSameTitle == null
+              ? null
+              : (q) {
+                  Navigator.of(context).maybePop();
+                  widget.onSearchSameTitle?.call(q);
+                },
         ),
       ),
     );
@@ -406,10 +424,15 @@ class _DetailPageState extends State<DetailPage> {
     }
     final bound = !_routeNeedsCloudBinding(source);
     final bindTag = bound ? '已绑定' : '未绑·点此扫码';
+    final rawName = source.name.trim();
+    final routeTitle = rawName.isNotEmpty &&
+            (rawName.contains(pan.displayName) || rawName.contains('·'))
+        ? rawName
+        : pan.displayName;
     if (pan == PanProvider.baidu) {
-      return '百度网盘 ($count) · $bindTag · 自动: SVIP原画/普通1080P';
+      return '$routeTitle ($count) · $bindTag · 自动: SVIP原画/普通1080P';
     }
-    return '${pan.displayName} ($count) · $bindTag';
+    return '$routeTitle ($count) · $bindTag';
   }
 
   String _bindingPromptForRoute(PlaySource source) {
@@ -428,7 +451,8 @@ class _DetailPageState extends State<DetailPage> {
 
   @override
   Widget build(BuildContext context) {
-    final isWide = CupoBreakpoints.isWide(context);
+    final p = context.kineo;
+    final isWide = KineoBreakpoints.isWide(context);
     final viewPadding = MediaQuery.paddingOf(context);
     final cleanTitle = TitleCleaner.cleanTitle(_vod.title);
     final effectiveYear =
@@ -457,7 +481,7 @@ class _DetailPageState extends State<DetailPage> {
       bindings: <ShortcutActivator, VoidCallback>{
         // Keep Escape / browserBack for desktop keyboards; Android TV hardware
         // KEYCODE_BACK natively pops this route once via didPopRoute without
-        // leaking a second back event to the underlying CupoShell.
+        // leaking a second back event to the underlying KineoShell.
         const SingleActivator(LogicalKeyboardKey.escape): () {
           Navigator.of(context).maybePop();
         },
@@ -468,7 +492,7 @@ class _DetailPageState extends State<DetailPage> {
       child: Focus(
         canRequestFocus: false,
         child: Scaffold(
-          backgroundColor: CupoColors.canvas,
+          backgroundColor: p.canvas,
           body: Stack(
             children: [
               CustomScrollView(
@@ -506,7 +530,7 @@ class _DetailPageState extends State<DetailPage> {
                                       maxLines: 2,
                                       overflow: TextOverflow.ellipsis,
                                       style: TextStyle(
-                                        color: CupoColors.textPrimary,
+                                        color: p.textPrimary,
                                         fontSize: isWide ? 34 : 24,
                                         fontWeight: FontWeight.w800,
                                         height: 1.15,
@@ -521,9 +545,10 @@ class _DetailPageState extends State<DetailPage> {
                                           _MetaPill(
                                             text:
                                                 '★ ${parsedScore.toStringAsFixed(1)}',
-                                            color: CupoColors.gold,
-                                            background: CupoColors.gold
-                                                .withValues(alpha: 0.16),
+                                            color: p.gold,
+                                            background: p.gold.withValues(
+                                              alpha: p.isDark ? 0.16 : 0.14,
+                                            ),
                                           ),
                                         if (effectiveYear.isNotEmpty)
                                           _MetaPill(text: effectiveYear),
@@ -560,7 +585,7 @@ class _DetailPageState extends State<DetailPage> {
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
                           const SizedBox(height: 8),
-                          _buildActionBar(),
+                          _buildActionBar(p),
                           if (cleanDirector.isNotEmpty ||
                               cleanActor.isNotEmpty) ...[
                             const SizedBox(height: 18),
@@ -569,8 +594,8 @@ class _DetailPageState extends State<DetailPage> {
                                 '导演：$cleanDirector',
                                 maxLines: 1,
                                 overflow: TextOverflow.ellipsis,
-                                style: const TextStyle(
-                                  color: CupoColors.textSecondary,
+                                style: TextStyle(
+                                  color: p.textSecondary,
                                   fontSize: 13,
                                 ),
                               ),
@@ -580,8 +605,8 @@ class _DetailPageState extends State<DetailPage> {
                                 '主演：$cleanActor',
                                 maxLines: 2,
                                 overflow: TextOverflow.ellipsis,
-                                style: const TextStyle(
-                                  color: CupoColors.textSecondary,
+                                style: TextStyle(
+                                  color: p.textSecondary,
                                   fontSize: 13,
                                 ),
                               ),
@@ -589,7 +614,7 @@ class _DetailPageState extends State<DetailPage> {
                           ],
                           if (overview.isNotEmpty) ...[
                             const SizedBox(height: 12),
-                            CupoFocusableBox(
+                            KineoFocusableBox(
                               onTap: () => setState(
                                 () => _synopsisExpanded = !_synopsisExpanded,
                               ),
@@ -600,12 +625,12 @@ class _DetailPageState extends State<DetailPage> {
                                 ),
                                 decoration: BoxDecoration(
                                   color: focused
-                                      ? Colors.white.withValues(alpha: 0.06)
+                                      ? p.hoverFill
                                       : Colors.transparent,
                                   borderRadius: BorderRadius.circular(10),
                                   border: Border.all(
                                     color: focused
-                                        ? Colors.white.withValues(alpha: 0.85)
+                                        ? p.focusBorder
                                         : Colors.transparent,
                                     width: 1.5,
                                   ),
@@ -617,8 +642,8 @@ class _DetailPageState extends State<DetailPage> {
                                       overview,
                                       maxLines: _synopsisExpanded ? 20 : 3,
                                       overflow: TextOverflow.ellipsis,
-                                      style: const TextStyle(
-                                        color: CupoColors.textSecondary,
+                                      style: TextStyle(
+                                        color: p.textSecondary,
                                         fontSize: 14,
                                         height: 1.6,
                                       ),
@@ -626,8 +651,8 @@ class _DetailPageState extends State<DetailPage> {
                                     const SizedBox(height: 4),
                                     Text(
                                       _synopsisExpanded ? '收起简介' : '展开完整简介',
-                                      style: const TextStyle(
-                                        color: CupoColors.textPrimary,
+                                      style: TextStyle(
+                                        color: p.textPrimary,
                                         fontSize: 12,
                                         fontWeight: FontWeight.w600,
                                       ),
@@ -638,7 +663,13 @@ class _DetailPageState extends State<DetailPage> {
                             ),
                           ],
                           const SizedBox(height: 24),
-                          _buildRoutesAndEpisodes(activeSource, isWide),
+                          _buildResourceSection(
+                            p,
+                            activeSource,
+                            isWide,
+                            cleanTitle: cleanTitle,
+                            effectiveYear: effectiveYear,
+                          ),
                           const SizedBox(height: 48),
                         ],
                       ),
@@ -655,7 +686,7 @@ class _DetailPageState extends State<DetailPage> {
                   bottom: false,
                   child: Padding(
                     padding: const EdgeInsets.only(top: 16, left: 20),
-                    child: CupoFocusableBox(
+                    child: KineoFocusableBox(
                       ensureVisibleOnFocus: false,
                       onTap: () => Navigator.of(context).maybePop(),
                       builder: (_, focused, hovered) => ClipRRect(
@@ -670,29 +701,29 @@ class _DetailPageState extends State<DetailPage> {
                             ),
                             decoration: BoxDecoration(
                               color: focused || hovered
-                                  ? const Color(0xDD222736)
-                                  : const Color(0xB814171F),
+                                  ? p.floatingGlassHoverBg
+                                  : p.floatingGlassBg,
                               borderRadius: BorderRadius.circular(24),
                               border: Border.all(
                                 color: focused
-                                    ? Colors.white
-                                    : CupoColors.hairlineStrong,
+                                    ? p.focusBorder
+                                    : p.hairlineStrong,
                                 width: focused ? 2.0 : 1.0,
                               ),
                             ),
-                            child: const Row(
+                            child: Row(
                               mainAxisSize: MainAxisSize.min,
                               children: [
                                 Icon(
                                   Icons.arrow_back_ios_new_rounded,
                                   size: 15,
-                                  color: Colors.white,
+                                  color: p.textPrimary,
                                 ),
-                                SizedBox(width: 6),
+                                const SizedBox(width: 6),
                                 Text(
                                   '返回',
                                   style: TextStyle(
-                                    color: Colors.white,
+                                    color: p.textPrimary,
                                     fontSize: 13,
                                     fontWeight: FontWeight.w600,
                                   ),
@@ -713,10 +744,13 @@ class _DetailPageState extends State<DetailPage> {
     );
   }
 
-  Widget _buildActionBar() {
-    final hasResume = _history != null && _history!.positionMs > 3000;
+  Widget _buildActionBar(KineoPalette p) {
+    final synced = _syncedResume;
+    final hasResume = _history != null &&
+        (_history!.positionMs > 3000 || _history!.episodeIndex > 0);
+    final resumePosMs = synced?.positionMs ?? _history?.positionMs ?? 0;
     final primaryLabel = hasResume
-        ? '继续播放 ${_history!.episodeName} ${formatPlaybackTime(_history!.positionMs)}'
+        ? '继续播放 ${_history!.episodeName}${resumePosMs > 0 ? ' ${formatPlaybackTime(resumePosMs)}' : ''}'
         : '立即播放';
 
     return Wrap(
@@ -726,11 +760,11 @@ class _DetailPageState extends State<DetailPage> {
         FilledButton.icon(
           autofocus: true,
           onPressed: () {
-            if (hasResume) {
+            if (hasResume && synced != null) {
               _openPlayer(
-                routeIndex: _history!.routeIndex,
-                episodeIndex: _history!.episodeIndex,
-                positionMs: _history!.positionMs,
+                routeIndex: synced.routeIndex,
+                episodeIndex: synced.episodeIndex,
+                positionMs: synced.positionMs,
               );
             } else {
               _openPlayer(routeIndex: _selectedRouteIndex, episodeIndex: 0);
@@ -744,7 +778,7 @@ class _DetailPageState extends State<DetailPage> {
           icon: Icon(
             _isFavorite ? Icons.bookmark_rounded : Icons.bookmark_border_rounded,
             size: 18,
-            color: _isFavorite ? CupoColors.gold : CupoColors.textPrimary,
+            color: _isFavorite ? p.gold : p.textPrimary,
           ),
           label: Text(_isFavorite ? '已收藏' : '收藏'),
         ),
@@ -766,10 +800,111 @@ class _DetailPageState extends State<DetailPage> {
     );
   }
 
-  Widget _buildRoutesAndEpisodes(PlaySource? activeSource, bool isWide) {
+  Future<void> _openPansouVod(VodItem panVod) async {
+    final history = widget.sourceManager.storage.findWatchHistoryForVod(panVod);
+    final synced = history != null
+        ? PlayRecordMatcher.resolveSyncedResume(history, panVod)
+        : null;
+    await Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => PlayerPage.vod(
+          sourceManager: widget.sourceManager,
+          vod: panVod,
+          initialRouteIndex: synced?.routeIndex ?? 0,
+          initialEpisodeIndex: synced?.episodeIndex ?? 0,
+          initialPositionMs: synced?.positionMs ?? 0,
+          initialMeta: _meta,
+          onOpenCloudSettings: () {
+            Navigator.of(context).maybePop();
+            widget.onOpenCloudSettings?.call();
+          },
+          onSearchTitle: widget.onSearchSameTitle == null
+              ? null
+              : (q) {
+                  Navigator.of(context).maybePop();
+                  widget.onSearchSameTitle?.call(q);
+                },
+        ),
+      ),
+    );
+    if (mounted) {
+      setState(_refreshLocalState);
+    }
+  }
+
+  Widget _buildResourceSection(
+    KineoPalette p,
+    PlaySource? activeSource,
+    bool isWide, {
+    required String cleanTitle,
+    required String effectiveYear,
+  }) {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Row(
+          children: [
+            KineoFocusPill(
+              key: const ValueKey('detail_tab_routes'),
+              label: '播放线路',
+              selected: _resourceTab == 0,
+              autoSelectOnFocus: false,
+              fontSize: 13,
+              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 7),
+              onSelect: () => setState(() => _resourceTab = 0),
+            ),
+            const SizedBox(width: 10),
+            KineoFocusPill(
+              key: const ValueKey('detail_tab_pansou'),
+              leading: Icon(
+                Icons.cloud_outlined,
+                size: 15,
+                color: _resourceTab == 1 ? Colors.white : p.gold,
+              ),
+              label: '网盘搜索 (PanSou)',
+              selected: _resourceTab == 1,
+              autoSelectOnFocus: false,
+              fontSize: 13,
+              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 7),
+              onSelect: () => setState(() => _resourceTab = 1),
+            ),
+          ],
+        ),
+        const SizedBox(height: 16),
+        if (_resourceTab == 1)
+          PansouPanel(
+            key: ValueKey('detail_pansou_$cleanTitle'),
+            sourceManager: widget.sourceManager,
+            keyword: cleanTitle,
+            autoSearch: true,
+            posterUrl: _vod.posterUrl.trim().isNotEmpty
+                ? _vod.posterUrl
+                : (_meta?.posterUrl ?? ''),
+            year: effectiveYear,
+            onPlayVod: _openPansouVod,
+            onOpenSettings: () {
+              Navigator.of(context).maybePop();
+              widget.onOpenCloudSettings?.call();
+            },
+            onOpenCloudSettings: () {
+              Navigator.of(context).maybePop();
+              widget.onOpenCloudSettings?.call();
+            },
+          )
+        else
+          _buildRoutesAndEpisodes(p, activeSource, isWide),
+      ],
+    );
+  }
+
+  Widget _buildRoutesAndEpisodes(
+    KineoPalette p,
+    PlaySource? activeSource,
+    bool isWide,
+  ) {
     if (_isLoadingDetail && _vod.playSources.isEmpty) {
-      return const Padding(
-        padding: EdgeInsets.symmetric(vertical: 28),
+      return Padding(
+        padding: const EdgeInsets.symmetric(vertical: 28),
         child: Row(
           children: [
             SizedBox(
@@ -777,13 +912,13 @@ class _DetailPageState extends State<DetailPage> {
               height: 18,
               child: CircularProgressIndicator(
                 strokeWidth: 2.2,
-                color: CupoColors.red,
+                color: p.red,
               ),
             ),
-            SizedBox(width: 12),
+            const SizedBox(width: 12),
             Text(
               '正在加载片源线路并展开网盘分集...',
-              style: TextStyle(color: CupoColors.textSecondary, fontSize: 13.5),
+              style: TextStyle(color: p.textSecondary, fontSize: 13.5),
             ),
           ],
         ),
@@ -794,13 +929,13 @@ class _DetailPageState extends State<DetailPage> {
       return Container(
         padding: const EdgeInsets.all(20),
         decoration: BoxDecoration(
-          color: CupoColors.surface,
+          color: p.surface,
           borderRadius: BorderRadius.circular(14),
-          border: Border.all(color: CupoColors.hairline),
+          border: Border.all(color: p.hairline),
         ),
-        child: const Text(
+        child: Text(
           '当前站点未解析到可播放线路，可点击上方「搜同名」切换其他站源。',
-          style: TextStyle(color: CupoColors.textSecondary),
+          style: TextStyle(color: p.textSecondary),
         ),
       );
     }
@@ -831,36 +966,36 @@ class _DetailPageState extends State<DetailPage> {
         // Route switcher pills
         Row(
           children: [
-            const Text(
+            Text(
               '播放线路',
               style: TextStyle(
-                color: CupoColors.textPrimary,
+                color: p.textPrimary,
                 fontSize: 16,
                 fontWeight: FontWeight.w700,
               ),
             ),
             if (_isLoadingDetail) ...[
               const SizedBox(width: 10),
-              const SizedBox(
+              SizedBox(
                 width: 14,
                 height: 14,
                 child: CircularProgressIndicator(
                   strokeWidth: 2,
-                  color: CupoColors.red,
+                  color: p.red,
                 ),
               ),
             ],
           ],
         ),
         const SizedBox(height: 10),
-        SingleChildScrollView(
-          scrollDirection: Axis.horizontal,
+        Padding(
           padding: const EdgeInsets.symmetric(vertical: 4),
-          child: Row(
+          child: Wrap(
+            spacing: 10,
+            runSpacing: 8,
             children: [
-              for (var i = 0; i < _vod.playSources.length; i++) ...[
-                if (i > 0) const SizedBox(width: 10),
-                CupoFocusPill(
+              for (var i = 0; i < _vod.playSources.length; i++)
+                KineoFocusPill(
                   key: ValueKey('detail_route_$i'),
                   label: _buildRoutePillLabel(_vod.playSources[i]),
                   selected: i == _selectedRouteIndex,
@@ -872,7 +1007,6 @@ class _DetailPageState extends State<DetailPage> {
                     });
                   },
                 ),
-              ],
             ],
           ),
         ),
@@ -882,19 +1016,19 @@ class _DetailPageState extends State<DetailPage> {
           Container(
             padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
             decoration: BoxDecoration(
-              color: CupoColors.gold.withValues(alpha: 0.1),
+              color: p.gold.withValues(alpha: 0.1),
               borderRadius: BorderRadius.circular(12),
-              border: Border.all(color: CupoColors.gold.withValues(alpha: 0.35)),
+              border: Border.all(color: p.gold.withValues(alpha: 0.35)),
             ),
             child: Row(
               children: [
-                const Icon(Icons.cloud_outlined, color: CupoColors.gold),
+                Icon(Icons.cloud_outlined, color: p.gold),
                 const SizedBox(width: 12),
                 Expanded(
                   child: Text(
                     _bindingPromptForRoute(activeSource),
-                    style: const TextStyle(
-                      color: CupoColors.textPrimary,
+                    style: TextStyle(
+                      color: p.textPrimary,
                       fontSize: 13,
                     ),
                   ),
@@ -921,7 +1055,7 @@ class _DetailPageState extends State<DetailPage> {
               children: [
                 for (var c = 0; c < chunkCount; c++) ...[
                   if (c > 0) const SizedBox(width: 8),
-                  CupoFocusPill(
+                  KineoFocusPill(
                     key: ValueKey('detail_chunk_$c'),
                     label:
                         '${c * _pageChunkSize + 1}-${((c + 1) * _pageChunkSize).clamp(1, ordered.length)}',
@@ -929,7 +1063,7 @@ class _DetailPageState extends State<DetailPage> {
                     autoSelectOnFocus: true,
                     fontSize: 12,
                     borderRadius: 8,
-                    selectedColor: CupoColors.surfaceElevated,
+                    selectedColor: p.secondarySelectedBg,
                     padding: const EdgeInsets.symmetric(
                       horizontal: 12,
                       vertical: 6,
@@ -969,9 +1103,10 @@ class _DetailPageState extends State<DetailPage> {
               itemCount: visible.length,
               itemBuilder: (_, idx) {
                 final entry = visible[idx];
-                final isResumedEp = _history != null &&
-                    _history!.routeIndex == _selectedRouteIndex &&
-                    _history!.episodeIndex == entry.originalIndex;
+                final synced = _syncedResume;
+                final isResumedEp = synced != null &&
+                    synced.routeIndex == _selectedRouteIndex &&
+                    synced.episodeIndex == entry.originalIndex;
                 final fullName = entry.ep.panFileName.isNotEmpty
                     ? entry.ep.panFileName
                     : entry.ep.name;
@@ -980,34 +1115,32 @@ class _DetailPageState extends State<DetailPage> {
                 return Tooltip(
                   message: fullName,
                   waitDuration: const Duration(milliseconds: 350),
-                  child: CupoFocusableBox(
+                  child: KineoFocusableBox(
                     onTap: () => _openPlayer(
                       routeIndex: _selectedRouteIndex,
                       episodeIndex: entry.originalIndex,
-                      positionMs: isResumedEp ? _history!.positionMs : 0,
+                      positionMs: isResumedEp ? synced.positionMs : 0,
                     ),
                     builder: (_, focused, hovered) => AnimatedContainer(
                       duration: const Duration(milliseconds: 140),
                       padding: const EdgeInsets.symmetric(horizontal: 12),
                       decoration: BoxDecoration(
                         color: isResumedEp
-                            ? CupoColors.red.withValues(alpha: 0.22)
+                            ? p.red.withValues(alpha: p.isDark ? 0.22 : 0.12)
                             : (focused || hovered
-                                ? CupoColors.surfaceElevated
-                                : CupoColors.surface),
+                                ? p.surfaceElevated
+                                : p.surface),
                         borderRadius: BorderRadius.circular(10),
                         border: Border.all(
                           color: focused
-                              ? Colors.white
-                              : (isResumedEp
-                                  ? CupoColors.red
-                                  : CupoColors.hairline),
+                              ? p.focusBorder
+                              : (isResumedEp ? p.red : p.hairline),
                           width: focused ? 2.0 : (isResumedEp ? 1.3 : 1.0),
                         ),
                         boxShadow: focused
                             ? [
                                 BoxShadow(
-                                  color: Colors.white.withValues(alpha: 0.16),
+                                  color: p.focusGlow,
                                   blurRadius: 10,
                                 ),
                               ]
@@ -1022,10 +1155,10 @@ class _DetailPageState extends State<DetailPage> {
                             : MainAxisAlignment.center,
                         children: [
                           if (isResumedEp) ...[
-                            const Icon(
+                            Icon(
                               Icons.play_arrow_rounded,
                               size: 16,
-                              color: CupoColors.red,
+                              color: p.red,
                             ),
                             const SizedBox(width: 4),
                           ],
@@ -1035,9 +1168,11 @@ class _DetailPageState extends State<DetailPage> {
                               maxLines: 1,
                               overflow: TextOverflow.ellipsis,
                               style: TextStyle(
-                                color: isResumedEp || focused
-                                    ? Colors.white
-                                    : CupoColors.textPrimary,
+                                color: isResumedEp
+                                    ? (p.isDark ? Colors.white : p.red)
+                                    : (focused
+                                        ? p.textEmphasis
+                                        : p.textPrimary),
                                 fontSize: 13,
                                 fontWeight: isResumedEp || focused
                                     ? FontWeight.w700
@@ -1064,27 +1199,28 @@ class _DetailPageState extends State<DetailPage> {
 class _MetaPill extends StatelessWidget {
   const _MetaPill({
     required this.text,
-    this.color = CupoColors.textPrimary,
-    this.background = const Color(0x991C202B),
+    this.color,
+    this.background,
   });
 
   final String text;
-  final Color color;
-  final Color background;
+  final Color? color;
+  final Color? background;
 
   @override
   Widget build(BuildContext context) {
+    final p = context.kineo;
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
       decoration: BoxDecoration(
-        color: background,
+        color: background ?? p.heroTagBg,
         borderRadius: BorderRadius.circular(8),
-        border: Border.all(color: CupoColors.hairline),
+        border: Border.all(color: p.hairline),
       ),
       child: Text(
         text,
         style: TextStyle(
-          color: color,
+          color: color ?? p.textPrimary,
           fontSize: 12,
           fontWeight: FontWeight.w600,
         ),

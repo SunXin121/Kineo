@@ -99,27 +99,34 @@ class LiveSourceConfig {
   const LiveSourceConfig({
     required this.name,
     required this.url,
+    this.epgUrl = '',
   });
 
   final String name;
   final String url;
 
-  LiveSourceConfig copyWith({String? name, String? url}) {
+  /// Optional per-source XMLTV / `.xml.gz` EPG guide URL.
+  final String epgUrl;
+
+  LiveSourceConfig copyWith({String? name, String? url, String? epgUrl}) {
     return LiveSourceConfig(
       name: name ?? this.name,
       url: url ?? this.url,
+      epgUrl: epgUrl ?? this.epgUrl,
     );
   }
 
   Map<String, dynamic> toJson() => {
         'name': name,
         'url': url,
+        if (epgUrl.isNotEmpty) 'epgUrl': epgUrl,
       };
 
   factory LiveSourceConfig.fromJson(Map<String, dynamic> json) {
     return LiveSourceConfig(
       name: (json['name'] ?? '').toString(),
       url: (json['url'] ?? '').toString(),
+      epgUrl: (json['epgUrl'] ?? json['epg'] ?? '').toString().trim(),
     );
   }
 }

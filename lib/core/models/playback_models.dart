@@ -5,16 +5,22 @@ class SubtitleTrack {
     required this.title,
     required this.url,
     this.language = '',
+    this.format = '',
+    this.isExternal = true,
   });
 
   final String title;
   final String url;
   final String language;
+  final String format;
+  final bool isExternal;
 
   Map<String, dynamic> toJson() => {
         'title': title,
         'url': url,
         'language': language,
+        if (format.isNotEmpty) 'format': format,
+        if (!isExternal) 'isExternal': isExternal,
       };
 
   factory SubtitleTrack.fromJson(Map<String, dynamic> json) {
@@ -22,6 +28,9 @@ class SubtitleTrack {
       title: (json['title'] ?? '').toString(),
       url: (json['url'] ?? '').toString(),
       language: (json['language'] ?? '').toString(),
+      format: (json['format'] ?? '').toString(),
+      isExternal:
+          json['isExternal'] is bool ? json['isExternal'] as bool : true,
     );
   }
 }
@@ -180,6 +189,57 @@ class PlayableStream {
   }
 }
 
+class EpisodeProgressEntry {
+  const EpisodeProgressEntry({
+    required this.positionMs,
+    required this.durationMs,
+    this.updatedAt = 0,
+    this.season,
+    this.episode,
+  });
+
+  final int positionMs;
+  final int durationMs;
+  final int updatedAt;
+  final int? season;
+  final int? episode;
+
+  double get progress {
+    if (durationMs <= 0) return 0.0;
+    return (positionMs / durationMs).clamp(0.0, 1.0);
+  }
+
+  Map<String, dynamic> toJson() => {
+        'positionMs': positionMs,
+        'durationMs': durationMs,
+        if (updatedAt > 0) 'updatedAt': updatedAt,
+        if (season != null && season! > 0) 'season': season,
+        if (episode != null && episode! >= 0) 'episode': episode,
+      };
+
+  factory EpisodeProgressEntry.fromJson(Map<String, dynamic> json) {
+    final posMs = json['positionMs'] is num
+        ? (json['positionMs'] as num).toInt()
+        : (json['positionSec'] is num
+            ? ((json['positionSec'] as num).toDouble() * 1000).round()
+            : 0);
+    final durMs = json['durationMs'] is num
+        ? (json['durationMs'] as num).toInt()
+        : (json['durationSec'] is num
+            ? ((json['durationSec'] as num).toDouble() * 1000).round()
+            : 0);
+    return EpisodeProgressEntry(
+      positionMs: posMs < 0 ? 0 : posMs,
+      durationMs: durMs < 0 ? 0 : durMs,
+      updatedAt:
+          json['updatedAt'] is num ? (json['updatedAt'] as num).toInt() : 0,
+      season: json['season'] is num ? (json['season'] as num).toInt() : null,
+      episode:
+          json['episode'] is num ? (json['episode'] as num).toInt() : null,
+    );
+  }
+}
+
 class WatchHistoryItem {
   const WatchHistoryItem({
     required this.vodKey,
@@ -194,6 +254,15 @@ class WatchHistoryItem {
     this.positionMs = 0,
     this.durationMs = 0,
     required this.updatedAt,
+    this.year = '',
+    this.tmdbId = '',
+    this.mediaType = '',
+    this.totalEpisodes = 1,
+    this.shareUrl = '',
+    this.passcode = '',
+    this.panProvider = '',
+    this.routeName = '',
+    this.episodeProgress = const {},
   });
 
   final String vodKey;
@@ -208,6 +277,18 @@ class WatchHistoryItem {
   final int positionMs;
   final int durationMs;
   final int updatedAt;
+
+  /// Extended cross-source unification & PanSou recovery metadata (ported from
+  /// `moontv-desktop` `PlayRecord`).
+  final String year;
+  final String tmdbId;
+  final String mediaType; // 'movie' | 'tv' | ''
+  final int totalEpisodes;
+  final String shareUrl;
+  final String passcode;
+  final String panProvider;
+  final String routeName;
+  final Map<String, EpisodeProgressEntry> episodeProgress;
 
   double get progress {
     if (durationMs <= 0) return 0.0;
@@ -227,6 +308,15 @@ class WatchHistoryItem {
     int? positionMs,
     int? durationMs,
     int? updatedAt,
+    String? year,
+    String? tmdbId,
+    String? mediaType,
+    int? totalEpisodes,
+    String? shareUrl,
+    String? passcode,
+    String? panProvider,
+    String? routeName,
+    Map<String, EpisodeProgressEntry>? episodeProgress,
   }) {
     return WatchHistoryItem(
       vodKey: vodKey ?? this.vodKey,
@@ -241,6 +331,15 @@ class WatchHistoryItem {
       positionMs: positionMs ?? this.positionMs,
       durationMs: durationMs ?? this.durationMs,
       updatedAt: updatedAt ?? this.updatedAt,
+      year: year ?? this.year,
+      tmdbId: tmdbId ?? this.tmdbId,
+      mediaType: mediaType ?? this.mediaType,
+      totalEpisodes: totalEpisodes ?? this.totalEpisodes,
+      shareUrl: shareUrl ?? this.shareUrl,
+      passcode: passcode ?? this.passcode,
+      panProvider: panProvider ?? this.panProvider,
+      routeName: routeName ?? this.routeName,
+      episodeProgress: episodeProgress ?? this.episodeProgress,
     );
   }
 
@@ -257,12 +356,33 @@ class WatchHistoryItem {
         'positionMs': positionMs,
         'durationMs': durationMs,
         'updatedAt': updatedAt,
+        if (year.isNotEmpty) 'year': year,
+        if (tmdbId.isNotEmpty) 'tmdbId': tmdbId,
+        if (mediaType.isNotEmpty) 'mediaType': mediaType,
+        if (totalEpisodes > 1) 'totalEpisodes': totalEpisodes,
+        if (shareUrl.isNotEmpty) 'shareUrl': shareUrl,
+        if (passcode.isNotEmpty) 'passcode': passcode,
+        if (panProvider.isNotEmpty) 'panProvider': panProvider,
+        if (routeName.isNotEmpty) 'routeName': routeName,
+        if (episodeProgress.isNotEmpty)
+          'episodeProgress':
+              episodeProgress.map((k, v) => MapEntry(k, v.toJson())),
       };
 
   factory WatchHistoryItem.fromJson(Map<String, dynamic> json) {
     final siteKey = (json['siteKey'] ?? '').toString();
     final vodId = (json['vodId'] ?? '').toString();
     final rawKey = (json['vodKey'] ?? '').toString();
+    final rawProg = json['episodeProgress'];
+    final epProgress = <String, EpisodeProgressEntry>{};
+    if (rawProg is Map) {
+      rawProg.forEach((k, v) {
+        if (v is Map) {
+          epProgress[k.toString()] =
+              EpisodeProgressEntry.fromJson(Map<String, dynamic>.from(v));
+        }
+      });
+    }
     return WatchHistoryItem(
       vodKey: rawKey.isNotEmpty ? rawKey : '$siteKey::$vodId',
       siteKey: siteKey,
@@ -282,6 +402,17 @@ class WatchHistoryItem {
       updatedAt: json['updatedAt'] is num
           ? (json['updatedAt'] as num).toInt()
           : DateTime.now().millisecondsSinceEpoch,
+      year: (json['year'] ?? '').toString(),
+      tmdbId: (json['tmdbId'] ?? '').toString(),
+      mediaType: (json['mediaType'] ?? '').toString(),
+      totalEpisodes: json['totalEpisodes'] is num
+          ? (json['totalEpisodes'] as num).toInt().clamp(1, 100000)
+          : 1,
+      shareUrl: (json['shareUrl'] ?? '').toString(),
+      passcode: (json['passcode'] ?? '').toString(),
+      panProvider: (json['panProvider'] ?? '').toString(),
+      routeName: (json['routeName'] ?? '').toString(),
+      episodeProgress: epProgress,
     );
   }
 }

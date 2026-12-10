@@ -8,7 +8,7 @@ import '../../core/models/vod_item.dart';
 import '../../core/sources/douban_discovery_engine.dart';
 import '../../core/sources/source_manager.dart';
 import '../../core/utils/title_cleaner.dart';
-import '../theme/cupo_theme.dart';
+import '../theme/kineo_theme.dart';
 import '../widgets/cinema_backdrop.dart';
 import '../widgets/poster_card.dart';
 import '../widgets/tv_focusable.dart';
@@ -171,7 +171,7 @@ class BrowsePageState extends State<BrowsePage> {
     return cat?.typeName.contains('筛选') ?? false;
   }
 
-  /// Called by `CupoShell._handleBackAction` so pressing Android TV Back while
+  /// Called by `KineoShell._handleBackAction` so pressing Android TV Back while
   /// the filter drawer is open closes the drawer and drops focus straight onto
   /// the 1st poster card instead of popping to Home or the side rail.
   bool handleBackPressed() {
@@ -183,7 +183,7 @@ class BrowsePageState extends State<BrowsePage> {
   void _closeFilterAndFocusPoster() {
     setState(() => _filterOpen = false);
     if (_items.isNotEmpty) {
-      CupoFocusNavigationTracker.markDirectionalNavigation();
+      KineoFocusNavigationTracker.markDirectionalNavigation();
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted && _items.isNotEmpty) {
           _firstPosterNode.requestFocus();
@@ -224,7 +224,7 @@ class BrowsePageState extends State<BrowsePage> {
     _guardSettledCategoryBeforeFilter();
     setState(() => _filterOpen = true);
     if (focusFirst) {
-      CupoFocusNavigationTracker.markDirectionalNavigation();
+      KineoFocusNavigationTracker.markDirectionalNavigation();
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted && _filterOpen) {
           _focusFilterRow(focusRow);
@@ -247,19 +247,19 @@ class BrowsePageState extends State<BrowsePage> {
       targetIdx = preferredColumn.clamp(0, nodes.length - 1);
     }
     targetIdx = targetIdx.clamp(0, nodes.length - 1);
-    CupoFocusNavigationTracker.markDirectionalNavigation();
+    KineoFocusNavigationTracker.markDirectionalNavigation();
     nodes[targetIdx].requestFocus();
   }
 
   void _focusTopCategoryBar() {
-    CupoFocusNavigationTracker.markDirectionalNavigation();
+    KineoFocusNavigationTracker.markDirectionalNavigation();
     final target = _catNodes[_selectedTypeId] ?? _filterToggleNode;
     target.requestFocus();
   }
 
   void _focusFirstPoster() {
     if (_items.isEmpty) return;
-    CupoFocusNavigationTracker.markDirectionalNavigation();
+    KineoFocusNavigationTracker.markDirectionalNavigation();
     _firstPosterNode.requestFocus();
   }
 
@@ -269,7 +269,7 @@ class BrowsePageState extends State<BrowsePage> {
       if (node != _filterToggleNode) {
         _markCurrentCategorySettled();
       }
-      CupoFocusNavigationTracker.markDirectionalNavigation();
+      KineoFocusNavigationTracker.markDirectionalNavigation();
       if (_filterOpen && _filterGroups.isNotEmpty) {
         _focusFilterRow(0);
         return KeyEventResult.handled;
@@ -290,7 +290,7 @@ class BrowsePageState extends State<BrowsePage> {
     if (event is! KeyDownEvent) return KeyEventResult.ignored;
     final key = event.logicalKey;
     if (key == LogicalKeyboardKey.arrowDown) {
-      CupoFocusNavigationTracker.markDirectionalNavigation();
+      KineoFocusNavigationTracker.markDirectionalNavigation();
       if (rowIndex + 1 < _filterGroups.length) {
         _focusFilterRow(rowIndex + 1, preferredColumn: colIndex);
       } else {
@@ -299,7 +299,7 @@ class BrowsePageState extends State<BrowsePage> {
       return KeyEventResult.handled;
     }
     if (key == LogicalKeyboardKey.arrowUp) {
-      CupoFocusNavigationTracker.markDirectionalNavigation();
+      KineoFocusNavigationTracker.markDirectionalNavigation();
       if (rowIndex > 0) {
         _focusFilterRow(rowIndex - 1, preferredColumn: colIndex);
       } else {
@@ -335,12 +335,12 @@ class BrowsePageState extends State<BrowsePage> {
     if (key == LogicalKeyboardKey.arrowLeft &&
         node == _filterApplyNode &&
         !_filters.isEmpty) {
-      CupoFocusNavigationTracker.markDirectionalNavigation();
+      KineoFocusNavigationTracker.markDirectionalNavigation();
       _filterResetNode.requestFocus();
       return KeyEventResult.handled;
     }
     if (key == LogicalKeyboardKey.arrowRight && node == _filterResetNode) {
-      CupoFocusNavigationTracker.markDirectionalNavigation();
+      KineoFocusNavigationTracker.markDirectionalNavigation();
       _filterApplyNode.requestFocus();
       return KeyEventResult.handled;
     }
@@ -625,7 +625,8 @@ class BrowsePageState extends State<BrowsePage> {
 
   @override
   Widget build(BuildContext context) {
-    final isWide = CupoBreakpoints.isWide(context);
+    final p = context.kineo;
+    final isWide = KineoBreakpoints.isWide(context);
     final viewPadding = MediaQuery.paddingOf(context);
     final topInset = viewPadding.top;
     final rightInset = viewPadding.right;
@@ -645,7 +646,7 @@ class BrowsePageState extends State<BrowsePage> {
             topInset;
 
     return CustomScrollView(
-      key: const PageStorageKey('cupo_browse_scroll'),
+      key: const PageStorageKey('kineo_browse_scroll'),
       controller: _scrollController,
       slivers: [
         SliverToBoxAdapter(
@@ -680,7 +681,7 @@ class BrowsePageState extends State<BrowsePage> {
                               maxLines: 1,
                               overflow: TextOverflow.ellipsis,
                               style: TextStyle(
-                                color: CupoColors.textPrimary,
+                                color: p.textPrimary,
                                 fontSize: isWide ? (_filterOpen ? 20 : 24) : 18,
                                 fontWeight: FontWeight.w800,
                               ),
@@ -698,8 +699,8 @@ class BrowsePageState extends State<BrowsePage> {
                                         : preview.siteName),
                                 maxLines: 2,
                                 overflow: TextOverflow.ellipsis,
-                                style: const TextStyle(
-                                  color: CupoColors.textSecondary,
+                                style: TextStyle(
+                                  color: p.textSecondary,
                                   fontSize: 13,
                                   height: 1.45,
                                 ),
@@ -732,7 +733,7 @@ class BrowsePageState extends State<BrowsePage> {
                         itemBuilder: (_, idx) {
                           final cat = categories[idx];
                           final selected = cat.typeId == _selectedTypeId;
-                          return CupoFocusPill(
+                          return KineoFocusPill(
                             key: ValueKey('browse_cat_${cat.typeId}'),
                             focusNode: _nodeForCategory(cat.typeId),
                             label: cat.typeName,
@@ -762,7 +763,7 @@ class BrowsePageState extends State<BrowsePage> {
                     ),
                     Padding(
                       padding: EdgeInsets.only(right: rightPad),
-                      child: CupoFocusPill(
+                      child: KineoFocusPill(
                         key: const ValueKey('browse_filter_toggle'),
                         focusNode: _filterToggleNode,
                         label: _filters.isEmpty
@@ -783,7 +784,7 @@ class BrowsePageState extends State<BrowsePage> {
                           size: 15,
                           color: (_filterOpen || !_filters.isEmpty)
                               ? Colors.white
-                              : CupoColors.textSecondary,
+                              : p.textSecondary,
                         ),
                         padding: const EdgeInsets.symmetric(
                           horizontal: 13,
@@ -815,9 +816,9 @@ class BrowsePageState extends State<BrowsePage> {
               margin: EdgeInsets.fromLTRB(leftPad, 2, rightPad, 6),
               padding: const EdgeInsets.fromLTRB(12, 6, 12, 6),
               decoration: BoxDecoration(
-                color: CupoColors.surface,
+                color: p.surface,
                 borderRadius: BorderRadius.circular(14),
-                border: Border.all(color: CupoColors.hairline),
+                border: Border.all(color: p.hairline),
               ),
               child: Column(
                 mainAxisSize: MainAxisSize.min,
@@ -839,8 +840,8 @@ class BrowsePageState extends State<BrowsePage> {
                                   alignment: Alignment.centerLeft,
                                   child: Text(
                                     group.label,
-                                    style: const TextStyle(
-                                      color: CupoColors.textSecondary,
+                                    style: TextStyle(
+                                      color: p.textSecondary,
                                       fontSize: 12,
                                       fontWeight: FontWeight.w600,
                                     ),
@@ -858,7 +859,7 @@ class BrowsePageState extends State<BrowsePage> {
                                           i < group.options.length;
                                           i++) ...[
                                         if (i > 0) const SizedBox(width: 8),
-                                        CupoFocusPill(
+                                        KineoFocusPill(
                                           key: ValueKey(
                                             'browse_filter_${group.key}_${group.options[i].value}',
                                           ),
@@ -908,26 +909,26 @@ class BrowsePageState extends State<BrowsePage> {
                           _buildFilterSummary(),
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
-                          style: const TextStyle(
-                            color: CupoColors.textSecondary,
+                          style: TextStyle(
+                            color: p.textSecondary,
                             fontSize: 11.5,
                           ),
                         ),
                       ),
                       if (_isLoading) ...[
                         const SizedBox(width: 8),
-                        const SizedBox(
+                        SizedBox(
                           width: 14,
                           height: 14,
                           child: CircularProgressIndicator(
                             strokeWidth: 2,
-                            color: CupoColors.red,
+                            color: p.red,
                           ),
                         ),
                       ],
                       if (!_filters.isEmpty) ...[
                         const SizedBox(width: 10),
-                        CupoFocusPill(
+                        KineoFocusPill(
                           key: const ValueKey('browse_filter_reset'),
                           focusNode: _filterResetNode,
                           label: '重置筛选',
@@ -944,7 +945,7 @@ class BrowsePageState extends State<BrowsePage> {
                         ),
                       ],
                       const SizedBox(width: 8),
-                      CupoFocusPill(
+                      KineoFocusPill(
                         key: const ValueKey('browse_filter_apply'),
                         focusNode: _filterApplyNode,
                         label: '完成筛选 · 去选片',
@@ -967,12 +968,12 @@ class BrowsePageState extends State<BrowsePage> {
           ),
 
         if (_items.isEmpty && !_isLoading)
-          const SliverFillRemaining(
+          SliverFillRemaining(
             hasScrollBody: false,
             child: Center(
               child: Text(
                 '暂无匹配影片，可点「重置筛选」或切换分类试试',
-                style: TextStyle(color: CupoColors.textSecondary),
+                style: TextStyle(color: p.textSecondary),
               ),
             ),
           )
@@ -1013,7 +1014,7 @@ class BrowsePageState extends State<BrowsePage> {
                       onKeyEvent: (_, event) {
                         if (event is KeyDownEvent &&
                             event.logicalKey == LogicalKeyboardKey.arrowUp) {
-                          CupoFocusNavigationTracker
+                          KineoFocusNavigationTracker
                               .markDirectionalNavigation();
                           if (_filterOpen) {
                             _filterApplyNode.requestFocus();
@@ -1042,11 +1043,11 @@ class BrowsePageState extends State<BrowsePage> {
           ),
 
         if (_isLoading)
-          const SliverToBoxAdapter(
+          SliverToBoxAdapter(
             child: Padding(
-              padding: EdgeInsets.symmetric(vertical: 16),
+              padding: const EdgeInsets.symmetric(vertical: 16),
               child: Center(
-                child: CircularProgressIndicator(color: CupoColors.red),
+                child: CircularProgressIndicator(color: p.red),
               ),
             ),
           ),

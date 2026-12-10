@@ -3,7 +3,7 @@ import 'dart:async';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
-import '../theme/cupo_theme.dart';
+import '../theme/kineo_theme.dart';
 
 bool isTvActivateKey(LogicalKeyboardKey key) =>
     key == LogicalKeyboardKey.select ||
@@ -15,7 +15,7 @@ bool isTvActivateKey(LogicalKeyboardKey key) =>
 /// Tracks recent real directional-key / D-Pad navigation so focus changes from
 /// window background->foreground switches, mouse exits, or Sliver recycling
 /// never trigger `Scrollable.ensureVisible` or `autoSelectOnFocus` jumps.
-abstract final class CupoFocusNavigationTracker {
+abstract final class KineoFocusNavigationTracker {
   static const Duration activeWindow = Duration(milliseconds: 350);
 
   static bool _installed = false;
@@ -114,8 +114,8 @@ abstract final class CupoFocusNavigationTracker {
 /// Unified TV/Desktop/Mobile focusable pill with crisp white D-Pad focus rim
 /// and optional 120ms debounced focus-to-switch behavior (while keeping instant
 /// tap/click/confirm responsiveness across mouse, touch, and TV remote).
-class CupoFocusPill extends StatefulWidget {
-  const CupoFocusPill({
+class KineoFocusPill extends StatefulWidget {
+  const KineoFocusPill({
     super.key,
     required this.label,
     required this.selected,
@@ -131,8 +131,8 @@ class CupoFocusPill extends StatefulWidget {
     this.padding = const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
     this.borderRadius = 12,
     this.fontSize = 13,
-    this.selectedColor = CupoColors.red,
-    this.backgroundColor = CupoColors.surface,
+    this.selectedColor,
+    this.backgroundColor,
   });
 
   final String label;
@@ -149,14 +149,14 @@ class CupoFocusPill extends StatefulWidget {
   final EdgeInsetsGeometry padding;
   final double borderRadius;
   final double fontSize;
-  final Color selectedColor;
-  final Color backgroundColor;
+  final Color? selectedColor;
+  final Color? backgroundColor;
 
   @override
-  State<CupoFocusPill> createState() => _CupoFocusPillState();
+  State<KineoFocusPill> createState() => _KineoFocusPillState();
 }
 
-class _CupoFocusPillState extends State<CupoFocusPill> {
+class _KineoFocusPillState extends State<KineoFocusPill> {
   Timer? _autoSelectTimer;
   bool _focused = false;
   bool _hovered = false;
@@ -164,7 +164,7 @@ class _CupoFocusPillState extends State<CupoFocusPill> {
   @override
   void initState() {
     super.initState();
-    CupoFocusNavigationTracker.ensureInitialized();
+    KineoFocusNavigationTracker.ensureInitialized();
   }
 
   @override
@@ -188,13 +188,13 @@ class _CupoFocusPillState extends State<CupoFocusPill> {
 
     // Only real keyboard/D-Pad navigation may auto-scroll or auto-select.
     // Window refocus, Sliver recycling, or mouse movement must preserve scroll.
-    if (!CupoFocusNavigationTracker.isRecentDirectionalNavigation) {
+    if (!KineoFocusNavigationTracker.isRecentDirectionalNavigation) {
       return;
     }
 
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted || !_focused) return;
-      CupoFocusNavigationTracker.ensureTargetVisible(
+      KineoFocusNavigationTracker.ensureTargetVisible(
         context,
         verticalAlignment: 0.45,
         duration: const Duration(milliseconds: 140),
@@ -211,17 +211,35 @@ class _CupoFocusPillState extends State<CupoFocusPill> {
 
   @override
   Widget build(BuildContext context) {
+    final p = context.kineo;
+    final effectiveSelectedColor = widget.selectedColor ?? p.red;
+    final effectiveBgColor = widget.backgroundColor ?? p.surface;
+    final hoverBgColor = p.isDark
+        ? (effectiveBgColor == p.surfaceElevated
+            ? p.surfaceHover
+            : p.surfaceElevated)
+        : p.surfaceHover;
+
     final bgColor = widget.selected
-        ? widget.selectedColor
-        : (_focused || _hovered
-            ? CupoColors.surfaceElevated
-            : widget.backgroundColor);
+        ? effectiveSelectedColor
+        : (_focused || _hovered ? hoverBgColor : effectiveBgColor);
 
     final borderColor = _focused
-        ? Colors.white.withValues(alpha: 0.98)
+        ? p.focusBorder
         : (widget.selected
-            ? widget.selectedColor
-            : (_hovered ? CupoColors.hairlineStrong : CupoColors.hairline));
+            ? (effectiveSelectedColor == p.secondarySelectedBg
+                ? p.secondarySelectedBorder
+                : effectiveSelectedColor)
+            : (_hovered ? p.hairlineStrong : p.hairline));
+
+    final selectedFg =
+        ThemeData.estimateBrightnessForColor(effectiveSelectedColor) ==
+                Brightness.dark
+            ? Colors.white
+            : p.textPrimary;
+    final fgColor = widget.selected
+        ? selectedFg
+        : (_focused ? p.textEmphasis : p.textPrimary);
 
     return Focus(
       focusNode: widget.focusNode,
@@ -229,7 +247,7 @@ class _CupoFocusPillState extends State<CupoFocusPill> {
       skipTraversal: false,
       onFocusChange: _handleFocusChange,
       onKeyEvent: (node, event) {
-        CupoFocusNavigationTracker.recordKeyEvent(event);
+        KineoFocusNavigationTracker.recordKeyEvent(event);
         final customResult = widget.onKeyEvent?.call(node, event);
         if (customResult == KeyEventResult.handled) {
           return KeyEventResult.handled;
@@ -269,7 +287,7 @@ class _CupoFocusPillState extends State<CupoFocusPill> {
                 boxShadow: _focused
                     ? [
                         BoxShadow(
-                          color: Colors.white.withValues(alpha: 0.28),
+                          color: p.focusGlow,
                           blurRadius: 10,
                           spreadRadius: 0.5,
                         ),
@@ -283,10 +301,10 @@ class _CupoFocusPillState extends State<CupoFocusPill> {
                     widget.leading!,
                     const SizedBox(width: 6),
                   ] else if (widget.showSelectedCheck && widget.selected) ...[
-                    const Icon(
+                    Icon(
                       Icons.check_rounded,
                       size: 13,
-                      color: Colors.white,
+                      color: selectedFg,
                     ),
                     const SizedBox(width: 4),
                   ],
@@ -295,9 +313,7 @@ class _CupoFocusPillState extends State<CupoFocusPill> {
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                     style: TextStyle(
-                      color: widget.selected || _focused
-                          ? Colors.white
-                          : CupoColors.textPrimary,
+                      color: fgColor,
                       fontSize: widget.fontSize,
                       fontWeight: widget.selected || _focused
                           ? FontWeight.w700
@@ -321,8 +337,8 @@ class _CupoFocusPillState extends State<CupoFocusPill> {
 /// Single-FocusNode interactive container for TV D-Pad cards/tiles/buttons.
 /// Avoids double focus stops (Focus + InkWell) and always activates on tap or
 /// TV Select/Enter/GameButtonA.
-class CupoFocusableBox extends StatefulWidget {
-  const CupoFocusableBox({
+class KineoFocusableBox extends StatefulWidget {
+  const KineoFocusableBox({
     super.key,
     required this.onTap,
     required this.builder,
@@ -346,17 +362,17 @@ class CupoFocusableBox extends StatefulWidget {
   final ValueChanged<bool>? onFocusChange;
 
   @override
-  State<CupoFocusableBox> createState() => _CupoFocusableBoxState();
+  State<KineoFocusableBox> createState() => _KineoFocusableBoxState();
 }
 
-class _CupoFocusableBoxState extends State<CupoFocusableBox> {
+class _KineoFocusableBoxState extends State<KineoFocusableBox> {
   bool _focused = false;
   bool _hovered = false;
 
   @override
   void initState() {
     super.initState();
-    CupoFocusNavigationTracker.ensureInitialized();
+    KineoFocusNavigationTracker.ensureInitialized();
   }
 
   @override
@@ -370,10 +386,10 @@ class _CupoFocusableBoxState extends State<CupoFocusableBox> {
         if (_focused != focused) setState(() => _focused = focused);
         if (focused &&
             widget.ensureVisibleOnFocus &&
-            CupoFocusNavigationTracker.isRecentDirectionalNavigation) {
+            KineoFocusNavigationTracker.isRecentDirectionalNavigation) {
           WidgetsBinding.instance.addPostFrameCallback((_) {
             if (!mounted || !_focused) return;
-            CupoFocusNavigationTracker.ensureTargetVisible(
+            KineoFocusNavigationTracker.ensureTargetVisible(
               context,
               verticalAlignment: 0.35,
               duration: const Duration(milliseconds: 160),
@@ -383,7 +399,7 @@ class _CupoFocusableBoxState extends State<CupoFocusableBox> {
         widget.onFocusChange?.call(focused);
       },
       onKeyEvent: (_, event) {
-        CupoFocusNavigationTracker.recordKeyEvent(event);
+        KineoFocusNavigationTracker.recordKeyEvent(event);
         if (event is KeyDownEvent &&
             widget.onTap != null &&
             isTvActivateKey(event.logicalKey)) {
@@ -417,8 +433,8 @@ class _CupoFocusableBoxState extends State<CupoFocusableBox> {
 /// without forcing Android TV's soft keyboard to pop up and trap arrow keys.
 /// Pressing Select/Enter (or tapping/clicking on mobile/desktop) enters real
 /// text editing; pressing Back/Escape or submitting exits editing cleanly.
-class CupoTvTextField extends StatefulWidget {
-  const CupoTvTextField({
+class KineoTvTextField extends StatefulWidget {
+  const KineoTvTextField({
     super.key,
     required this.controller,
     required this.decoration,
@@ -436,19 +452,19 @@ class CupoTvTextField extends StatefulWidget {
   final TextStyle? style;
 
   @override
-  State<CupoTvTextField> createState() => _CupoTvTextFieldState();
+  State<KineoTvTextField> createState() => _KineoTvTextFieldState();
 }
 
-class _CupoTvTextFieldState extends State<CupoTvTextField> {
-  final FocusNode _outerFocus = FocusNode(debugLabel: 'CupoTvFieldOuter');
-  final FocusNode _inputFocus = FocusNode(debugLabel: 'CupoTvFieldInput');
+class _KineoTvTextFieldState extends State<KineoTvTextField> {
+  final FocusNode _outerFocus = FocusNode(debugLabel: 'KineoTvFieldOuter');
+  final FocusNode _inputFocus = FocusNode(debugLabel: 'KineoTvFieldInput');
   bool _outerFocused = false;
   bool _editing = false;
 
   @override
   void initState() {
     super.initState();
-    CupoFocusNavigationTracker.ensureInitialized();
+    KineoFocusNavigationTracker.ensureInitialized();
     _inputFocus.addListener(_onInputFocusChanged);
   }
 
@@ -489,6 +505,7 @@ class _CupoTvTextFieldState extends State<CupoTvTextField> {
 
   @override
   Widget build(BuildContext context) {
+    final p = context.kineo;
     final highlighted = _outerFocused || _editing;
     return Focus(
       focusNode: _outerFocus,
@@ -496,10 +513,10 @@ class _CupoTvTextFieldState extends State<CupoTvTextField> {
       skipTraversal: _editing,
       onFocusChange: (focused) {
         if (_outerFocused != focused) setState(() => _outerFocused = focused);
-        if (focused && CupoFocusNavigationTracker.isRecentDirectionalNavigation) {
+        if (focused && KineoFocusNavigationTracker.isRecentDirectionalNavigation) {
           WidgetsBinding.instance.addPostFrameCallback((_) {
             if (!mounted || !_outerFocused) return;
-            CupoFocusNavigationTracker.ensureTargetVisible(
+            KineoFocusNavigationTracker.ensureTargetVisible(
               context,
               verticalAlignment: 0.35,
               duration: const Duration(milliseconds: 160),
@@ -508,7 +525,7 @@ class _CupoTvTextFieldState extends State<CupoTvTextField> {
         }
       },
       onKeyEvent: (_, event) {
-        CupoFocusNavigationTracker.recordKeyEvent(event);
+        KineoFocusNavigationTracker.recordKeyEvent(event);
         if (event is KeyDownEvent &&
             !_editing &&
             isTvActivateKey(event.logicalKey)) {
@@ -525,15 +542,13 @@ class _CupoTvTextFieldState extends State<CupoTvTextField> {
           decoration: BoxDecoration(
             borderRadius: BorderRadius.circular(13),
             border: Border.all(
-              color: highlighted
-                  ? Colors.white.withValues(alpha: 0.95)
-                  : Colors.transparent,
+              color: highlighted ? p.focusBorder : Colors.transparent,
               width: highlighted ? 1.8 : 0.0,
             ),
             boxShadow: highlighted
                 ? [
                     BoxShadow(
-                      color: Colors.white.withValues(alpha: 0.14),
+                      color: p.focusGlow,
                       blurRadius: 10,
                     ),
                   ]
@@ -560,8 +575,7 @@ class _CupoTvTextFieldState extends State<CupoTvTextField> {
                 readOnly: !_editing,
                 canRequestFocus: _editing,
                 textInputAction: widget.textInputAction,
-                style: widget.style ??
-                    const TextStyle(color: CupoColors.textPrimary),
+                style: widget.style ?? TextStyle(color: p.textPrimary),
                 decoration: widget.decoration,
                 onChanged: widget.onChanged,
                 onSubmitted: (value) {

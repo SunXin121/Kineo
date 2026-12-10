@@ -7,7 +7,7 @@ import '../utils/title_cleaner.dart';
 
 /// 100% open-source, keyless Douban Rexxar cinema discovery engine.
 /// Supplies curated trending movie/TV/variety/anime/top-rated posters and
-/// ratings directly from official `m.douban.com` subject collections so CupO-X
+/// ratings directly from official `m.douban.com` subject collections so Kineo
 /// renders a cinema-grade frontpage out of the box even before importing sites,
 /// and queries live Rexxar `movie/recommend` / `tv/recommend` when filtered.
 class DoubanDiscoveryEngine {

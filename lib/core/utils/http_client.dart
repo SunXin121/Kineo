@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:typed_data';
 
 import 'package:dio/dio.dart';
 
@@ -85,6 +86,37 @@ class HttpClient {
       receiveTimeout: receiveTimeout,
     );
     return response.data ?? '';
+  }
+
+  /// Fetches raw binary response bytes (used for cloud subtitles and `.xml.gz`
+  /// XMLTV EPG payloads).
+  Future<Uint8List> getBytes(
+    String url, {
+    Map<String, dynamic>? queryParameters,
+    Map<String, String>? headers,
+    bool mobileUa = false,
+    Duration? receiveTimeout,
+    int? maxBytes,
+  }) async {
+    final mergedHeaders = <String, dynamic>{
+      'User-Agent': mobileUa ? mobileUserAgent : desktopUserAgent,
+      ...?headers,
+    };
+    final response = await _dio.get<List<int>>(
+      url,
+      queryParameters: queryParameters,
+      options: Options(
+        headers: mergedHeaders,
+        responseType: ResponseType.bytes,
+        receiveTimeout: receiveTimeout,
+      ),
+    );
+    final raw = response.data;
+    if (raw == null) return Uint8List(0);
+    if (maxBytes != null && raw.length > maxBytes) {
+      throw FormatException('响应体积超过限制 (${raw.length} > $maxBytes 字节)');
+    }
+    return raw is Uint8List ? raw : Uint8List.fromList(raw);
   }
 
   /// Fetches text via the normal system/VPN path first (fast timeout), then

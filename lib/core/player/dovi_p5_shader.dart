@@ -124,6 +124,92 @@ abstract final class DoviP5Shader {
 
   static final RegExp _hdrCompatGamma = RegExp(r'^(pq|st2084|hlg|arib-std-b67)$');
 
+  /// Unique mpv video-filter label used to add, atomically replace, and remove
+  /// the Dolby Vision `libplacebo` filter without disturbing other filters.
+  static const String libplaceboFilterLabel = '@kineo_dovi';
+
+  /// Returns true when `libmpv` reports `video-params/colormatrix == "dolbyvision"`,
+  /// which uniquely identifies Dolby Vision Profile 5 (`IPT-PQ-c2`) frames whose
+  /// RPU metadata was decoded by FFmpeg/libmpv.
+  static bool isDoviColorMatrix(String? colormatrix) {
+    final cm = (colormatrix ?? '').trim().toLowerCase();
+    return cm == 'dolbyvision' || cm == 'dovi';
+  }
+
+  /// Returns true when `video-params` carries standard HDR10 / HLG VUI tags
+  /// (`bt.2020` primaries or `pq`/`st2084`/`hlg` transfer).
+  static bool isHdrColorParams({String? primaries, String? gamma}) {
+    final prim = (primaries ?? '').trim().toLowerCase();
+    final g = (gamma ?? '').trim().toLowerCase();
+    return prim == 'bt.2020' || _hdrCompatGamma.hasMatch(g);
+  }
+
+  /// Decides whether `libplacebo` should invoke the fallback IPT-PQ-c2
+  /// `custom_shader_path` hook instead of relying purely on native RPU/HDR
+  /// decoding (`apply_dolbyvision=true`).
+  ///
+  /// Returns `true` ONLY when `libmpv` has already reported non-empty
+  /// `video-params` that carry NEITHER Dolby Vision RPU (`dolbyvision`) NOR
+  /// HDR10/HLG VUI (`bt.2020` / `pq` / `hlg`) — i.e., a stripped Profile 5 rip
+  /// without per-frame RPU side data.
+  static bool shouldUseCustomShaderInLibplacebo({
+    String? colormatrix,
+    String? primaries,
+    String? gamma,
+  }) {
+    final cm = (colormatrix ?? '').trim().toLowerCase();
+    if (cm.isEmpty) return false;
+    if (isDoviColorMatrix(cm)) return false;
+    if (isHdrColorParams(primaries: primaries, gamma: gamma)) return false;
+    return true;
+  }
+
+  /// Escapes a filesystem path for embedding inside an FFmpeg `lavfi` option
+  /// value.
+  static String escapeLavfiOptionValue(String value) {
+    return value
+        .replaceAll(r'\', r'\\')
+        .replaceAll(':', r'\:')
+        .replaceAll("'", r"\'")
+        .replaceAll(',', r'\,')
+        .replaceAll('[', r'\[')
+        .replaceAll(']', r'\]');
+  }
+
+  /// Builds an mpv `vf` specification (`@kineo_dovi:lavfi=[libplacebo=...]`)
+  /// that decodes per-frame Dolby Vision Profile 5/8 RPU metadata and tone-maps
+  /// to BT.709 SDR via Vulkan `libplacebo`.
+  ///
+  /// Because `vf` runs inside `libmpv`'s filter graph before `vo=libmpv`, this
+  /// works identically under both `MPV_RENDER_API_TYPE_OPENGL` and
+  /// `MPV_RENDER_API_TYPE_SW` (where `glsl-shaders` are silently ignored).
+  static String buildLibplaceboVfSpec({
+    String? customShaderPath,
+    String? shaderCacheDir,
+  }) {
+    final opts = <String>[
+      'apply_dolbyvision=true',
+      'tonemapping=bt.2390',
+      'gamut_mode=perceptual',
+      'colorspace=bt709',
+      'color_primaries=bt709',
+      'color_trc=bt709',
+      'range=limited',
+      'format=yuv420p',
+    ];
+    if (customShaderPath != null && customShaderPath.trim().isNotEmpty) {
+      opts.add(
+        'custom_shader_path=${escapeLavfiOptionValue(customShaderPath.trim())}',
+      );
+    }
+    if (shaderCacheDir != null && shaderCacheDir.trim().isNotEmpty) {
+      opts.add(
+        'shader_cache=${escapeLavfiOptionValue(shaderCacheDir.trim())}',
+      );
+    }
+    return '$libplaceboFilterLabel:lavfi=[libplacebo=${opts.join(':')}]';
+  }
+
   /// Returns true when [text] contains a Dolby Vision indicator while safely
   /// ignoring unrelated tokens such as `DVD`.
   static bool hasDoviTitleSignal(String text) {
@@ -154,7 +240,10 @@ abstract final class DoviP5Shader {
 
     // Auto mode:
     final cProf = input.containerDoviProfile;
-    final isConfirmedDovi = cProf == 5 || cProf == 8 || cProf == 7;
+    final isConfirmedDovi = cProf == 5 ||
+        cProf == 8 ||
+        cProf == 7 ||
+        isDoviColorMatrix(input.colormatrix);
     final combinedNames = [
       input.fileName,
       input.episodeName,
@@ -189,22 +278,29 @@ abstract final class DoviP5Shader {
     if (mode == DoviCorrectionMode.on) return true;
     if (mode == DoviCorrectionMode.off) return false;
 
-    final prim = (input.primaries ?? '').trim().toLowerCase();
-    final gamma = (input.gamma ?? '').trim().toLowerCase();
-    // Guardrail 1: Backward-compatible HDR10 / HLG / DoVi Profile 8 streams
-    // already carry bt.2020 or pq/hlg VUI and must NEVER be re-mapped as P5.
-    if (prim == 'bt.2020' || _hdrCompatGamma.hasMatch(gamma)) {
+    // Guardrail 1: Cloud-transcoded streams are already converted to SDR.
+    if (input.isCloudTranscoded) {
       return false;
     }
 
-    // Guardrail 2: Container explicitly identifies backward-compatible P7 / P8.
+    // Trigger 0: FFmpeg/libmpv decoded Dolby Vision Profile 5 RPU metadata and
+    // tagged `colormatrix == 'dolbyvision'`. Note that libmpv simultaneously
+    // reports `primaries == 'bt.2020'` and `gamma == 'pq'` on these frames, so
+    // this check MUST precede the HDR10 / HLG / Profile 8 guardrail below.
+    if (isDoviColorMatrix(input.colormatrix)) {
+      return true;
+    }
+
+    // Guardrail 2: Backward-compatible HDR10 / HLG / DoVi Profile 8 streams
+    // carry bt.2020 or pq/hlg VUI (without colormatrix='dolbyvision') and
+    // must NEVER be re-mapped as Profile 5.
+    if (isHdrColorParams(primaries: input.primaries, gamma: input.gamma)) {
+      return false;
+    }
+
+    // Guardrail 3: Container explicitly identifies backward-compatible P7 / P8.
     final cProf = input.containerDoviProfile;
     if (cProf != null && cProf != 5) {
-      return false;
-    }
-
-    // Guardrail 3: Cloud-transcoded streams are already converted to SDR.
-    if (input.isCloudTranscoded) {
       return false;
     }
 
@@ -291,12 +387,12 @@ abstract final class DoviP5Shader {
     float P = clamp(Cb, -0.5, 0.5);
     float T = clamp(Cr, -0.5, 0.5);'''
         : '''
-    float I = clamp((Y * 255.0 - 16.0) / 219.0, 0.0, 1.0);
-    float P = clamp(Cb * 255.0 / 224.0, -0.5, 0.5);
-    float T = clamp(Cr * 255.0 / 224.0, -0.5, 0.5);''';
+    float I = clamp((Y * 219.0 + 16.0) / 255.0, 0.0, 1.0);
+    float P = clamp(Cb * 224.0 / 255.0, -0.5, 0.5);
+    float T = clamp(Cr * 224.0 / 255.0, -0.5, 0.5);''';
 
     return '''//!HOOK MAIN
-//!DESC CupO-X Dolby Vision Profile 5 (IPT-PQ-c2 -> BT.709) [$matrixKey/$levelsKey]
+//!DESC Kineo Dolby Vision Profile 5 (IPT-PQ-c2 -> BT.709) [$matrixKey/$levelsKey]
 //!BIND HOOKED
 
 float pq_eotf(float v) {
@@ -353,7 +449,7 @@ $rangeBlock
     final matrixKey = normalizeColorMatrix(colormatrix).replaceAll('.', '_');
     final levelsKey = normalizeColorLevels(colorlevels);
     final file = File(
-      '${Directory.systemTemp.path}/cupox_dovi_p5_${matrixKey}_$levelsKey.glsl',
+      '${Directory.systemTemp.path}${Platform.pathSeparator}kineo_dovi_p5_${matrixKey}_$levelsKey.glsl',
     );
     final source = buildHookShader(
       colormatrix: colormatrix,
