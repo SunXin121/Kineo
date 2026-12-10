@@ -1,4 +1,4 @@
-// Patched for CupO-X (64-byte aligned, double-buffered, thread-safe S/W fallback)
+// Patched for Kineo (64-byte aligned, double-buffered, thread-safe S/W fallback)
 // Based on media_kit_video (MIT License, Copyright © 2021 & onwards Hitesh Kumar Saini).
 
 #ifndef TEXTURE_SW_H_

@@ -1,4 +1,4 @@
-// Patched for CupO-X:
+// Patched for Kineo:
 // - Non-blocking `MPV_RENDER_PARAM_BLOCK_FOR_TARGET_TIME = 0` rendering so
 //   Flutter's Raster Thread never stalls on 24/30/60fps video timestamps.
 // - Fast-path skip when Flutter repaints UI/Danmaku at 60/120/144Hz between
@@ -25,47 +25,47 @@
 #define EGL_NO_SYNC_KHR ((EGLSyncKHR)0)
 #endif
 
-typedef EGLImageKHR (*CupoPfnEglCreateImageKHR)(EGLDisplay dpy,
+typedef EGLImageKHR (*KineoPfnEglCreateImageKHR)(EGLDisplay dpy,
                                                 EGLContext ctx,
                                                 EGLenum target,
                                                 EGLClientBuffer buffer,
                                                 const EGLint* attrib_list);
-typedef EGLBoolean (*CupoPfnEglDestroyImageKHR)(EGLDisplay dpy,
+typedef EGLBoolean (*KineoPfnEglDestroyImageKHR)(EGLDisplay dpy,
                                                 EGLImageKHR image);
-typedef void (*CupoPfnGlEGLImageTargetTexture2DOES)(GLenum target,
+typedef void (*KineoPfnGlEGLImageTargetTexture2DOES)(GLenum target,
                                                     GLeglImageOES image);
-typedef EGLSyncKHR (*CupoPfnEglCreateSyncKHR)(EGLDisplay dpy,
+typedef EGLSyncKHR (*KineoPfnEglCreateSyncKHR)(EGLDisplay dpy,
                                               EGLenum type,
                                               const EGLint* attrib_list);
-typedef EGLBoolean (*CupoPfnEglDestroySyncKHR)(EGLDisplay dpy, EGLSyncKHR sync);
-typedef EGLint (*CupoPfnEglWaitSyncKHR)(EGLDisplay dpy,
+typedef EGLBoolean (*KineoPfnEglDestroySyncKHR)(EGLDisplay dpy, EGLSyncKHR sync);
+typedef EGLint (*KineoPfnEglWaitSyncKHR)(EGLDisplay dpy,
                                         EGLSyncKHR sync,
                                         EGLint flags);
 
-static CupoPfnEglCreateImageKHR pfn_eglCreateImageKHR = nullptr;
-static CupoPfnEglDestroyImageKHR pfn_eglDestroyImageKHR = nullptr;
-static CupoPfnGlEGLImageTargetTexture2DOES pfn_glEGLImageTargetTexture2DOES =
+static KineoPfnEglCreateImageKHR pfn_eglCreateImageKHR = nullptr;
+static KineoPfnEglDestroyImageKHR pfn_eglDestroyImageKHR = nullptr;
+static KineoPfnGlEGLImageTargetTexture2DOES pfn_glEGLImageTargetTexture2DOES =
     nullptr;
-static CupoPfnEglCreateSyncKHR pfn_eglCreateSyncKHR = nullptr;
-static CupoPfnEglDestroySyncKHR pfn_eglDestroySyncKHR = nullptr;
-static CupoPfnEglWaitSyncKHR pfn_eglWaitSyncKHR = nullptr;
+static KineoPfnEglCreateSyncKHR pfn_eglCreateSyncKHR = nullptr;
+static KineoPfnEglDestroySyncKHR pfn_eglDestroySyncKHR = nullptr;
+static KineoPfnEglWaitSyncKHR pfn_eglWaitSyncKHR = nullptr;
 
 static void init_egl_extensions_once() {
   static gsize initialized = 0;
   if (g_once_init_enter(&initialized)) {
     pfn_eglCreateImageKHR =
-        (CupoPfnEglCreateImageKHR)eglGetProcAddress("eglCreateImageKHR");
+        (KineoPfnEglCreateImageKHR)eglGetProcAddress("eglCreateImageKHR");
     pfn_eglDestroyImageKHR =
-        (CupoPfnEglDestroyImageKHR)eglGetProcAddress("eglDestroyImageKHR");
+        (KineoPfnEglDestroyImageKHR)eglGetProcAddress("eglDestroyImageKHR");
     pfn_glEGLImageTargetTexture2DOES =
-        (CupoPfnGlEGLImageTargetTexture2DOES)eglGetProcAddress(
+        (KineoPfnGlEGLImageTargetTexture2DOES)eglGetProcAddress(
             "glEGLImageTargetTexture2DOES");
     pfn_eglCreateSyncKHR =
-        (CupoPfnEglCreateSyncKHR)eglGetProcAddress("eglCreateSyncKHR");
+        (KineoPfnEglCreateSyncKHR)eglGetProcAddress("eglCreateSyncKHR");
     pfn_eglDestroySyncKHR =
-        (CupoPfnEglDestroySyncKHR)eglGetProcAddress("eglDestroySyncKHR");
+        (KineoPfnEglDestroySyncKHR)eglGetProcAddress("eglDestroySyncKHR");
     pfn_eglWaitSyncKHR =
-        (CupoPfnEglWaitSyncKHR)eglGetProcAddress("eglWaitSyncKHR");
+        (KineoPfnEglWaitSyncKHR)eglGetProcAddress("eglWaitSyncKHR");
     g_once_init_leave(&initialized, 1);
   }
 }

@@ -1,4 +1,4 @@
-// Patched for CupO-X (thread-safe double-buffered S/W pixel copy)
+// Patched for Kineo (thread-safe double-buffered S/W pixel copy)
 // Based on media_kit_video (MIT License, Copyright © 2021 & onwards Hitesh Kumar Saini).
 
 #include "include/media_kit_video/texture_sw.h"

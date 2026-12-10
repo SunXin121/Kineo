@@ -1,4 +1,4 @@
-// Patched for CupO-X:
+// Patched for Kineo:
 // 1. Resolves Wayland / X11 EGLDisplay directly via GDK when Flutter 3.38+
 //    does not bind an EGLContext on the GTK Platform Thread, restoring full
 //    OpenGL ES 3.0 hardware texture rendering (`FlTextureGL`) + VAAPI/NVDEC.
@@ -31,7 +31,7 @@
 #define EGL_OPENGL_ES3_BIT_KHR 0x00000040
 #endif
 
-typedef EGLDisplay (*CupoPfnEglGetPlatformDisplayEXT)(EGLenum platform,
+typedef EGLDisplay (*KineoPfnEglGetPlatformDisplayEXT)(EGLenum platform,
                                                       void* native_display,
                                                       const EGLint* attrib_list);
 
@@ -94,8 +94,8 @@ static EGLDisplay resolve_platform_egl_display(FlView* view) {
     return EGL_NO_DISPLAY;
   }
 
-  CupoPfnEglGetPlatformDisplayEXT get_platform_display =
-      (CupoPfnEglGetPlatformDisplayEXT)eglGetProcAddress(
+  KineoPfnEglGetPlatformDisplayEXT get_platform_display =
+      (KineoPfnEglGetPlatformDisplayEXT)eglGetProcAddress(
           "eglGetPlatformDisplayEXT");
 
   if (GDK_IS_WAYLAND_DISPLAY(gdk_display)) {

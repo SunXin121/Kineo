@@ -1,4 +1,4 @@
-// Patched for CupO-X (Flutter 3.38+ / Wayland / NVIDIA non-blocking EGL pipeline)
+// Patched for Kineo (Flutter 3.38+ / Wayland / NVIDIA non-blocking EGL pipeline)
 // Based on media_kit_video (MIT License, Copyright © 2021 & onwards Hitesh Kumar Saini).
 
 #ifndef TEXTURE_GL_H_
