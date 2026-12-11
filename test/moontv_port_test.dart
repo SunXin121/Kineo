@@ -4,6 +4,8 @@ import 'dart:io';
 import 'package:kineo/core/danmaku/danmaku_matcher.dart';
 import 'package:kineo/core/danmaku/danmaku_models.dart';
 import 'package:kineo/core/danmaku/danmaku_service.dart';
+import 'package:kineo/core/danmaku/engine/built_in_danmaku_engine.dart';
+import 'package:kineo/core/danmaku/engine/danmaku_source_base.dart';
 import 'package:kineo/core/history/play_record_matcher.dart';
 import 'package:kineo/core/models/playback_models.dart';
 import 'package:kineo/core/models/vod_item.dart';
@@ -21,9 +23,99 @@ import 'package:kineo/ui/theme/kineo_theme.dart';
 import 'package:kineo/ui/widgets/danmaku_canvas.dart';
 import 'package:kineo/ui/widgets/danmaku_heatmap.dart';
 import 'package:kineo/ui/widgets/danmaku_panel.dart';
+import 'package:kineo/ui/widgets/pansou_panel.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+
+class _StubBuiltInSource extends BuiltInDanmakuSource {
+  _StubBuiltInSource({
+    required this.onSearch,
+    required this.onFetchByBangumiId,
+    required this.onFetchDanmu,
+  });
+
+  final Future<List<BuiltInAnimeEntry>> Function(String keyword) onSearch;
+  final Future<List<BuiltInEpisodeLink>> Function(String bangumiId)
+      onFetchByBangumiId;
+  final Future<List<DanmakuComment>> Function(String url) onFetchDanmu;
+
+  @override
+  String get key => 'douban';
+
+  @override
+  String get displayName => 'StubDouban';
+
+  @override
+  Future<List<BuiltInAnimeEntry>> searchAnimes(
+    String keyword,
+    BuiltInDanmakuContext ctx, {
+    int? targetSeason,
+  }) =>
+      onSearch(keyword);
+
+  @override
+  Future<List<BuiltInEpisodeLink>> fetchEpisodesByBangumiId(
+    String bangumiId,
+    BuiltInDanmakuContext ctx, {
+    int? targetSeason,
+  }) =>
+      onFetchByBangumiId(bangumiId);
+
+  @override
+  Future<List<DanmakuComment>> fetchEpisodeDanmu(
+    String episodeUrlOrId,
+    BuiltInDanmakuContext ctx,
+  ) =>
+      onFetchDanmu(episodeUrlOrId);
+}
+
+class _FakePansouService extends PansouService {
+  _FakePansouService({required super.storage});
+
+  final List<List<String>> requestedCloudSets = <List<String>>[];
+
+  @override
+  Future<PansouSearchResult> search(
+    String keyword, {
+    List<String>? cloudTypes,
+    bool refresh = false,
+    PansouSettings? settingsOverride,
+  }) async {
+    final effective = (cloudTypes != null && cloudTypes.isNotEmpty)
+        ? List<String>.from(cloudTypes)
+        : resolveDefaultCloudTypes();
+    requestedCloudSets.add(effective);
+
+    final merged = <String, List<PansouLink>>{
+      if (effective.contains('quark'))
+        'quark': const [
+          PansouLink(
+            url: 'https://pan.quark.cn/s/qfilter01',
+            note: '沙丘2 4K 夸克原画',
+          ),
+        ],
+      if (effective.contains('baidu'))
+        'baidu': const [
+          PansouLink(
+            url: 'https://pan.baidu.com/s/bdfilter01',
+            note: '沙丘2 4K 百度原画',
+          ),
+        ],
+      if (effective.contains('uc'))
+        'uc': const [
+          PansouLink(
+            url: 'https://drive.uc.cn/s/ucfilter01',
+            note: '沙丘2 4K UC原画',
+          ),
+        ],
+    };
+    return PansouSearchResult(
+      total: merged.values.fold<int>(0, (s, v) => s + v.length),
+      mergedByType: merged,
+    );
+  }
+}
 
 void main() {
   // ---------------------------------------------------------------------------
@@ -323,18 +415,20 @@ void main() {
       final service = DanmakuService(storage: storage);
 
       expect(
-        DanmakuService.resolveBaseUrl(DanmakuSettings.defaults),
-        builtinDanmakuApiBase,
+        DanmakuSettings.defaults.sourceOrder,
+        defaultDanmakuSourceOrder,
       );
       expect(
-        DanmakuService.resolveBaseUrl(
-          const DanmakuSettings(
-            sourceType: 'custom',
-            apiBase: 'https://dm.example.com/',
-            apiToken: 'mySecret',
-          ),
+        BuiltInDanmakuEngine.resolveSourceKeyForUrl(
+          'https://v.qq.com/x/cover/abc/def.html',
         ),
-        'https://dm.example.com/mySecret',
+        'tencent',
+      );
+      expect(
+        BuiltInDanmakuEngine.resolveSourceKeyForUrl(
+          'https://www.bilibili.com/video/BV1xx411c7mD',
+        ),
+        'bilibili',
       );
 
       const sampleXml = '''
@@ -391,83 +485,78 @@ void main() {
       expect(DanmakuLayoutEngine.strokeColorForRgb(0xFFFFFF), Colors.black);
     });
 
-    test('3-stage autoMatchAndLoad hits mock DanDanPlay server and remembers anime',
+    test('3-stage autoMatchAndLoad uses BuiltInDanmakuEngine and remembers anime across restarts',
         () async {
-      final prevOverrides = HttpOverrides.current;
-      HttpOverrides.global = null;
-      addTearDown(() => HttpOverrides.global = prevOverrides);
-
-      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
-      addTearDown(() => server.close(force: true));
-
-      var matchCalls = 0;
-      var bangumiCalls = 0;
-      server.listen((req) async {
-        final path = req.uri.path;
-        if (path == '/api/v2/match') {
-          matchCalls++;
-          req.response
-            ..headers.contentType = ContentType.json
-            ..write(
-              jsonEncode({
-                'matches': [
-                  {
-                    'episodeId': 50001,
-                    'animeId': 500,
-                    'animeTitle': '葬送的芙莉莲',
-                    'episodeTitle': '第1集 冒险的终点',
-                  },
-                ],
-              }),
-            );
-        } else if (path == '/api/v2/bangumi/500') {
-          bangumiCalls++;
-          req.response
-            ..headers.contentType = ContentType.json
-            ..write(
-              jsonEncode({
-                'bangumi': {
-                  'animeTitle': '葬送的芙莉莲',
-                  'episodes': [
-                    {'episodeId': 50001, 'episodeTitle': '第1集 冒险的终点'},
-                    {'episodeId': 50002, 'episodeTitle': '第2集 不必是魔法'},
-                  ],
-                },
-              }),
-            );
-        } else if (path.startsWith('/api/v2/comment/')) {
-          req.response
-            ..headers.contentType = ContentType.json
-            ..write(
-              jsonEncode({
-                'comments': [
-                  {'p': '10.0,1,16777215,100', 'm': '好听！', 'cid': 1},
-                  {'p': '20.0,5,16776960,101', 'm': '神作', 'cid': 2},
-                ],
-              }),
-            );
-        } else {
-          req.response.statusCode = 404;
-        }
-        await req.response.close();
-      });
+      var searchCalls = 0;
+      var fetchByBangumiCalls = 0;
+      final fakeSource = _StubBuiltInSource(
+        onSearch: (kw) async {
+          searchCalls++;
+          return [
+            const BuiltInAnimeEntry(
+              anime: DanmakuAnime(
+                animeId: 500,
+                animeTitle: '葬送的芙莉莲(2023)【动漫】from stub',
+                type: '动漫',
+                episodeCount: 2,
+                source: 'douban',
+                bangumiId: 'frieren_s1',
+              ),
+              episodes: [
+                BuiltInEpisodeLink(
+                  episodeId: 50001,
+                  title: '第1集 冒险的终点',
+                  url: 'https://v.qq.com/x/cover/stub/ep1.html',
+                  platform: 'douban',
+                ),
+                BuiltInEpisodeLink(
+                  episodeId: 50002,
+                  title: '第2集 不必是魔法',
+                  url: 'https://v.qq.com/x/cover/stub/ep2.html',
+                  platform: 'douban',
+                ),
+              ],
+            ),
+          ];
+        },
+        onFetchByBangumiId: (bid) async {
+          fetchByBangumiCalls++;
+          return const [
+            BuiltInEpisodeLink(
+              episodeId: 50001,
+              title: '第1集 冒险的终点',
+              url: 'https://v.qq.com/x/cover/stub/ep1.html',
+              platform: 'douban',
+            ),
+            BuiltInEpisodeLink(
+              episodeId: 50002,
+              title: '第2集 不必是魔法',
+              url: 'https://v.qq.com/x/cover/stub/ep2.html',
+              platform: 'douban',
+            ),
+          ];
+        },
+        onFetchDanmu: (url) async => const [
+          DanmakuComment(p: '10.0,1,16777215,[douban]', m: '好听！', cid: 1),
+          DanmakuComment(p: '20.0,5,16776960,[douban]', m: '神作', cid: 2),
+        ],
+      );
 
       SharedPreferences.setMockInitialValues({});
-      final tempDir = Directory.systemTemp.createTempSync('kineo_dm_http_');
+      final tempDir = Directory.systemTemp.createTempSync('kineo_dm_engine_');
       addTearDown(() => tempDir.deleteSync(recursive: true));
 
       final storage = StorageService(supportDirectory: tempDir);
       await storage.init();
       await storage.saveDanmakuSettings(
-        DanmakuSettings(
-          sourceType: 'custom',
-          apiBase: 'http://127.0.0.1:${server.port}',
-          apiToken: '',
-        ),
+        const DanmakuSettings(sourceOrder: ['douban']),
       );
-      final service = DanmakuService(storage: storage);
+      final engine = BuiltInDanmakuEngine(
+        customSources: {'douban': fakeSource, 'tencent': fakeSource},
+      );
+      final service = DanmakuService(storage: storage, engine: engine);
 
-      // Episode 1: resolves at Stage 2 (/api/v2/match) and remembers animeId 500
+      // Episode 1: resolves at Stage 2 via BuiltInDanmakuEngine and remembers animeId + source + bangumiId
       final ep1 = await service.autoMatchAndLoad(
         title: '葬送的芙莉莲',
         fileName: '葬送的芙莉莲 S01E01.mkv',
@@ -478,9 +567,15 @@ void main() {
       );
       expect(ep1.kind, DanmakuAutoMatchKind.loaded);
       expect(ep1.loaded!.info.episodeId, 50001);
-      expect(matchCalls, 1);
+      expect(ep1.loaded!.items, hasLength(2));
+      expect(searchCalls, 1);
 
-      // Episode 2: resolves directly at Stage 1 via remembered memory!
+      final memory = storage.getDanmakuMemory('title:葬送的芙莉莲');
+      expect(memory?.source, 'douban');
+      expect(memory?.bangumiId, 'frieren_s1');
+
+      // Simulate app restart (empty engine in-memory cache): Stage 1 restores episodes via bangumiId!
+      engine.clearCache();
       final ep2 = await service.autoMatchAndLoad(
         title: '葬送的芙莉莲',
         fileName: '葬送的芙莉莲 S01E02.mkv',
@@ -491,8 +586,8 @@ void main() {
       );
       expect(ep2.kind, DanmakuAutoMatchKind.loaded);
       expect(ep2.loaded!.info.episodeId, 50002);
-      expect(bangumiCalls, 1);
-      expect(matchCalls, 1); // Did NOT need /api/v2/match again!
+      expect(fetchByBangumiCalls, 1);
+      expect(searchCalls, 1); // Did NOT need to re-search!
     });
   });
 
@@ -693,7 +788,7 @@ void main() {
   // ---------------------------------------------------------------------------
   group('Widget Integration', () {
     testWidgets(
-        'SettingsPage renders PanSou & Danmaku sections and persists toggles',
+        'SettingsPage renders PanSou section and omits relocated Danmaku settings',
         (tester) async {
       SharedPreferences.setMockInitialValues({});
       final tempDir = Directory.systemTemp.createTempSync('kineo_set_port_');
@@ -718,15 +813,9 @@ void main() {
       await tester.pumpAndSettle();
 
       expect(find.text('PanSou 盘搜配置'), findsOneWidget);
-      expect(find.text('弹幕设置 (DanDanPlay)'), findsOneWidget);
-
-      // Toggle custom danmaku source and verify custom API input appears
-      final customPill = find.byKey(const ValueKey('settings_danmaku_custom'));
-      await tester.ensureVisible(customPill);
-      await tester.tap(customPill);
-      await tester.pumpAndSettle();
-      expect(storage.getDanmakuSettings().sourceType, 'custom');
-      expect(find.text('自定义弹幕 API 地址'), findsOneWidget);
+      // Danmaku configuration was moved into the player menu
+      expect(find.text('弹幕设置'), findsNothing);
+      expect(find.byKey(const ValueKey('settings_danmaku_custom')), findsNothing);
       expect(tester.takeException(), isNull);
     });
 
@@ -780,7 +869,7 @@ void main() {
       await tester.pump();
       await tester.tap(find.byKey(const ValueKey('search_mode_pansou')));
       await tester.pumpAndSettle();
-      expect(find.text('尚未配置 PanSou 网盘搜索服务'), findsOneWidget);
+      expect(find.text('未配置 PanSou API'), findsOneWidget);
 
       // 2) DetailPage opened from Source B automatically recognizes Source A history!
       await tester.pumpWidget(
@@ -814,7 +903,93 @@ void main() {
       // Switch to PanSou tab on DetailPage
       await tester.tap(find.byKey(const ValueKey('detail_tab_pansou')));
       await tester.pumpAndSettle();
-      expect(find.text('尚未配置 PanSou 网盘搜索服务'), findsOneWidget);
+      expect(find.text('未配置 PanSou API'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets(
+        'PansouPanel defaults to all configured cloud drives and supports in-search cloud filtering',
+        (tester) async {
+      SharedPreferences.setMockInitialValues({});
+      final tempDir = Directory.systemTemp.createTempSync('kineo_ps_filter_');
+      addTearDown(() => tempDir.deleteSync(recursive: true));
+
+      late _FakePansouService fakePansou;
+      final manager = (await tester.runAsync(() async {
+        final storage = StorageService(supportDirectory: tempDir);
+        await storage.init();
+        // Configure ONLY Quark and Baidu (leave UC unbound)
+        await storage.setQuarkCookie('__pus=q_ok');
+        await storage.setBaiduCookie('BDUSS=bd_ok; STOKEN=s1');
+        await storage.savePansouSettings(
+          const PansouSettings(
+            enabled: true,
+            apiUrl: 'https://pansou.example.test',
+            autoCheck: false,
+          ),
+        );
+        fakePansou = _FakePansouService(storage: storage);
+        final m = SourceManager(
+          storage: storage,
+          pansouService: fakePansou,
+        );
+        await m.init();
+        return m;
+      }))!;
+
+      // Verify service default cloud types match configured drives only
+      expect(
+        manager.pansouService.resolveDefaultCloudTypes().toSet(),
+        equals({'quark', 'baidu'}),
+      );
+
+      tester.view.physicalSize = const Size(420, 860);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: KineoTheme.dark(),
+          home: Scaffold(
+            body: SingleChildScrollView(
+              padding: const EdgeInsets.all(16),
+              child: PansouPanel(
+                sourceManager: manager,
+                keyword: '沙丘2',
+                autoSearch: true,
+                onPlayVod: (_) {},
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // Default search sent ONLY configured drives (quark + baidu) and shows both
+      expect(fakePansou.requestedCloudSets, isNotEmpty);
+      expect(
+        fakePansou.requestedCloudSets.first.toSet(),
+        equals({'quark', 'baidu'}),
+      );
+      expect(find.text('沙丘2 4K 夸克原画'), findsOneWidget);
+      expect(find.text('沙丘2 4K 百度原画'), findsOneWidget);
+      expect(find.text('沙丘2 4K UC原画'), findsNothing);
+
+      // Uncheck Baidu -> instant local filter leaves only Quark (no new network call)
+      final countBefore = fakePansou.requestedCloudSets.length;
+      await tester.tap(find.byKey(const ValueKey('pansou_filter_baidu')));
+      await tester.pumpAndSettle();
+      expect(fakePansou.requestedCloudSets.length, countBefore);
+      expect(find.text('沙丘2 4K 夸克原画'), findsOneWidget);
+      expect(find.text('沙丘2 4K 百度原画'), findsNothing);
+
+      // Toggle UC ON -> triggers search including UC and displays UC result!
+      await tester.tap(find.byKey(const ValueKey('pansou_filter_uc')));
+      await tester.pumpAndSettle();
+      expect(fakePansou.requestedCloudSets.length, greaterThan(countBefore));
+      expect(fakePansou.requestedCloudSets.last.toSet(), contains('uc'));
+      expect(find.text('沙丘2 4K UC原画'), findsOneWidget);
       expect(tester.takeException(), isNull);
     });
 

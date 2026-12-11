@@ -238,8 +238,8 @@ class _PlayerSmartRecommendationsState
                 _mode == 'tmdb' &&
                         widget.metaService.storage.isInitialized &&
                         widget.metaService.storage.tmdbToken.trim().isEmpty
-                    ? '未配置 TMDB API Token，请前往「设置」配置或切换至「融合 / 豆瓣」'
-                    : '当前模式暂无推荐结果，可切换「融合 / 豆瓣 / TMDB」试试',
+                    ? '未配置 TMDB Token'
+                    : '暂无相关推荐',
                 textAlign: TextAlign.center,
                 style: TextStyle(color: p.textMuted, fontSize: 12.5),
               ),
@@ -258,6 +258,7 @@ class _PlayerSmartRecommendationsState
             child: ListView.separated(
               controller: _scrollCtrl,
               scrollDirection: Axis.horizontal,
+              addAutomaticKeepAlives: false,
               padding: const EdgeInsets.symmetric(vertical: 6, horizontal: 2),
               itemCount: _items.length,
               separatorBuilder: (_, _) => const SizedBox(width: 14),

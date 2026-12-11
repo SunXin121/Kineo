@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math' as math;
 
 import 'package:material_ui/material_ui.dart';
 
@@ -52,6 +53,7 @@ class PlayerRightPanel extends StatefulWidget {
     required this.onToggleDanmakuVisible,
     required this.onDanmakuFiltersUpdated,
     this.onOpenCloudSettings,
+    this.isLoadingEpisodes = false,
   });
 
   final SourceManager sourceManager;
@@ -83,6 +85,7 @@ class PlayerRightPanel extends StatefulWidget {
   final VoidCallback onToggleDanmakuVisible;
   final Future<void> Function() onDanmakuFiltersUpdated;
   final VoidCallback? onOpenCloudSettings;
+  final bool isLoadingEpisodes;
 
   @override
   State<PlayerRightPanel> createState() => _PlayerRightPanelState();
@@ -120,9 +123,15 @@ class _PlayerRightPanelState extends State<PlayerRightPanel> {
   }
 
   bool _defaultGridMode(List<PlayEpisode> eps) {
-    if (eps.length <= 1) return false;
+    if (eps.length < 6) return false;
+    // Sample up to 24 evenly spaced episodes instead of regex-parsing 2,000+
+    // filenames synchronously on panel initialization.
+    final step = math.max(1, eps.length ~/ 24);
+    var sampled = 0;
     var numbered = 0;
-    for (final ep in eps) {
+    for (var i = 0; i < eps.length; i += step) {
+      sampled++;
+      final ep = eps[i];
       final parsed = PlayRecordMatcher.parseEpisodeFromName(
         ep.panFileName.isNotEmpty ? ep.panFileName : ep.name,
       );
@@ -130,7 +139,7 @@ class _PlayerRightPanelState extends State<PlayerRightPanel> {
         numbered++;
       }
     }
-    return eps.length >= 6 && numbered >= (eps.length * 0.5).ceil();
+    return sampled > 0 && numbered >= (sampled * 0.5).ceil();
   }
 
   @override
@@ -539,19 +548,14 @@ class _PlayerRightPanelState extends State<PlayerRightPanel> {
     final safePage = _currentPage.clamp(0, pageCount - 1);
     final startIdx = safePage * _episodesPerPage;
     final endIdx = (startIdx + _episodesPerPage).clamp(0, total);
-    final visibleIndices = List<int>.generate(
-      endIdx - startIdx,
-      (i) => startIdx + i,
-    );
-    final orderedIndices =
-        _descending ? visibleIndices.reversed.toList() : visibleIndices;
+    final visibleCount = endIdx - startIdx;
 
     return Column(
       children: [
         // Multi-line / Quality Version Switcher (auto-wrapping so all options remain visible)
         if (widget.vod.playSources.length > 1) _buildRouteSwitcher(p),
 
-        // Batch Range Tabs + Reverse Sort + Grid/List Toggle
+        // Virtualized Batch Range Tabs + Reverse Sort + Grid/List Toggle
         Container(
           padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
           decoration: BoxDecoration(
@@ -560,46 +564,45 @@ class _PlayerRightPanelState extends State<PlayerRightPanel> {
           child: Row(
             children: [
               Expanded(
-                child: SingleChildScrollView(
-                  scrollDirection: Axis.horizontal,
-                  child: Row(
-                    children: [
-                      for (var page = 0; page < pageCount; page++)
-                        InkWell(
-                          borderRadius: BorderRadius.circular(6),
-                          onTap: () => setState(() => _currentPage = page),
-                          child: Container(
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 8,
-                              vertical: 6,
-                            ),
-                            decoration: BoxDecoration(
-                              border: Border(
-                                bottom: BorderSide(
-                                  color: page == safePage
-                                      ? p.red
-                                      : Colors.transparent,
-                                  width: 2,
-                                ),
-                              ),
-                            ),
-                            child: Text(
-                              total == 0
-                                  ? '0'
-                                  : '${page * _episodesPerPage + 1}-${((page + 1) * _episodesPerPage).clamp(1, total)}',
-                              style: TextStyle(
-                                color: page == safePage
-                                    ? p.red
-                                    : p.textSecondary,
-                                fontSize: 12,
-                                fontWeight: page == safePage
-                                    ? FontWeight.w700
-                                    : FontWeight.w500,
-                              ),
+                child: SizedBox(
+                  height: 31,
+                  child: ListView.builder(
+                    scrollDirection: Axis.horizontal,
+                    addAutomaticKeepAlives: false,
+                    itemCount: pageCount,
+                    itemBuilder: (_, page) => InkWell(
+                      borderRadius: BorderRadius.circular(6),
+                      onTap: () => setState(() => _currentPage = page),
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 8,
+                          vertical: 6,
+                        ),
+                        decoration: BoxDecoration(
+                          border: Border(
+                            bottom: BorderSide(
+                              color: page == safePage
+                                  ? p.red
+                                  : Colors.transparent,
+                              width: 2,
                             ),
                           ),
                         ),
-                    ],
+                        child: Text(
+                          total == 0
+                              ? '0'
+                              : '${page * _episodesPerPage + 1}-${((page + 1) * _episodesPerPage).clamp(1, total)}',
+                          style: TextStyle(
+                            color:
+                                page == safePage ? p.red : p.textSecondary,
+                            fontSize: 12,
+                            fontWeight: page == safePage
+                                ? FontWeight.w700
+                                : FontWeight.w500,
+                          ),
+                        ),
+                      ),
+                    ),
                   ),
                 ),
               ),
@@ -635,14 +638,36 @@ class _PlayerRightPanelState extends State<PlayerRightPanel> {
         Expanded(
           child: total == 0
               ? Center(
-                  child: Text(
-                    '当前线路暂无分集',
-                    style: TextStyle(color: p.textMuted, fontSize: 13),
-                  ),
+                  child: widget.isLoadingEpisodes
+                      ? Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            SizedBox(
+                              width: 15,
+                              height: 15,
+                              child: CircularProgressIndicator(
+                                strokeWidth: 2,
+                                color: p.red,
+                              ),
+                            ),
+                            const SizedBox(width: 8),
+                            Text(
+                              '正在加载剧集列表...',
+                              style: TextStyle(
+                                color: p.textSecondary,
+                                fontSize: 13,
+                              ),
+                            ),
+                          ],
+                        )
+                      : Text(
+                          '当前线路暂无分集',
+                          style: TextStyle(color: p.textMuted, fontSize: 13),
+                        ),
                 )
               : _gridView
-                  ? _buildEpisodeGrid(p, eps, orderedIndices)
-                  : _buildEpisodeList(p, eps, orderedIndices),
+                  ? _buildEpisodeGrid(p, eps, startIdx, endIdx, visibleCount)
+                  : _buildEpisodeList(p, eps, startIdx, endIdx, visibleCount),
         ),
 
         // Collapsible External Subtitles Tray (matching moontv-desktop)
@@ -703,6 +728,7 @@ class _PlayerRightPanelState extends State<PlayerRightPanel> {
                     constraints: const BoxConstraints(maxHeight: 112),
                     child: ListView.separated(
                       shrinkWrap: true,
+                      addAutomaticKeepAlives: false,
                       itemCount: widget.externalSubtitles.length,
                       separatorBuilder: (_, _) => const SizedBox(height: 4),
                       itemBuilder: (_, idx) {
@@ -766,19 +792,22 @@ class _PlayerRightPanelState extends State<PlayerRightPanel> {
   Widget _buildEpisodeGrid(
     KineoPalette p,
     List<PlayEpisode> eps,
-    List<int> indices,
+    int startIdx,
+    int endIdx,
+    int visibleCount,
   ) {
     return GridView.builder(
       padding: const EdgeInsets.all(12),
+      addAutomaticKeepAlives: false,
       gridDelegate: const SliverGridDelegateWithMaxCrossAxisExtent(
         maxCrossAxisExtent: 74,
         mainAxisSpacing: 8,
         crossAxisSpacing: 8,
         childAspectRatio: 1.55,
       ),
-      itemCount: indices.length,
+      itemCount: visibleCount,
       itemBuilder: (_, i) {
-        final idx = indices[i];
+        final idx = _descending ? (endIdx - 1 - i) : (startIdx + i);
         final ep = eps[idx];
         final isActive = idx == widget.episodeIndex;
         final prog = widget.episodeProgress['$idx'];
@@ -877,15 +906,18 @@ class _PlayerRightPanelState extends State<PlayerRightPanel> {
   Widget _buildEpisodeList(
     KineoPalette p,
     List<PlayEpisode> eps,
-    List<int> indices,
+    int startIdx,
+    int endIdx,
+    int visibleCount,
   ) {
     final src = _activeSource;
     return ListView.separated(
       padding: const EdgeInsets.all(10),
-      itemCount: indices.length,
+      addAutomaticKeepAlives: false,
+      itemCount: visibleCount,
       separatorBuilder: (_, _) => const SizedBox(height: 6),
       itemBuilder: (_, i) {
-        final idx = indices[i];
+        final idx = _descending ? (endIdx - 1 - i) : (startIdx + i);
         final ep = eps[idx];
         final isActive = idx == widget.episodeIndex;
         final prog = widget.episodeProgress['$idx'];
@@ -1136,7 +1168,7 @@ class _PlayerRightPanelState extends State<PlayerRightPanel> {
                           Padding(
                             padding: const EdgeInsets.symmetric(vertical: 8),
                             child: Text(
-                              '尚未导入站源，可在下方使用 PanSou 搜盘或前往设置导入订阅。',
+                              '尚未导入站源',
                               style: TextStyle(
                                 color: p.textMuted,
                                 fontSize: 11.5,
@@ -1159,7 +1191,7 @@ class _PlayerRightPanelState extends State<PlayerRightPanel> {
                                 ),
                                 const SizedBox(width: 8),
                                 Text(
-                                  '正在并发搜索可用站源...',
+                                  '正在搜索可用站源...',
                                   style: TextStyle(
                                     color: p.textSecondary,
                                     fontSize: 11.5,
@@ -1173,9 +1205,7 @@ class _PlayerRightPanelState extends State<PlayerRightPanel> {
                             padding: const EdgeInsets.symmetric(vertical: 10),
                             child: Center(
                               child: Text(
-                                _hasSearchedSites
-                                    ? '未找到其他站源结果，可调整关键词重试'
-                                    : '点击搜索检索全站备用片源',
+                                _hasSearchedSites ? '未找到其他站源结果' : '点击搜索备用片源',
                                 style: TextStyle(
                                   color: p.textMuted,
                                   fontSize: 11.5,

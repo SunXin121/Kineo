@@ -44,6 +44,22 @@ class CloudSubtitleMatcher {
     '.sub',
   ];
 
+  static const Set<String> _subtitleExtensionSet = {
+    '.ass',
+    '.ssa',
+    '.srt',
+    '.vtt',
+    '.sup',
+    '.pgs',
+    '.idx',
+    '.mks',
+    '.ttml',
+    '.dfxp',
+    '.sbv',
+    '.lrc',
+    '.sub',
+  };
+
   static const Set<String> binarySubtitleExtensions = {
     '.sup',
     '.pgs',
@@ -51,7 +67,7 @@ class CloudSubtitleMatcher {
     '.mks',
   };
 
-  static const List<String> _videoExtensions = [
+  static const Set<String> _videoExtensionSet = {
     '.mkv',
     '.mp4',
     '.ts',
@@ -65,7 +81,7 @@ class CloudSubtitleMatcher {
     '.rmvb',
     '.mpg',
     '.mpeg',
-  ];
+  };
 
   static const List<String> _langSuffixes = [
     '.zh-hans',
@@ -135,20 +151,24 @@ class CloudSubtitleMatcher {
   };
 
   static bool isSubtitleFileName(String fileName) {
-    final lower = fileName.trim().toLowerCase();
-    return subtitleExtensions.any(lower.endsWith);
+    final ext = subtitleExtension(fileName);
+    return ext.isNotEmpty && _subtitleExtensionSet.contains(ext);
   }
 
   static bool isBinarySubtitleFormat(String fileNameOrExt) {
-    final ext = subtitleExtension(fileNameOrExt);
+    final trimmed = fileNameOrExt.trim().toLowerCase();
+    if (trimmed.startsWith('.') && !trimmed.substring(1).contains('.')) {
+      return binarySubtitleExtensions.contains(trimmed);
+    }
+    final ext = subtitleExtension(trimmed);
     return binarySubtitleExtensions.contains(ext);
   }
 
   static String subtitleExtension(String fileName) {
-    final lower = fileName.trim().toLowerCase();
-    final dot = lower.lastIndexOf('.');
-    if (dot < 0) return '';
-    return lower.substring(dot);
+    final trimmed = fileName.trim();
+    final dot = trimmed.lastIndexOf('.');
+    if (dot < 0 || dot == trimmed.length - 1) return '';
+    return trimmed.substring(dot).toLowerCase();
   }
 
   static String stripMediaExtension(String fileName) {
@@ -156,7 +176,8 @@ class CloudSubtitleMatcher {
     final dot = trimmed.lastIndexOf('.');
     if (dot > 0) {
       final ext = trimmed.substring(dot).toLowerCase();
-      if (subtitleExtensions.contains(ext) || _videoExtensions.contains(ext)) {
+      if (_subtitleExtensionSet.contains(ext) ||
+          _videoExtensionSet.contains(ext)) {
         return trimmed.substring(0, dot);
       }
     }
@@ -428,7 +449,8 @@ class CloudSubtitleMatcher {
   }
 
   /// Associates all discovered subtitles in a share with their corresponding
-  /// video FIDs, sorted by [subtitlePriorityScore] descending (capped per video).
+  /// video FIDs in O(V + S) indexed time, sorted by [subtitlePriorityScore]
+  /// descending (capped per video).
   static Map<String, List<CloudSubtitleRef>> matchSubtitlesForVideos({
     required List<VideoSubtitleCandidate> videos,
     required List<CloudSubtitleRef> subtitles,
@@ -436,26 +458,117 @@ class CloudSubtitleMatcher {
   }) {
     if (videos.isEmpty || subtitles.isEmpty) return const {};
 
-    // Pre-parse video (season, episode) once.
-    final parsedVideos = videos.map((v) {
-      if (v.episode != null || v.season != null) return v;
-      final se = parseSeasonEpisode(v.fileName);
-      return VideoSubtitleCandidate(
-        fid: v.fid,
-        fileName: v.fileName,
-        pdir: v.pdir,
-        season: se.season,
-        episode: se.episode,
-      );
-    }).toList();
+    // Pre-index all videos once: stem, pdir, and parsed (season, episode).
+    final prepared = <_PreparedVideoCandidate>[];
+    final exactByDirAndStem = <(String, String), String>{};
+    final exactByStem = <String, String>{};
+    final byDir = <String, List<_PreparedVideoCandidate>>{};
+    final byDirAndEp = <(String, int), List<_PreparedVideoCandidate>>{};
+    final byEp = <int, List<_PreparedVideoCandidate>>{};
 
-    final grouped = <String, List<CloudSubtitleRef>>{};
-    for (final sub in subtitles) {
-      final matchedFid = matchSubtitleToVideo(
-        subtitleName: sub.fileName,
-        subtitlePdir: sub.pdir,
-        videos: parsedVideos,
+    for (var i = 0; i < videos.length; i++) {
+      final v = videos[i];
+      final stem = stripMediaExtension(v.fileName).toLowerCase();
+      final int? season;
+      final int? episode;
+      if (v.episode != null || v.season != null) {
+        season = v.season;
+        episode = v.episode;
+      } else {
+        final se = parseSeasonEpisode(v.fileName);
+        season = se.season;
+        episode = se.episode;
+      }
+      final pv = _PreparedVideoCandidate(
+        fid: v.fid,
+        pdir: v.pdir,
+        stem: stem,
+        season: season,
+        episode: episode,
       );
+      prepared.add(pv);
+      exactByDirAndStem.putIfAbsent((v.pdir, stem), () => v.fid);
+      exactByStem.putIfAbsent(stem, () => v.fid);
+      byDir.putIfAbsent(v.pdir, () => <_PreparedVideoCandidate>[]).add(pv);
+      if (episode != null) {
+        byDirAndEp
+            .putIfAbsent((v.pdir, episode), () => <_PreparedVideoCandidate>[])
+            .add(pv);
+        byEp.putIfAbsent(episode, () => <_PreparedVideoCandidate>[]).add(pv);
+      }
+    }
+
+    String? matchFast(CloudSubtitleRef sub) {
+      final subStem = stripMediaExtension(sub.fileName).toLowerCase();
+      final subClean = _stripLangSuffix(subStem);
+      final pdir = sub.pdir;
+
+      // 1a. Same-dir exact stem / language-stripped stem / prefix match.
+      final sameDirExact = exactByDirAndStem[(pdir, subStem)] ??
+          exactByDirAndStem[(pdir, subClean)];
+      if (sameDirExact != null) return sameDirExact;
+
+      final sameDirList = byDir[pdir];
+      if (sameDirList != null) {
+        for (var i = 0; i < sameDirList.length; i++) {
+          final v = sameDirList[i];
+          if (_hasDelimiterPrefix(subStem, v.stem)) {
+            return v.fid;
+          }
+        }
+      }
+
+      // 1b. Cross-dir exact stem / language-stripped stem / prefix match.
+      final crossExact = exactByStem[subStem] ?? exactByStem[subClean];
+      if (crossExact != null) return crossExact;
+
+      for (var i = 0; i < prepared.length; i++) {
+        final v = prepared[i];
+        if (v.pdir == pdir) continue;
+        if (_hasDelimiterPrefix(subStem, v.stem)) {
+          return v.fid;
+        }
+      }
+
+      // 2. O(1) indexed (season, episode) match (same folder first).
+      final subSe = parseSeasonEpisode(sub.fileName);
+      final subEp = subSe.episode;
+      if (subEp != null) {
+        final sameDirEp = byDirAndEp[(pdir, subEp)];
+        if (sameDirEp != null) {
+          for (var i = 0; i < sameDirEp.length; i++) {
+            final v = sameDirEp[i];
+            if (subSe.season == null ||
+                v.season == null ||
+                subSe.season == v.season) {
+              return v.fid;
+            }
+          }
+        }
+        final anyDirEp = byEp[subEp];
+        if (anyDirEp != null) {
+          for (var i = 0; i < anyDirEp.length; i++) {
+            final v = anyDirEp[i];
+            if (subSe.season == null ||
+                v.season == null ||
+                subSe.season == v.season) {
+              return v.fid;
+            }
+          }
+        }
+      }
+
+      // 3. Single video share fallback.
+      if (prepared.length == 1) {
+        return prepared.first.fid;
+      }
+      return null;
+    }
+
+    final grouped = <String, List<({CloudSubtitleRef ref, int score})>>{};
+    for (var i = 0; i < subtitles.length; i++) {
+      final sub = subtitles[i];
+      final matchedFid = matchFast(sub);
       if (matchedFid == null || matchedFid.isEmpty) continue;
       final enriched = sub.copyWith(
         language: sub.language.isNotEmpty
@@ -465,21 +578,23 @@ class CloudSubtitleMatcher {
             ? sub.label
             : buildDisplayLabel(sub.fileName),
       );
-      grouped.putIfAbsent(matchedFid, () => []).add(enriched);
+      grouped.putIfAbsent(matchedFid, () => []).add((
+        ref: enriched,
+        score: subtitlePriorityScore(sub.fileName),
+      ));
     }
 
     final result = <String, List<CloudSubtitleRef>>{};
     grouped.forEach((fid, list) {
       list.sort((a, b) {
-        final cmp = subtitlePriorityScore(b.fileName)
-            .compareTo(subtitlePriorityScore(a.fileName));
+        final cmp = b.score.compareTo(a.score);
         if (cmp != 0) return cmp;
-        return a.fileName.compareTo(b.fileName);
+        return a.ref.fileName.compareTo(b.ref.fileName);
       });
-      // Deduplicate identical display labels with identical filenames.
       final seen = <String>{};
       final deduped = <CloudSubtitleRef>[];
-      for (final s in list) {
+      for (var i = 0; i < list.length; i++) {
+        final s = list[i].ref;
         if (seen.add('${s.fid}::${s.fileName.toLowerCase()}')) {
           deduped.add(s);
           if (deduped.length >= maxPerVideo) break;
@@ -488,6 +603,15 @@ class CloudSubtitleMatcher {
       result[fid] = deduped;
     });
     return result;
+  }
+
+  static bool _hasDelimiterPrefix(String subStem, String videoStem) {
+    final vLen = videoStem.length;
+    if (vLen == 0 || subStem.length <= vLen) return false;
+    final nextCu = subStem.codeUnitAt(vLen);
+    // Must be '.', '_', or '-' immediately after `videoStem`.
+    if (nextCu != 0x2E && nextCu != 0x5F && nextCu != 0x2D) return false;
+    return subStem.startsWith(videoStem);
   }
 
   /// Normalizes downloaded subtitle bytes for `libmpv`:
@@ -500,21 +624,39 @@ class CloudSubtitleMatcher {
       return Uint8List.sublistView(raw, 3);
     }
     if (raw.length >= 2 && raw[0] == 0xFF && raw[1] == 0xFE) {
-      // UTF-16 LE
-      final codeUnits = <int>[];
-      for (var i = 2; i + 1 < raw.length; i += 2) {
-        codeUnits.add(raw[i] | (raw[i + 1] << 8));
+      // UTF-16 LE -> unboxed Uint16List
+      final unitCount = (raw.length - 2) >> 1;
+      final codeUnits = Uint16List(unitCount);
+      for (var u = 0, i = 2; u < unitCount; u++, i += 2) {
+        codeUnits[u] = raw[i] | (raw[i + 1] << 8);
       }
       return Uint8List.fromList(utf8.encode(String.fromCharCodes(codeUnits)));
     }
     if (raw.length >= 2 && raw[0] == 0xFE && raw[1] == 0xFF) {
-      // UTF-16 BE
-      final codeUnits = <int>[];
-      for (var i = 2; i + 1 < raw.length; i += 2) {
-        codeUnits.add((raw[i] << 8) | raw[i + 1]);
+      // UTF-16 BE -> unboxed Uint16List
+      final unitCount = (raw.length - 2) >> 1;
+      final codeUnits = Uint16List(unitCount);
+      for (var u = 0, i = 2; u < unitCount; u++, i += 2) {
+        codeUnits[u] = (raw[i] << 8) | raw[i + 1];
       }
       return Uint8List.fromList(utf8.encode(String.fromCharCodes(codeUnits)));
     }
     return raw;
   }
+}
+
+class _PreparedVideoCandidate {
+  const _PreparedVideoCandidate({
+    required this.fid,
+    required this.pdir,
+    required this.stem,
+    required this.season,
+    required this.episode,
+  });
+
+  final String fid;
+  final String pdir;
+  final String stem;
+  final int? season;
+  final int? episode;
 }

@@ -258,22 +258,13 @@ class _PlayerDoubanCommentsState extends State<PlayerDoubanComments> {
       return Center(
         child: Padding(
           padding: const EdgeInsets.symmetric(vertical: 12),
-          child: Column(
-            children: [
-              Text(
-                '按需加载豆瓣热门短评与评分反馈',
-                style: TextStyle(color: p.textSecondary, fontSize: 12.5),
-              ),
-              const SizedBox(height: 10),
-              FilledButton.icon(
-                onPressed: () {
-                  setState(() => _started = true);
-                  unawaited(_fetchPage(0, _sort));
-                },
-                icon: const Icon(Icons.forum_outlined, size: 16),
-                label: const Text('查看豆瓣短评'),
-              ),
-            ],
+          child: FilledButton.icon(
+            onPressed: () {
+              setState(() => _started = true);
+              unawaited(_fetchPage(0, _sort));
+            },
+            icon: const Icon(Icons.forum_outlined, size: 16),
+            label: const Text('查看豆瓣短评'),
           ),
         ),
       );
@@ -437,33 +428,38 @@ class _CommentTile extends StatelessWidget {
   Widget build(BuildContext context) {
     final p = context.kineo;
     final avatarUrl = comment.userAvatar.trim();
+    final avatarCacheSize =
+        (34 * MediaQuery.devicePixelRatioOf(context)).round().clamp(48, 128);
 
-    return Row(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        ClipOval(
-          child: Container(
-            width: 34,
-            height: 34,
-            color: p.surfaceElevated,
-            child: avatarUrl.isNotEmpty
-                ? CachedNetworkImage(
-                    imageUrl: avatarUrl,
-                    httpHeaders: MediaMetaService.imageHeadersFor(avatarUrl),
-                    fit: BoxFit.cover,
-                    errorWidget: (_, _, _) => Icon(
+    return RepaintBoundary(
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          ClipOval(
+            child: Container(
+              width: 34,
+              height: 34,
+              color: p.surfaceElevated,
+              child: avatarUrl.isNotEmpty
+                  ? CachedNetworkImage(
+                      imageUrl: avatarUrl,
+                      httpHeaders: MediaMetaService.imageHeadersFor(avatarUrl),
+                      memCacheWidth: avatarCacheSize,
+                      maxWidthDiskCache: 160,
+                      fit: BoxFit.cover,
+                      errorWidget: (_, _, _) => Icon(
+                        Icons.person_rounded,
+                        size: 18,
+                        color: p.textMuted,
+                      ),
+                    )
+                  : Icon(
                       Icons.person_rounded,
                       size: 18,
                       color: p.textMuted,
                     ),
-                  )
-                : Icon(
-                    Icons.person_rounded,
-                    size: 18,
-                    color: p.textMuted,
-                  ),
+            ),
           ),
-        ),
         const SizedBox(width: 12),
         Expanded(
           child: Column(
@@ -553,6 +549,7 @@ class _CommentTile extends StatelessWidget {
           ),
         ),
       ],
+    ),
     );
   }
 }

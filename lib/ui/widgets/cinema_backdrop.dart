@@ -113,35 +113,38 @@ class CinemaBackdrop extends StatelessWidget {
       hasLandscapeStill ? 'A:$backdropUrl' : 'B:$effectivePoster:$title',
     );
 
-    return Container(
-      color: p.canvas,
-      height: height,
-      width: double.infinity,
-      child: Stack(
-        fit: StackFit.expand,
-        children: [
-          if (isWide)
-            _buildWideStage(
-              palette: p,
-              stageKey: stageKey,
-              hasLandscapeStill: hasLandscapeStill,
-              backdropUrl: backdropUrl,
-              posterUrl: effectivePoster,
-              screenWidth: screenWidth,
-            )
-          else
-            _buildMobileStage(
-              palette: p,
-              stageKey: stageKey,
-              hasLandscapeStill: hasLandscapeStill,
-              backdropUrl: backdropUrl,
-              posterUrl: effectivePoster,
-            ),
-          if (overlay != null)
-            Positioned.fill(
-              child: overlay!,
-            ),
-        ],
+    return RepaintBoundary(
+      child: Container(
+        color: p.canvas,
+        height: height,
+        width: double.infinity,
+        child: Stack(
+          fit: StackFit.expand,
+          children: [
+            if (isWide)
+              _buildWideStage(
+                palette: p,
+                stageKey: stageKey,
+                hasLandscapeStill: hasLandscapeStill,
+                backdropUrl: backdropUrl,
+                posterUrl: effectivePoster,
+                screenWidth: screenWidth,
+              )
+            else
+              _buildMobileStage(
+                palette: p,
+                stageKey: stageKey,
+                hasLandscapeStill: hasLandscapeStill,
+                backdropUrl: backdropUrl,
+                posterUrl: effectivePoster,
+                screenWidth: screenWidth,
+              ),
+            if (overlay != null)
+              Positioned.fill(
+                child: overlay!,
+              ),
+          ],
+        ),
       ),
     );
   }
@@ -185,6 +188,7 @@ class CinemaBackdrop extends StatelessWidget {
                   ? _ModeALandscapeStill(
                       key: stageKey,
                       url: backdropUrl,
+                      logicalWidth: stageWidth,
                     )
                   : _ModeBVerticalPosterStage(
                       key: stageKey,
@@ -244,6 +248,7 @@ class CinemaBackdrop extends StatelessWidget {
     required bool hasLandscapeStill,
     required String backdropUrl,
     required String posterUrl,
+    required double screenWidth,
   }) {
     final alphas = palette.isDark ? _mobileDarkAlphas : _mobileLightAlphas;
 
@@ -270,6 +275,7 @@ class CinemaBackdrop extends StatelessWidget {
               ? _ModeALandscapeStill(
                   key: stageKey,
                   url: backdropUrl,
+                  logicalWidth: screenWidth,
                 )
               : _ModeBVerticalPosterStage(
                   key: stageKey,
@@ -297,16 +303,25 @@ class CinemaBackdrop extends StatelessWidget {
 }
 
 class _ModeALandscapeStill extends StatelessWidget {
-  const _ModeALandscapeStill({super.key, required this.url});
+  const _ModeALandscapeStill({
+    super.key,
+    required this.url,
+    required this.logicalWidth,
+  });
 
   final String url;
+  final double logicalWidth;
 
   @override
   Widget build(BuildContext context) {
+    final dpr = MediaQuery.devicePixelRatioOf(context);
+    final cacheWidth = (logicalWidth * dpr).round().clamp(640, 1440);
     return SizedBox.expand(
       child: CachedNetworkImage(
         imageUrl: url,
         httpHeaders: MediaMetaService.imageHeadersFor(url),
+        memCacheWidth: cacheWidth,
+        maxWidthDiskCache: 1600,
         width: double.infinity,
         height: double.infinity,
         fit: BoxFit.cover,
@@ -338,23 +353,30 @@ class _ModeBVerticalPosterStage extends StatelessWidget {
     }
 
     final p = context.kineo;
+    final dpr = MediaQuery.devicePixelRatioOf(context);
     final headers = MediaMetaService.imageHeadersFor(posterUrl);
     final posterHeight = compact ? 156.0 : (isWide ? 228.0 : 186.0);
     final posterWidth = posterHeight * 2 / 3;
+    final foregroundCacheWidth = (posterWidth * dpr).round().clamp(200, 480);
 
     return Stack(
       fit: StackFit.expand,
       children: [
-        // Blurred soft ambient glow derived from the poster
-        ClipRect(
-          child: ImageFiltered(
-            imageFilter: ImageFilter.blur(sigmaX: 28, sigmaY: 28),
-            child: Opacity(
-              opacity: p.isDark ? 0.42 : 0.24,
+        // Blurred soft ambient glow derived from a tiny 96px downsampled decode
+        // (~55 KB vs 24 MB!) cached in a static RepaintBoundary without an
+        // expensive Opacity saveLayer.
+        RepaintBoundary(
+          child: ClipRect(
+            child: ImageFiltered(
+              imageFilter: ImageFilter.blur(sigmaX: 28, sigmaY: 28),
               child: CachedNetworkImage(
                 imageUrl: posterUrl,
                 httpHeaders: headers,
+                memCacheWidth: 96,
+                maxWidthDiskCache: 640,
                 fit: BoxFit.cover,
+                color: Colors.white.withValues(alpha: p.isDark ? 0.42 : 0.24),
+                colorBlendMode: BlendMode.modulate,
                 placeholder: (_, _) => const _AmbientFallbackGradient(),
                 errorWidget: (_, _, _) => const _AmbientFallbackGradient(),
               ),
@@ -389,6 +411,8 @@ class _ModeBVerticalPosterStage extends StatelessWidget {
                 child: CachedNetworkImage(
                   imageUrl: posterUrl,
                   httpHeaders: headers,
+                  memCacheWidth: foregroundCacheWidth,
+                  maxWidthDiskCache: 640,
                   fit: BoxFit.cover,
                   placeholder: (_, _) => Container(color: p.surface),
                   errorWidget: (_, _, _) => Container(

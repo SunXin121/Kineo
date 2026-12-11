@@ -42,6 +42,11 @@ class HomePage extends StatefulWidget {
 class _HomePageState extends State<HomePage> {
   late final ScrollController _scrollController;
   late final bool _ownsScrollController;
+  final ValueNotifier<({VodItem? item, MediaMeta? meta})> _heroNotifier =
+      ValueNotifier<({VodItem? item, MediaMeta? meta})>(
+    (item: null, meta: null),
+  );
+  Timer? _metaDebounceTimer;
   VodItem? _featuredItem;
   MediaMeta? _featuredMeta;
   String _lastMetaKey = '';
@@ -56,11 +61,13 @@ class _HomePageState extends State<HomePage> {
     widget.sourceManager.addListener(_onManagerChanged);
     _syncDefaultFeatured();
     _maybeLoadDuanjuRecommends();
-    unawaited(widget.sourceManager.backfillMissingHistoryPosters());
+    _maybeBackfillHistoryPosters();
   }
 
   @override
   void dispose() {
+    _metaDebounceTimer?.cancel();
+    _heroNotifier.dispose();
     widget.sourceManager.removeListener(_onManagerChanged);
     if (_ownsScrollController) {
       _scrollController.dispose();
@@ -68,11 +75,21 @@ class _HomePageState extends State<HomePage> {
     super.dispose();
   }
 
+  void _maybeBackfillHistoryPosters() {
+    final storage = widget.sourceManager.storage;
+    if (!storage.isInitialized) return;
+    final hasMissingPoster =
+        storage.getWatchHistory().any((h) => h.posterUrl.trim().isEmpty);
+    if (hasMissingPoster) {
+      unawaited(widget.sourceManager.backfillMissingHistoryPosters());
+    }
+  }
+
   void _onManagerChanged() {
     if (!mounted) return;
     _syncDefaultFeatured();
     _maybeLoadDuanjuRecommends();
-    unawaited(widget.sourceManager.backfillMissingHistoryPosters());
+    _maybeBackfillHistoryPosters();
     setState(() {});
   }
 
@@ -102,32 +119,50 @@ class _HomePageState extends State<HomePage> {
   void _syncDefaultFeatured() {
     final items = widget.sourceManager.homeData.items;
     if (items.isEmpty) {
+      _metaDebounceTimer?.cancel();
       _featuredItem = null;
       _featuredMeta = null;
       _lastMetaKey = '';
+      _heroNotifier.value = (item: null, meta: null);
       return;
     }
     final stillExists = _featuredItem != null &&
         items.any((e) => e.vodKey == _featuredItem!.vodKey);
     if (!stillExists) {
-      _selectFeatured(items.first, notify: false);
+      _selectFeatured(items.first, immediateMeta: true);
     }
   }
 
-  void _selectFeatured(VodItem item, {bool notify = true}) {
+  void _selectFeatured(VodItem item, {bool immediateMeta = false}) {
+    final sameItem = _featuredItem?.vodKey == item.vodKey;
     _featuredItem = item;
     final key = '${item.title}|${item.year}';
     if (key != _lastMetaKey) {
       _lastMetaKey = key;
       _featuredMeta = null;
-      widget.sourceManager.mediaMetaService
-          .fetchMeta(item.title, rawYear: item.year)
-          .then((meta) {
-        if (!mounted || _lastMetaKey != key) return;
-        setState(() => _featuredMeta = meta);
-      }).catchError((_) {});
+      _heroNotifier.value = (item: item, meta: null);
+      _metaDebounceTimer?.cancel();
+      void runFetch() {
+        widget.sourceManager.mediaMetaService
+            .fetchMeta(item.title, rawYear: item.year)
+            .then((meta) {
+          if (!mounted || _lastMetaKey != key) return;
+          _featuredMeta = meta;
+          _heroNotifier.value = (item: _featuredItem, meta: meta);
+        }).catchError((_) {});
+      }
+
+      if (immediateMeta) {
+        runFetch();
+      } else {
+        _metaDebounceTimer = Timer(
+          const Duration(milliseconds: 85),
+          runFetch,
+        );
+      }
+    } else if (!sameItem) {
+      _heroNotifier.value = (item: item, meta: _featuredMeta);
     }
-    if (notify && mounted) setState(() {});
   }
 
   @override
@@ -151,7 +186,8 @@ class _HomePageState extends State<HomePage> {
       return _buildOnboarding(p, isWide, viewPadding);
     }
 
-    final heroItem = _featuredItem ?? (items.isNotEmpty ? items.first : null);
+    final hasHeroCandidate =
+        (_featuredItem ?? (items.isNotEmpty ? items.first : null)) != null;
 
     return RefreshIndicator(
       color: p.red,
@@ -161,9 +197,25 @@ class _HomePageState extends State<HomePage> {
         key: const PageStorageKey('kineo_home_scroll'),
         controller: _scrollController,
         slivers: [
-          if (heroItem != null)
+          if (hasHeroCandidate)
             SliverToBoxAdapter(
-              child: _buildHeroStage(p, heroItem, isWide, topInset, rightInset),
+              child: ValueListenableBuilder<({VodItem? item, MediaMeta? meta})>(
+                valueListenable: _heroNotifier,
+                builder: (heroCtx, state, _) {
+                  final heroItem =
+                      state.item ?? (items.isNotEmpty ? items.first : null);
+                  if (heroItem == null) return const SizedBox.shrink();
+                  return _buildHeroStage(
+                    heroCtx,
+                    p,
+                    heroItem,
+                    state.meta,
+                    isWide,
+                    topInset,
+                    rightInset,
+                  );
+                },
+              ),
             )
           else if (manager.isLoadingHome)
             SliverToBoxAdapter(
@@ -200,7 +252,7 @@ class _HomePageState extends State<HomePage> {
                     crossAxisAlignment: WrapCrossAlignment.center,
                     children: [
                       Text(
-                        '欢迎来到 Kineo 私人影院 · 当前正在浏览豆瓣热播榜单，导入订阅后点片即搜即播',
+                        '当前为豆瓣榜单，导入订阅即可播',
                         style: TextStyle(
                           color: p.textSecondary,
                           fontSize: 13,
@@ -287,15 +339,17 @@ class _HomePageState extends State<HomePage> {
             ),
             SliverToBoxAdapter(
               child: SizedBox(
-                height: 248,
+                height: 254,
                 child: ListView.separated(
                   scrollDirection: Axis.horizontal,
-                  padding: EdgeInsets.only(left: leftPad, right: rightPad),
+                  addAutomaticKeepAlives: false,
+                  padding: EdgeInsets.fromLTRB(leftPad, 6, rightPad, 0),
                   itemCount: history.length.clamp(0, 16),
                   separatorBuilder: (_, _) => const SizedBox(width: 14),
                   itemBuilder: (_, idx) {
                     final h = history[idx];
                     return PosterCard(
+                      key: ValueKey('home_history_${h.vodKey}'),
                       width: 122,
                       title: h.title,
                       posterUrl: h.posterUrl,
@@ -386,7 +440,7 @@ class _HomePageState extends State<HomePage> {
                       ),
                       const SizedBox(height: 10),
                       Text(
-                        '当前站源暂无推荐片单，可下拉刷新或切换其他站源',
+                        '暂无推荐片单',
                         style: TextStyle(color: p.textSecondary),
                       ),
                       const SizedBox(height: 12),
@@ -431,6 +485,7 @@ class _HomePageState extends State<HomePage> {
                     );
                   },
                   childCount: items.length,
+                  addAutomaticKeepAlives: false,
                 ),
               ),
             ),
@@ -466,6 +521,7 @@ class _HomePageState extends State<HomePage> {
                 height: 244,
                 child: ListView.separated(
                   scrollDirection: Axis.horizontal,
+                  addAutomaticKeepAlives: false,
                   padding: EdgeInsets.fromLTRB(
                     leftPad,
                     0,
@@ -497,23 +553,30 @@ class _HomePageState extends State<HomePage> {
   }
 
   Widget _buildHeroStage(
+    BuildContext context,
     KineoPalette p,
     VodItem item,
+    MediaMeta? featuredMeta,
     bool isWide,
     double topInset,
     double rightInset,
   ) {
     final cleanTitle = TitleCleaner.cleanTitle(item.title);
     final score = TitleCleaner.extractScore(item.score) ??
-        ((_featuredMeta != null && _featuredMeta!.hasValidRating)
-            ? _featuredMeta!.rating
+        ((featuredMeta != null && featuredMeta.hasValidRating)
+            ? featuredMeta.rating
             : null);
-    final year = item.year.isNotEmpty ? item.year : (_featuredMeta?.year ?? '');
-    final genres = _featuredMeta?.genres ?? const <String>[];
-    final overview = _featuredMeta?.overview.isNotEmpty == true
-        ? _featuredMeta!.overview
+    final year = item.year.isNotEmpty ? item.year : (featuredMeta?.year ?? '');
+    final genres = featuredMeta?.genres ?? const <String>[];
+    final overview = featuredMeta?.overview.isNotEmpty == true
+        ? featuredMeta!.overview
         : item.content;
-    final logoUrl = _featuredMeta?.clearLogoUrl ?? '';
+    final logoUrl = featuredMeta?.clearLogoUrl ?? '';
+    final logoHeight = isWide ? 56.0 : 42.0;
+    final logoCacheHeight =
+        (logoHeight * MediaQuery.devicePixelRatioOf(context))
+            .round()
+            .clamp(64, 180);
     final cleanRemark = TitleCleaner.cleanRemarks(item.remarks);
     final showRemarkTag = cleanRemark.isNotEmpty &&
         !TitleCleaner.isDuplicateRemarks(cleanRemark, genres);
@@ -521,7 +584,7 @@ class _HomePageState extends State<HomePage> {
     return CinemaBackdrop(
       title: cleanTitle,
       posterUrl: item.posterUrl,
-      meta: _featuredMeta,
+      meta: featuredMeta,
       height: (isWide ? 380 : 320) + topInset,
       overlay: Padding(
         padding: EdgeInsets.fromLTRB(
@@ -543,7 +606,9 @@ class _HomePageState extends State<HomePage> {
                     padding: const EdgeInsets.only(bottom: 10),
                     child: CachedNetworkImage(
                       imageUrl: logoUrl,
-                      height: isWide ? 56 : 42,
+                      height: logoHeight,
+                      memCacheHeight: logoCacheHeight,
+                      maxHeightDiskCache: 240,
                       fit: BoxFit.contain,
                       alignment: Alignment.centerLeft,
                       errorWidget: (_, _, _) => Text(
@@ -668,16 +733,7 @@ class _HomePageState extends State<HomePage> {
                   fontWeight: FontWeight.w800,
                 ),
               ),
-              const SizedBox(height: 10),
-              Text(
-                '当前尚未导入任何站源。你可以一键导入跨平台 TVBox JSON 订阅、手动添加网盘目录站或苹果 CMS 接口，并扫码绑定夸克 / UC 网盘畅享无损 4K 原画硬解播放。',
-                style: TextStyle(
-                  color: p.textSecondary,
-                  fontSize: 14,
-                  height: 1.65,
-                ),
-              ),
-              const SizedBox(height: 24),
+              const SizedBox(height: 20),
               Wrap(
                 spacing: 12,
                 runSpacing: 12,

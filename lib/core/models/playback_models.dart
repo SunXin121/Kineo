@@ -517,3 +517,72 @@ class SearchChunk {
     );
   }
 }
+
+/// Per-series / per-media automatic skip intro & outro configuration.
+///
+/// - [introMs]: absolute offset from the beginning of each episode (e.g., 90s).
+/// - [outroMs]: remaining duration before the end of each episode (e.g., 120s),
+///   so episodes with varying total lengths still trigger accurately at credits.
+class SkipIntroOutroConfig {
+  const SkipIntroOutroConfig({
+    this.enabled = true,
+    this.introMs = 0,
+    this.outroMs = 0,
+    this.updatedAt = 0,
+  });
+
+  static const SkipIntroOutroConfig empty = SkipIntroOutroConfig();
+
+  final bool enabled;
+  final int introMs;
+  final int outroMs;
+  final int updatedAt;
+
+  bool get hasIntro => introMs > 0;
+  bool get hasOutro => outroMs > 0;
+  bool get hasAnyTime => hasIntro || hasOutro;
+  bool get isActive => enabled && hasAnyTime;
+
+  /// Computes the playback position (in ms) at which outro skipping should fire
+  /// for a video of length [durationMs], or `null` if outro cannot safely apply.
+  int? outroTriggerMs(int durationMs) {
+    if (!hasOutro || durationMs <= 0) return null;
+    final trigger = durationMs - outroMs;
+    final minTrigger = (introMs > 0 ? introMs : 0) + 5000;
+    if (trigger <= minTrigger || trigger >= durationMs) return null;
+    return trigger;
+  }
+
+  SkipIntroOutroConfig copyWith({
+    bool? enabled,
+    int? introMs,
+    int? outroMs,
+    int? updatedAt,
+  }) {
+    return SkipIntroOutroConfig(
+      enabled: enabled ?? this.enabled,
+      introMs: introMs ?? this.introMs,
+      outroMs: outroMs ?? this.outroMs,
+      updatedAt: updatedAt ?? this.updatedAt,
+    );
+  }
+
+  Map<String, dynamic> toJson() => {
+        'enabled': enabled,
+        'introMs': introMs,
+        'outroMs': outroMs,
+        if (updatedAt > 0) 'updatedAt': updatedAt,
+      };
+
+  factory SkipIntroOutroConfig.fromJson(Map<String, dynamic> json) {
+    final intro = json['introMs'] is num ? (json['introMs'] as num).toInt() : 0;
+    final outro = json['outroMs'] is num ? (json['outroMs'] as num).toInt() : 0;
+    return SkipIntroOutroConfig(
+      enabled: json['enabled'] is bool ? json['enabled'] as bool : true,
+      introMs: intro < 0 ? 0 : intro,
+      outroMs: outro < 0 ? 0 : outro,
+      updatedAt:
+          json['updatedAt'] is num ? (json['updatedAt'] as num).toInt() : 0,
+    );
+  }
+}

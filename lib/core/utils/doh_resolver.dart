@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:collection';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
@@ -53,6 +54,8 @@ class _DohCacheEntry {
   final List<String> ips;
   final DateTime expiresAt;
   int cursor = 0;
+
+  bool get isNegative => ips.isEmpty;
 }
 
 class _WorkingBypassProfile {
@@ -102,9 +105,9 @@ class DohResolver {
   })  : _hasCustomDirectDio = directDio != null,
         _hasCustomSystemDio = systemDio != null,
         _hasCustomDiscoverInterfaces = discoverInterfaces != null,
-        _directDio = directDio ?? _createDirectDio(),
-        _systemDio = systemDio ?? _createSystemDio(),
-        _dohDio = dohDio ?? _createDohDio(),
+        _customDirectDio = directDio,
+        _customSystemDio = systemDio,
+        _customDohDio = dohDio,
         _lookupHost = lookupHost ??
             ((host) => InternetAddress.lookup(host)
                 .timeout(const Duration(milliseconds: 1200))),
@@ -120,6 +123,30 @@ class DohResolver {
                 : null),
         _clock = clock ?? DateTime.now;
 
+  /// Shared default singleton resolver with pooled sockets & unified DoH cache.
+  static final DohResolver shared = DohResolver();
+
+  static final Dio _sharedDirectDio = _createDirectDio();
+  static final Dio _sharedSystemDio = _createSystemDio();
+  static final Dio _sharedDohDio = _createDohDio();
+  static HttpOverrides? _cachedOverrides;
+  static Dio? _overridesDirectDio;
+  static Dio? _overridesSystemDio;
+  static Dio? _overridesDohDio;
+
+  static void _syncOverridesStatic() {
+    final current = HttpOverrides.current;
+    if (current == null) return;
+    if (identical(_cachedOverrides, current)) return;
+    _overridesDirectDio?.close(force: true);
+    _overridesSystemDio?.close(force: true);
+    _overridesDohDio?.close(force: true);
+    _cachedOverrides = current;
+    _overridesDirectDio = _createDirectDio();
+    _overridesSystemDio = _createSystemDio();
+    _overridesDohDio = _createDohDio();
+  }
+
   static const String alidnsResolveUrl = 'https://dns.alidns.com/resolve';
   static const String alidnsDirectIpUrl = 'https://223.5.5.5/resolve';
   static const String dohPubResolveUrl = 'https://doh.pub/resolve';
@@ -134,7 +161,13 @@ class DohResolver {
       '(KHTML, like Gecko) Chrome/135.0.0.0 Safari/537.36';
 
   static const Duration cacheTtl = Duration(minutes: 10);
+  static const Duration negativeCacheTtl = Duration(seconds: 45);
+  static const Duration fakeIpCacheTtl = Duration(seconds: 60);
+  static const Duration interfaceCacheTtl = Duration(seconds: 15);
   static const int maxIpsToTry = 4;
+  static const int maxCachedHosts = 512;
+  static const int maxBoundDios = 8;
+  static const int maxSniIpDios = 32;
 
   static const List<String> _virtualIfacePrefixes = [
     'utun',
@@ -162,22 +195,75 @@ class DohResolver {
   final bool _hasCustomDirectDio;
   final bool _hasCustomSystemDio;
   final bool _hasCustomDiscoverInterfaces;
-  final Dio _directDio;
-  final Dio _systemDio;
-  final Dio _dohDio;
+  final Dio? _customDirectDio;
+  final Dio? _customSystemDio;
+  final Dio? _customDohDio;
+  HttpOverrides? _instanceLastOverrides;
+
+  void _syncInstanceOverridesIfNeeded() {
+    final current = HttpOverrides.current;
+    if (identical(_instanceLastOverrides, current)) return;
+    _instanceLastOverrides = current;
+    if (!_hasCustomDirectDio && !_hasCustomSystemDio && _customDohDio == null) {
+      _ipCache.clear();
+      _fakeIpCache.clear();
+      _workingProfiles.clear();
+      for (final d in _boundDios.values) {
+        d.close(force: true);
+      }
+      _boundDios.clear();
+      for (final d in _sniIpDios.values) {
+        d.close(force: true);
+      }
+      _sniIpDios.clear();
+    }
+  }
+
+  Dio get _directDio {
+    if (_customDirectDio != null) return _customDirectDio;
+    _syncInstanceOverridesIfNeeded();
+    if (HttpOverrides.current == null) return _sharedDirectDio;
+    _syncOverridesStatic();
+    return _overridesDirectDio!;
+  }
+
+  Dio get _systemDio {
+    if (_customSystemDio != null) return _customSystemDio;
+    _syncInstanceOverridesIfNeeded();
+    if (HttpOverrides.current == null) return _sharedSystemDio;
+    _syncOverridesStatic();
+    return _overridesSystemDio!;
+  }
+
+  Dio get _dohDio {
+    if (_customDohDio != null) return _customDohDio;
+    _syncInstanceOverridesIfNeeded();
+    if (HttpOverrides.current == null) return _sharedDohDio;
+    _syncOverridesStatic();
+    return _overridesDohDio!;
+  }
   final HostLookupFn _lookupHost;
   final PhysicalInterfacesFn _discoverInterfaces;
   final DarwinBoundFetchFn? _darwinBoundFetch;
   final DarwinBoundTlsFetchFn? _darwinBoundTlsFetch;
   final DateTime Function() _clock;
 
-  final Map<String, _DohCacheEntry> _ipCache = {};
-  final Map<String, _WorkingBypassProfile> _workingProfiles = {};
-  final Map<String, Dio> _boundDios = {};
-  final Map<String, Dio> _sniIpDios = {};
+  final LinkedHashMap<String, _DohCacheEntry> _ipCache = LinkedHashMap();
+  final Map<String, Future<List<String>>> _inFlightResolveA = {};
+  final LinkedHashMap<String, ({bool hijacked, DateTime expiresAt})>
+      _fakeIpCache = LinkedHashMap();
+  final Map<String, Future<bool>> _inFlightFakeIp = {};
+  final LinkedHashMap<String, _WorkingBypassProfile> _workingProfiles =
+      LinkedHashMap();
+  final LinkedHashMap<String, Dio> _boundDios = LinkedHashMap();
+  final LinkedHashMap<String, Dio> _sniIpDios = LinkedHashMap();
+
+  List<PhysicalInterfaceInfo>? _cachedInterfaces;
+  DateTime? _interfacesExpiresAt;
+  Future<List<PhysicalInterfaceInfo>>? _inFlightInterfaces;
 
   static Dio _createSystemDio() {
-    return Dio(
+    final dio = Dio(
       BaseOptions(
         connectTimeout: const Duration(seconds: 3),
         receiveTimeout: const Duration(seconds: 5),
@@ -186,6 +272,12 @@ class DohResolver {
         validateStatus: (_) => true,
       ),
     );
+    dio.httpClientAdapter = IOHttpClientAdapter(
+      createHttpClient: () => HttpClient()
+        ..idleTimeout = const Duration(seconds: 20)
+        ..maxConnectionsPerHost = 6,
+    );
+    return dio;
   }
 
   static Dio _createDirectDio({InternetAddress? sourceAddress}) {
@@ -200,7 +292,9 @@ class DohResolver {
     );
     dio.httpClientAdapter = IOHttpClientAdapter(
       createHttpClient: () {
-        final client = HttpClient();
+        final client = HttpClient()
+          ..idleTimeout = const Duration(seconds: 20)
+          ..maxConnectionsPerHost = 6;
         client.findProxy = (_) => 'DIRECT';
         if (sourceAddress != null) {
           client.connectionFactory = (uri, proxyHost, proxyPort) async {
@@ -250,7 +344,9 @@ class DohResolver {
     );
     dio.httpClientAdapter = IOHttpClientAdapter(
       createHttpClient: () {
-        final client = HttpClient();
+        final client = HttpClient()
+          ..idleTimeout = const Duration(seconds: 20)
+          ..maxConnectionsPerHost = 6;
         client.findProxy = (_) => 'DIRECT';
         client.connectionFactory = (uri, proxyHost, proxyPort) async {
           final port =
@@ -290,16 +386,29 @@ class DohResolver {
       ),
     );
     dio.httpClientAdapter = IOHttpClientAdapter(
-      createHttpClient: () => HttpClient()..findProxy = (_) => 'DIRECT',
+      createHttpClient: () => HttpClient()
+        ..findProxy = ((_) => 'DIRECT')
+        ..idleTimeout = const Duration(seconds: 30)
+        ..maxConnectionsPerHost = 4,
     );
     return dio;
   }
 
   Dio _getBoundDio(InternetAddress sourceAddress) {
-    return _boundDios.putIfAbsent(
-      sourceAddress.address,
-      () => _createDirectDio(sourceAddress: sourceAddress),
-    );
+    final key = sourceAddress.address;
+    final existing = _boundDios.remove(key);
+    if (existing != null) {
+      _boundDios[key] = existing;
+      return existing;
+    }
+    while (_boundDios.length >= maxBoundDios) {
+      final oldestKey = _boundDios.keys.first;
+      final evicted = _boundDios.remove(oldestKey);
+      evicted?.close();
+    }
+    final created = _createDirectDio(sourceAddress: sourceAddress);
+    _boundDios[key] = created;
+    return created;
   }
 
   Dio _getSniIpDio({
@@ -308,10 +417,15 @@ class DohResolver {
     InternetAddress? sourceAddress,
   }) {
     final key = '${host.toLowerCase()}|$ip|${sourceAddress?.address ?? ""}';
-    final existing = _sniIpDios[key];
-    if (existing != null) return existing;
-    if (_sniIpDios.length >= 32) {
-      _sniIpDios.remove(_sniIpDios.keys.first);
+    final existing = _sniIpDios.remove(key);
+    if (existing != null) {
+      _sniIpDios[key] = existing;
+      return existing;
+    }
+    while (_sniIpDios.length >= maxSniIpDios) {
+      final oldestKey = _sniIpDios.keys.first;
+      final evicted = _sniIpDios.remove(oldestKey);
+      evicted?.close();
     }
     final created = createSniIpDio(
       host: host,
@@ -322,29 +436,95 @@ class DohResolver {
     return created;
   }
 
+  void _putIpCache(String key, _DohCacheEntry entry) {
+    _ipCache.remove(key);
+    _ipCache[key] = entry;
+    while (_ipCache.length > maxCachedHosts) {
+      _ipCache.remove(_ipCache.keys.first);
+    }
+  }
+
+  void _putWorkingProfile(String hostKey, _WorkingBypassProfile profile) {
+    _workingProfiles.remove(hostKey);
+    _workingProfiles[hostKey] = profile;
+    while (_workingProfiles.length > maxCachedHosts) {
+      _workingProfiles.remove(_workingProfiles.keys.first);
+    }
+  }
+
+  Future<List<PhysicalInterfaceInfo>> _getPhysicalInterfacesCached() async {
+    final now = _clock();
+    final cached = _cachedInterfaces;
+    final exp = _interfacesExpiresAt;
+    if (cached != null && exp != null && now.isBefore(exp)) {
+      return cached;
+    }
+    final existing = _inFlightInterfaces;
+    if (existing != null) return existing;
+
+    final future = _discoverInterfaces();
+    _inFlightInterfaces = future;
+    try {
+      final res = await future;
+      _cachedInterfaces = res;
+      _interfacesExpiresAt = _clock().add(interfaceCacheTtl);
+      return res;
+    } finally {
+      if (identical(_inFlightInterfaces, future)) {
+        _inFlightInterfaces = null;
+      }
+    }
+  }
+
+  /// Zero-allocation IPv4 literal parser returning packed 32-bit unsigned int
+  /// `(b0 << 24) | (b1 << 16) | (b2 << 8) | b3`, or `-1` when invalid.
+  static int _tryParseIpv4Packed(String raw) {
+    var start = 0;
+    var end = raw.length;
+    while (start < end && raw.codeUnitAt(start) <= 0x20) {
+      start++;
+    }
+    while (end > start && raw.codeUnitAt(end - 1) <= 0x20) {
+      end--;
+    }
+    final len = end - start;
+    if (len < 7 || len > 15) return -1;
+
+    var packed = 0;
+    var octet = 0;
+    var digits = 0;
+    var dots = 0;
+
+    for (var i = start; i < end; i++) {
+      final c = raw.codeUnitAt(i);
+      if (c >= 0x30 && c <= 0x39) {
+        octet = octet * 10 + (c - 0x30);
+        digits++;
+        if (digits > 3 || octet > 255) return -1;
+      } else if (c == 0x2E /* . */) {
+        if (digits == 0 || dots >= 3) return -1;
+        packed = (packed << 8) | octet;
+        octet = 0;
+        digits = 0;
+        dots++;
+      } else {
+        return -1;
+      }
+    }
+    if (dots != 3 || digits == 0) return -1;
+    return (packed << 8) | octet;
+  }
+
   /// Returns `true` when [ip] is a valid local IPv4 address for a physical
   /// network interface (`en0`, `pdp_ip0`, `wlan0`, `eth*`).
   /// Crucially preserves `100.64.0.0/10` (RFC 6598 CGNAT) used by Chinese
   /// 4G/5G/5GA mobile carriers on `pdp_ip0`, while rejecting loopback,
   /// link-local, multicast, and VPN Fake-IP pools (`198.18.0.0/15`, `240.0.0.0/4`).
   static bool isUsablePhysicalInterfaceIp(String ip) {
-    final parts = ip.trim().split('.');
-    if (parts.length != 4) return false;
-    final b0 = int.tryParse(parts[0]);
-    final b1 = int.tryParse(parts[1]);
-    final b2 = int.tryParse(parts[2]);
-    final b3 = int.tryParse(parts[3]);
-    if (b0 == null || b1 == null || b2 == null || b3 == null) return false;
-    if (b0 < 0 ||
-        b0 > 255 ||
-        b1 < 0 ||
-        b1 > 255 ||
-        b2 < 0 ||
-        b2 > 255 ||
-        b3 < 0 ||
-        b3 > 255) {
-      return false;
-    }
+    final packed = _tryParseIpv4Packed(ip);
+    if (packed < 0) return false;
+    final b0 = (packed >> 24) & 0xFF;
+    final b1 = (packed >> 16) & 0xFF;
     if (b0 == 0 || b0 == 127) return false;
     if (b0 == 169 && b1 == 254) return false;
     if (b0 == 198 && (b1 == 18 || b1 == 19)) return false;
@@ -415,23 +595,10 @@ class DohResolver {
   /// - `240.0.0.0/4` (Shadowrocket / Surge / Loon / Quantumult X)
   /// - `100.64.0.0/10` (CGNAT / VPN TUN)
   static bool isFakeIp(String ip) {
-    final parts = ip.trim().split('.');
-    if (parts.length != 4) return false;
-    final b0 = int.tryParse(parts[0]);
-    final b1 = int.tryParse(parts[1]);
-    final b2 = int.tryParse(parts[2]);
-    final b3 = int.tryParse(parts[3]);
-    if (b0 == null || b1 == null || b2 == null || b3 == null) return false;
-    if (b0 < 0 ||
-        b0 > 255 ||
-        b1 < 0 ||
-        b1 > 255 ||
-        b2 < 0 ||
-        b2 > 255 ||
-        b3 < 0 ||
-        b3 > 255) {
-      return false;
-    }
+    final packed = _tryParseIpv4Packed(ip);
+    if (packed < 0) return false;
+    final b0 = (packed >> 24) & 0xFF;
+    final b1 = (packed >> 16) & 0xFF;
     if (b0 == 198 && (b1 == 18 || b1 == 19)) return true;
     if (b0 >= 240) return true;
     if (b0 == 100 && b1 >= 64 && b1 <= 127) return true;
@@ -441,16 +608,10 @@ class DohResolver {
   /// Returns true for valid, globally routable IPv4 literals (rejecting
   /// Fake-IP, CGNAT, RFC1918 private, loopback, and link-local addresses).
   static bool isPublicIpv4(String ip) {
-    final parts = ip.trim().split('.');
-    if (parts.length != 4) return false;
-    final octets = <int>[];
-    for (final p in parts) {
-      final v = int.tryParse(p);
-      if (v == null || v < 0 || v > 255) return false;
-      octets.add(v);
-    }
-    final a = octets[0];
-    final b = octets[1];
+    final packed = _tryParseIpv4Packed(ip);
+    if (packed < 0) return false;
+    final a = (packed >> 24) & 0xFF;
+    final b = (packed >> 16) & 0xFF;
     if (a == 0 || a == 10 || a == 127) return false;
     if (a == 100 && b >= 64 && b <= 127) return false;
     if (a == 169 && b == 254) return false;
@@ -508,26 +669,61 @@ class DohResolver {
     return true;
   }
 
-  /// Checks via system DNS whether [host] currently resolves into a Fake-IP range.
+  /// Checks via system DNS whether [host] currently resolves into a Fake-IP range,
+  /// with 60s bounded TTL caching and in-flight lookup deduplication.
   Future<bool> isHostHijackedToFakeIp(String host) async {
     final clean = host.trim();
     if (clean.isEmpty || isPublicIpv4(clean)) return false;
     if (isFakeIp(clean)) return true;
-    try {
-      final addrs = await _lookupHost(clean);
-      for (final addr in addrs) {
-        if (addr.type == InternetAddressType.IPv4 && isFakeIp(addr.address)) {
-          return true;
-        }
-      }
-    } catch (_) {
-      // Ignore DNS lookup failure; caller can still fall back on request error.
+
+    final key = clean.toLowerCase();
+    final now = _clock();
+    final cached = _fakeIpCache[key];
+    if (cached != null && now.isBefore(cached.expiresAt)) {
+      return cached.hijacked;
     }
-    return false;
+
+    final existing = _inFlightFakeIp[key];
+    if (existing != null) return existing;
+
+    final future = () async {
+      var hijacked = false;
+      try {
+        final addrs = await _lookupHost(clean);
+        for (final addr in addrs) {
+          if (addr.type == InternetAddressType.IPv4 && isFakeIp(addr.address)) {
+            hijacked = true;
+            break;
+          }
+        }
+      } catch (_) {
+        // Ignore DNS lookup failure; caller can still fall back on request error.
+      }
+      _fakeIpCache.remove(key);
+      _fakeIpCache[key] = (
+        hijacked: hijacked,
+        expiresAt: _clock().add(fakeIpCacheTtl),
+      );
+      while (_fakeIpCache.length > maxCachedHosts) {
+        _fakeIpCache.remove(_fakeIpCache.keys.first);
+      }
+      return hijacked;
+    }();
+
+    _inFlightFakeIp[key] = future;
+    try {
+      return await future;
+    } finally {
+      if (identical(_inFlightFakeIp[key], future)) {
+        _inFlightFakeIp.remove(key);
+      }
+    }
   }
 
   /// Resolves [host] A records via AliDoH (`dns.alidns.com`, plus domestic ECS
-  /// & `223.5.5.5` direct IP fallback) and `doh.pub`, caching for 10 minutes.
+  /// & `223.5.5.5` direct IP fallback) and `doh.pub`, caching positive hits for
+  /// 10 minutes, negative misses for 45 seconds, and deduplicating concurrent
+  /// in-flight DoH queries for the same host.
   Future<List<String>> resolveA(
     String host, {
     bool forceRefresh = false,
@@ -537,11 +733,31 @@ class DohResolver {
     if (isPublicIpv4(key)) return [key];
 
     final now = _clock();
-    final cached = _ipCache[key];
-    if (!forceRefresh && cached != null && now.isBefore(cached.expiresAt)) {
-      return _rotatedIps(cached);
+    if (!forceRefresh) {
+      final cached = _ipCache[key];
+      if (cached != null && now.isBefore(cached.expiresAt)) {
+        return cached.isNegative ? const [] : _rotatedIps(cached);
+      }
+      final inflight = _inFlightResolveA[key];
+      if (inflight != null) {
+        return inflight;
+      }
     }
 
+    final future = _resolveAInternal(key);
+    if (!forceRefresh) {
+      _inFlightResolveA[key] = future;
+    }
+    try {
+      return await future;
+    } finally {
+      if (identical(_inFlightResolveA[key], future)) {
+        _inFlightResolveA.remove(key);
+      }
+    }
+  }
+
+  Future<List<String>> _resolveAInternal(String key) async {
     var ips = await _queryDohEndpoint(alidnsResolveUrl, key);
     if (ips.isEmpty) {
       ips = await _queryDohEndpoint(
@@ -557,12 +773,14 @@ class DohResolver {
       ips = await _queryDohEndpoint(alidnsDirectIpUrl, key);
     }
 
-    if (ips.isNotEmpty) {
-      _ipCache[key] = _DohCacheEntry(
+    final now = _clock();
+    _putIpCache(
+      key,
+      _DohCacheEntry(
         ips: ips,
-        expiresAt: now.add(cacheTtl),
-      );
-    }
+        expiresAt: now.add(ips.isNotEmpty ? cacheTtl : negativeCacheTtl),
+      ),
+    );
     return ips;
   }
 
@@ -621,6 +839,7 @@ class DohResolver {
     Map<String, String>? headers,
     Duration? receiveTimeout,
     bool forceBypass = false,
+    CancelToken? cancelToken,
   }) async {
     final result = await _requestWithBypass<String>(
       url,
@@ -628,6 +847,7 @@ class DohResolver {
       headers: headers,
       receiveTimeout: receiveTimeout,
       forceBypass: forceBypass,
+      cancelToken: cancelToken,
     );
     return result.data;
   }
@@ -639,6 +859,7 @@ class DohResolver {
     Map<String, String>? headers,
     Duration? receiveTimeout,
     bool forceBypass = false,
+    CancelToken? cancelToken,
   }) async {
     final result = await _requestWithBypass<List<int>>(
       url,
@@ -646,9 +867,11 @@ class DohResolver {
       headers: headers,
       receiveTimeout: receiveTimeout,
       forceBypass: forceBypass,
+      cancelToken: cancelToken,
     );
+    final raw = result.data;
     return (
-      bytes: Uint8List.fromList(result.data),
+      bytes: raw is Uint8List ? raw : Uint8List.fromList(raw),
       contentType: result.contentType,
       statusCode: result.statusCode,
     );
@@ -660,6 +883,7 @@ class DohResolver {
     Map<String, String>? headers,
     Duration? receiveTimeout,
     bool forceBypass = false,
+    CancelToken? cancelToken,
   }) async {
     final uri = Uri.tryParse(url.trim());
     if (uri == null || uri.host.isEmpty) {
@@ -668,6 +892,7 @@ class DohResolver {
         responseType: responseType,
         headers: headers ?? const {},
         receiveTimeout: receiveTimeout,
+        cancelToken: cancelToken,
       );
     }
 
@@ -687,6 +912,7 @@ class DohResolver {
             responseType: responseType,
             headers: {...callerHeaders, 'User-Agent': ua},
             receiveTimeout: receiveTimeout,
+            cancelToken: cancelToken,
           );
         }
         if (cachedProfile.useDarwinBoundIf &&
@@ -713,7 +939,12 @@ class DohResolver {
           responseType: responseType,
           sourceAddress: cachedProfile.sourceAddress,
           receiveTimeout: receiveTimeout,
+          cancelToken: cancelToken,
         );
+      } on DioException catch (e) {
+        if (e.type == DioExceptionType.cancel) rethrow;
+        _workingProfiles.remove(hostKey);
+        _advanceCursor(hostKey);
       } on DohRouteNotFoundException {
         rethrow;
       } on _DohBlockedException catch (e) {
@@ -741,7 +972,11 @@ class DohResolver {
           responseType: responseType,
           headers: callerHeaders,
           receiveTimeout: receiveTimeout,
+          cancelToken: cancelToken,
         );
+      } on DioException catch (e) {
+        if (e.type == DioExceptionType.cancel) rethrow;
+        directError = e;
       } on DohRouteNotFoundException {
         rethrow;
       } on _DohBlockedException catch (e) {
@@ -763,7 +998,11 @@ class DohResolver {
                 'User-Agent': compatUserAgent,
               },
               receiveTimeout: receiveTimeout,
+              cancelToken: cancelToken,
             );
+          } on DioException catch (e2) {
+            if (e2.type == DioExceptionType.cancel) rethrow;
+            directError = e2;
           } on DohRouteNotFoundException {
             rethrow;
           } catch (e2) {
@@ -790,14 +1029,21 @@ class DohResolver {
           responseType: responseType,
           headers: {...callerHeaders, 'User-Agent': ua},
           receiveTimeout: receiveTimeout ?? const Duration(seconds: 5),
+          cancelToken: cancelToken,
         );
-        _workingProfiles[hostKey] = _WorkingBypassProfile(
-          ip: '',
-          userAgent: ua,
-          useSystemProxy: true,
-          expiresAt: _clock().add(cacheTtl),
+        _putWorkingProfile(
+          hostKey,
+          _WorkingBypassProfile(
+            ip: '',
+            userAgent: ua,
+            useSystemProxy: true,
+            expiresAt: _clock().add(cacheTtl),
+          ),
         );
         return res;
+      } on DioException catch (e) {
+        if (e.type == DioExceptionType.cancel) rethrow;
+        directError = e;
       } on DohRouteNotFoundException {
         rethrow;
       } on _DohBlockedException catch (e) {
@@ -812,9 +1058,9 @@ class DohResolver {
 
     // 3. DoH IP resolution + Layer 2 (physical `pdp_ip0`/`en0` + full TLS SNI)
     //    + Layer 3 (Darwin `IP_BOUND_IF = 25` for both HTTP & HTTPS).
-    final hadCachedIps = _ipCache.containsKey(hostKey);
+    final hadPositiveCachedIps = _ipCache[hostKey]?.ips.isNotEmpty ?? false;
     var ips = await resolveA(uri.host);
-    if (ips.isEmpty && hadCachedIps) {
+    if (ips.isEmpty && hadPositiveCachedIps) {
       ips = await resolveA(uri.host, forceRefresh: true);
     }
     if (ips.isEmpty) {
@@ -828,7 +1074,7 @@ class DohResolver {
     final physicalIfaces =
         (_hasCustomDirectDio && !_hasCustomDiscoverInterfaces)
             ? const <PhysicalInterfaceInfo>[]
-            : await _discoverInterfaces();
+            : await _getPhysicalInterfacesCached();
     final sourceAddrs = <InternetAddress>[];
     final seenAddrs = <String>{};
     for (final p in physicalIfaces) {
@@ -855,6 +1101,12 @@ class DohResolver {
       final ip = ips[i];
       for (final ua in uaCandidates) {
         for (final sourceAddr in sourceAddrs) {
+          if (cancelToken?.isCancelled ?? false) {
+            throw DioException.requestCancelled(
+              requestOptions: RequestOptions(path: url),
+              reason: cancelToken?.cancelError,
+            );
+          }
           try {
             final res = await _executeIpRequest<T>(
               originalUri: uri,
@@ -864,14 +1116,21 @@ class DohResolver {
               responseType: responseType,
               sourceAddress: sourceAddr,
               receiveTimeout: receiveTimeout,
+              cancelToken: cancelToken,
             );
-            _workingProfiles[hostKey] = _WorkingBypassProfile(
-              ip: ip,
-              userAgent: ua,
-              sourceAddress: sourceAddr,
-              expiresAt: _clock().add(cacheTtl),
+            _putWorkingProfile(
+              hostKey,
+              _WorkingBypassProfile(
+                ip: ip,
+                userAgent: ua,
+                sourceAddress: sourceAddr,
+                expiresAt: _clock().add(cacheTtl),
+              ),
             );
             return res;
+          } on DioException catch (e) {
+            if (e.type == DioExceptionType.cancel) rethrow;
+            lastError = e;
           } on DohRouteNotFoundException {
             rethrow;
           } catch (e) {
@@ -894,13 +1153,21 @@ class DohResolver {
             callerHeaders: callerHeaders,
             responseType: responseType,
             receiveTimeout: receiveTimeout,
+            cancelToken: cancelToken,
           );
-          _workingProfiles[hostKey] = _WorkingBypassProfile(
-            ip: ip,
-            userAgent: ua,
-            expiresAt: _clock().add(cacheTtl),
+          _putWorkingProfile(
+            hostKey,
+            _WorkingBypassProfile(
+              ip: ip,
+              userAgent: ua,
+              expiresAt: _clock().add(cacheTtl),
+            ),
           );
           return res;
+        } on DioException catch (e) {
+          if (e.type == DioExceptionType.cancel) rethrow;
+          lastError = e;
+          break;
         } on DohRouteNotFoundException {
           rethrow;
         } catch (e) {
@@ -923,6 +1190,12 @@ class DohResolver {
         for (var i = 0; i < limit; i++) {
           final ip = ips[i];
           for (final ua in uaCandidates) {
+            if (cancelToken?.isCancelled ?? false) {
+              throw DioException.requestCancelled(
+                requestOptions: RequestOptions(path: url),
+                reason: cancelToken?.cancelError,
+              );
+            }
             try {
               final res = await _executeDarwinBoundRequest<T>(
                 originalUri: uri,
@@ -933,12 +1206,15 @@ class DohResolver {
                 responseType: responseType,
                 receiveTimeout: receiveTimeout,
               );
-              _workingProfiles[hostKey] = _WorkingBypassProfile(
-                ip: ip,
-                userAgent: ua,
-                useDarwinBoundIf: true,
-                boundInterfaceName: ifaceName,
-                expiresAt: _clock().add(cacheTtl),
+              _putWorkingProfile(
+                hostKey,
+                _WorkingBypassProfile(
+                  ip: ip,
+                  userAgent: ua,
+                  useDarwinBoundIf: true,
+                  boundInterfaceName: ifaceName,
+                  expiresAt: _clock().add(cacheTtl),
+                ),
               );
               return res;
             } on DohRouteNotFoundException {
@@ -965,6 +1241,7 @@ class DohResolver {
     required ResponseType responseType,
     required Map<String, String> headers,
     Duration? receiveTimeout,
+    CancelToken? cancelToken,
   }) async {
     final client = dio ?? _directDio;
     var currentUrl = url;
@@ -977,6 +1254,7 @@ class DohResolver {
       };
       final resp = await client.get<T>(
         currentUrl,
+        cancelToken: cancelToken,
         options: Options(
           headers: mergedHeaders,
           responseType: responseType,
@@ -1009,6 +1287,7 @@ class DohResolver {
     required ResponseType responseType,
     InternetAddress? sourceAddress,
     Duration? receiveTimeout,
+    CancelToken? cancelToken,
   }) async {
     var targetUri = originalUri;
     for (var hop = 0; hop < 4; hop++) {
@@ -1049,6 +1328,7 @@ class DohResolver {
 
       final resp = await dio.get<T>(
         requestUrl,
+        cancelToken: cancelToken,
         options: Options(
           headers: mergedHeaders,
           responseType: responseType,
@@ -1165,7 +1445,7 @@ class DohResolver {
           );
         }
         return (
-          data: resp.bodyBytes.toList() as T,
+          data: resp.bodyBytes as T,
           contentType: resp.contentType,
           statusCode: code,
         );

@@ -1,3 +1,6 @@
+import 'dart:collection';
+import 'dart:isolate';
+
 import 'package:dio/dio.dart';
 import 'package:html/dom.dart';
 import 'package:html/parser.dart' as html_parser;
@@ -15,12 +18,20 @@ import '../utils/title_cleaner.dart';
 /// mainstream themes (`module-poster-item`, `module-item`, `module-card-item`,
 /// `stui-vodlist__box`, `vodlist_item`, `myui-vodlist__box`).
 /// Extracts categories, paginated lists, search results, detail metadata,
-/// and all embedded Quark / UC cloud share links with passcodes.
+/// and all embedded Quark / UC / Baidu cloud share links with passcodes.
+///
+/// Optimized with hoisted compiled RegExps, zero-`outerHtml` card fast-path
+/// when no cloud share domain is present on a poster card, `CancelToken`
+/// cancellation, bounded LRU caches, and background-isolate HTML parsing for
+/// large pages.
 class PanSiteEngine {
   PanSiteEngine({
     HttpClient? httpClient,
     this.imageProxy,
   }) : _http = httpClient ?? HttpClient();
+
+  static const int isolateHtmlThresholdChars = 49152;
+  static const int _maxRouteCache = 256;
 
   final LocalStreamProxy? imageProxy;
 
@@ -36,23 +47,85 @@ class PanSiteEngine {
     r'''url\(['"]?([^'")]+)['"]?\)''',
     caseSensitive: false,
   );
+  static final RegExp _multiWhitespaceRe = RegExp(r'\s+');
+  static final RegExp _idHtmlTailRe = RegExp(r'/id/\d+\.html$');
+  static final RegExp _trailingColonsRe = RegExp(r'[:：]+$');
+  static final RegExp _dirtyLabelCharsRe = RegExp(r'[<>{}\[\]=/\\|]');
+  static final RegExp _singleAlphaRe = RegExp(r'^[A-Za-z]$');
+  static final RegExp _yearRangeRe =
+      RegExp(r'^(?:19|20)\d{2}(?:-(?:19|20)\d{2})?$');
+  static final RegExp _dirtyTokenCharsRe = RegExp(r'[<>{}\s]');
+  static final RegExp _vodshowDashPathRe =
+      RegExp(r'/vodshow/([^.?/]+)\.html', caseSensitive: false);
+  static final Map<String, RegExp> _slashFilterTokenReByKey = {
+    'by': RegExp(r'/by/([^/.]+)', caseSensitive: false),
+    'class': RegExp(r'/class/([^/.]+)', caseSensitive: false),
+    'area': RegExp(r'/area/([^/.]+)', caseSensitive: false),
+    'year': RegExp(r'/year/([^/.]+)', caseSensitive: false),
+  };
+  static final RegExp _leadingSlashesRe = RegExp(r'^/+');
+  static final RegExp _trailingSlashesRe = RegExp(r'/+$');
+  static final RegExp _fourDigitYearExactRe = RegExp(r'^(?:19|20)\d{2}$');
+  static final RegExp _digitsOnlyRe = RegExp(r'^\d+$');
+  static final RegExp _vodPlaySlashIdRe = RegExp(
+    r'^(?:/index\.php)?/vod/play/id/(\d+)(?:/|\.)',
+    caseSensitive: false,
+  );
+  static final RegExp _vodPlayDashIdRe = RegExp(
+    r'^/vodplay/(\d+)(?:-|\.)',
+    caseSensitive: false,
+  );
+  static final RegExp _panDomainHintRe = RegExp(
+    r'(?:quark\.cn|qoark\.cn|uc\.cn|baidu\.com)',
+    caseSensitive: false,
+  );
 
   final HttpClient _http;
-  final Map<String, int> _preferredSearchRouteIndex = {};
-  final Map<String, ({List<BrowseFilterGroup> groups, bool usesSlashShow})>
-      _filterCache = {};
+  final LinkedHashMap<String, int> _preferredSearchRouteIndex = LinkedHashMap();
+  final LinkedHashMap<
+      String,
+      ({List<BrowseFilterGroup> groups, bool usesSlashShow})> _filterCache =
+      LinkedHashMap();
 
-  Future<String> _fetchHtml(String url, SiteConfig site) async {
+  void _putPreferredRoute(String siteKey, int routeIndex) {
+    _preferredSearchRouteIndex.remove(siteKey);
+    _preferredSearchRouteIndex[siteKey] = routeIndex;
+    while (_preferredSearchRouteIndex.length > _maxRouteCache) {
+      _preferredSearchRouteIndex.remove(_preferredSearchRouteIndex.keys.first);
+    }
+  }
+
+  void _putFilterCache(
+    String cacheKey,
+    ({List<BrowseFilterGroup> groups, bool usesSlashShow}) entry,
+  ) {
+    _filterCache.remove(cacheKey);
+    _filterCache[cacheKey] = entry;
+    while (_filterCache.length > _maxRouteCache) {
+      _filterCache.remove(_filterCache.keys.first);
+    }
+  }
+
+  Future<String> _fetchHtml(
+    String url,
+    SiteConfig site, {
+    CancelToken? cancelToken,
+  }) async {
     final headers = <String, String>{
       'Referer': site.apiUrl,
       'User-Agent': DohResolver.compatUserAgent,
     };
-    final html = await _http.getTextWithDohBypass(url, headers: headers);
+    final html = await _http.getTextWithDohBypass(
+      url,
+      headers: headers,
+      cancelToken: cancelToken,
+    );
     if (html.trim().length < 200) {
       return _http.getTextWithDohBypass(
         url,
         headers: headers,
         forceBypass: true,
+        cancelToken: cancelToken,
       );
     }
     return html;
@@ -60,7 +133,9 @@ class PanSiteEngine {
 
   Future<HomePageData> fetchHome(SiteConfig site) async {
     final html = await _fetchHtml(site.apiUrl, site);
-    final data = parseHomeHtml(html, site);
+    final data = html.length >= isolateHtmlThresholdChars
+        ? await Isolate.run(() => _parseHomeHtmlStatic(html, site))
+        : _parseHomeHtmlStatic(html, site);
     final proxied = await _maybeProxyItems(data.items, site);
     return HomePageData(categories: data.categories, items: proxied);
   }
@@ -124,8 +199,8 @@ class PanSiteEngine {
       if (anchors.length < 2) continue;
 
       final firstText =
-          anchors.first.text.replaceAll(RegExp(r'\s+'), ' ').trim();
-      final blockText = block.text.replaceAll(RegExp(r'\s+'), ' ').trim();
+          anchors.first.text.replaceAll(_multiWhitespaceRe, ' ').trim();
+      final blockText = block.text.replaceAll(_multiWhitespaceRe, ' ').trim();
 
       String? inferredKey;
       String? inferredLabel;
@@ -151,7 +226,8 @@ class PanSiteEngine {
         inferredKey = 'by';
         inferredLabel = '排序';
       } else if (firstText.contains('剧情') ||
-          firstText.contains('类型') && !sampleHrefs.any((h) => RegExp(r'/id/\d+\.html$').hasMatch(h))) {
+          firstText.contains('类型') &&
+              !sampleHrefs.any(_idHtmlTailRe.hasMatch)) {
         inferredKey = 'class';
         inferredLabel = '类型';
       } else if (firstText.contains('地区') || blockText.startsWith('地区')) {
@@ -164,7 +240,8 @@ class PanSiteEngine {
         inferredKey = 'year';
         inferredLabel = '年份';
       } else if (firstText.contains('排序') ||
-          anchors.any((a) => a.text.contains('按最新') || a.text.contains('按评分'))) {
+          anchors
+              .any((a) => a.text.contains('按最新') || a.text.contains('按评分'))) {
         inferredKey = 'by';
         inferredLabel = '排序';
       }
@@ -216,16 +293,15 @@ class PanSiteEngine {
   static String _cleanFilterLabel(String raw) {
     return raw
         .replaceAll('\u00A0', ' ')
-        .replaceAll(RegExp(r'\s+'), ' ')
+        .replaceAll(_multiWhitespaceRe, ' ')
         .trim()
-        .replaceAll(RegExp(r'[:：]+$'), '')
+        .replaceAll(_trailingColonsRe, '')
         .trim();
   }
 
   static bool _isDirtyFilterLabel(String label, String key) {
     if (label.isEmpty || label.length > 10) return true;
-    if (label.contains('\uFFFD') ||
-        RegExp(r'[<>{}\[\]=/\\|]').hasMatch(label)) {
+    if (label.contains('\uFFFD') || _dirtyLabelCharsRe.hasMatch(label)) {
       return true;
     }
     if (label.startsWith('全部') ||
@@ -240,9 +316,8 @@ class PanSiteEngine {
         label.contains('http')) {
       return true;
     }
-    if (RegExp(r'^[A-Za-z]$').hasMatch(label)) return true;
-    if (key == 'year' &&
-        !RegExp(r'^(?:19|20)\d{2}(?:-(?:19|20)\d{2})?$').hasMatch(label)) {
+    if (_singleAlphaRe.hasMatch(label)) return true;
+    if (key == 'year' && !_yearRangeRe.hasMatch(label)) {
       return true;
     }
     return false;
@@ -250,11 +325,10 @@ class PanSiteEngine {
 
   static bool _isDirtyFilterToken(String token, String key) {
     if (token.isEmpty || token.length > 16) return true;
-    if (token.contains('\uFFFD') || RegExp(r'[<>{}\s]').hasMatch(token)) {
+    if (token.contains('\uFFFD') || _dirtyTokenCharsRe.hasMatch(token)) {
       return true;
     }
-    if (key == 'year' &&
-        !RegExp(r'^(?:19|20)\d{2}(?:-(?:19|20)\d{2})?$').hasMatch(token)) {
+    if (key == 'year' && !_yearRangeRe.hasMatch(token)) {
       return true;
     }
     return false;
@@ -272,7 +346,8 @@ class PanSiteEngine {
   static String _extractFilterTokenFromHref(String href, String key) {
     if (href.isEmpty) return '';
     // Slash format: `/index.php/vod/show/class/%E5%96%9C%E5%89%A7/id/1.html`
-    final slashRe = RegExp('/$key/([^/.]+)', caseSensitive: false);
+    final slashRe =
+        _slashFilterTokenReByKey[key] ?? RegExp('/$key/([^/.]+)', caseSensitive: false);
     final sm = slashRe.firstMatch(href);
     if (sm != null) {
       try {
@@ -282,8 +357,7 @@ class PanSiteEngine {
       }
     }
     // Dash format: `/vodshow/{id}-{area}-{by}-{class}-----{pg}---{year}.html`
-    final dm = RegExp(r'/vodshow/([^.?/]+)\.html', caseSensitive: false)
-        .firstMatch(href);
+    final dm = _vodshowDashPathRe.firstMatch(href);
     if (dm != null) {
       final parts = (dm.group(1) ?? '').split('-');
       final idx = switch (key) {
@@ -327,7 +401,7 @@ class PanSiteEngine {
       if (showUrl.trim().isNotEmpty)
         (showUrl.startsWith('http')
             ? showUrl
-            : '$base/${showUrl.replaceFirst(RegExp(r'^/+'), '')}'),
+            : '$base/${showUrl.replaceFirst(_leadingSlashesRe, '')}'),
       if (preferSlash) '$base/index.php/vod/show/id/$typeId.html',
       '$base/vodshow/$typeId-----------.html',
       if (!preferSlash) '$base/index.php/vod/show/id/$typeId.html',
@@ -336,9 +410,10 @@ class PanSiteEngine {
     for (final u in candidates) {
       try {
         final html = await _fetchHtml(u, site);
-        final parsed = parseFilterGroupsHtml(html);
+        final parsed = html.length >= isolateHtmlThresholdChars
+            ? await Isolate.run(() => parseFilterGroupsHtml(html))
+            : parseFilterGroupsHtml(html);
         if (parsed.groups.isNotEmpty) {
-          // Ensure `by` sort row is always offered for user filtering.
           final hasBy = parsed.groups.any((g) => g.key == 'by');
           final groups = hasBy
               ? parsed.groups
@@ -346,20 +421,27 @@ class PanSiteEngine {
                   BrowseFilterSelection.defaultGroups.first,
                   ...parsed.groups,
                 ];
-          _filterCache[cacheKey] = (
-            groups: groups,
-            usesSlashShow: parsed.usesSlashShow,
+          _putFilterCache(
+            cacheKey,
+            (groups: groups, usesSlashShow: parsed.usesSlashShow),
           );
           return groups;
         }
       } catch (_) {}
     }
 
-    _filterCache[cacheKey] = (
-      groups: BrowseFilterSelection.defaultGroups,
-      usesSlashShow: preferSlash,
+    _putFilterCache(
+      cacheKey,
+      (groups: BrowseFilterSelection.defaultGroups, usesSlashShow: preferSlash),
     );
     return BrowseFilterSelection.defaultGroups;
+  }
+
+  Future<List<VodItem>> _parseCardListAsync(String html, SiteConfig site) {
+    if (html.length >= isolateHtmlThresholdChars) {
+      return Isolate.run(() => _parseCardListHtmlStatic(html, site));
+    }
+    return Future<List<VodItem>>.value(_parseCardListHtmlStatic(html, site));
   }
 
   Future<List<VodItem>> fetchCategory(
@@ -372,8 +454,7 @@ class PanSiteEngine {
     final hasFilters = filters != null && !filters.isEmpty;
     if (hasFilters) {
       final cached = _filterCache['${site.key}:$typeId'];
-      final preferSlash =
-          cached?.usesSlashShow ?? !_isDefaultWoggLike(site);
+      final preferSlash = cached?.usesSlashShow ?? !_isDefaultWoggLike(site);
       final showUrls = buildVodShowUrls(
         base: base,
         typeId: typeId,
@@ -388,17 +469,15 @@ class PanSiteEngine {
           final looksValid = lower.contains('<html') ||
               lower.contains('<body') ||
               lower.contains('vod');
-          final items = parseCardListHtml(html, site);
+          final items = await _parseCardListAsync(html, site);
           if (items.isNotEmpty) {
             return await _maybeProxyItems(items, site);
           }
-          // Server explicitly returned 200 OK with 0 matches for strict filter.
           if (looksValid) return const [];
         } catch (_) {
           // Try alternate vodshow URL pattern.
         }
       }
-      // Fallback: fetch unfiltered type page & filter locally if vodshow 404s.
       final raw = await fetchCategory(site, typeId, page: page);
       final matched = raw.where(filters.matchesVod).toList();
       if (filters.sortBy.isNotEmpty) {
@@ -420,7 +499,7 @@ class PanSiteEngine {
     for (final url in candidates) {
       try {
         final html = await _fetchHtml(url, site);
-        final items = parseCardListHtml(html, site);
+        final items = await _parseCardListAsync(html, site);
         if (items.isNotEmpty) return await _maybeProxyItems(items, site);
       } catch (_) {
         // Try next MacCMS route pattern.
@@ -433,17 +512,53 @@ class PanSiteEngine {
     SiteConfig site,
     String keyword, {
     int page = 1,
+  }) {
+    return _searchInternal(site, keyword, page: page);
+  }
+
+  /// Cancellation-aware companion to [search] that delegates to [search] on
+  /// subclasses so test overrides remain 100% compatible.
+  Future<List<VodItem>> searchCancelable(
+    SiteConfig site,
+    String keyword, {
+    int page = 1,
+    CancelToken? cancelToken,
+  }) {
+    if (runtimeType != PanSiteEngine || cancelToken == null) {
+      return search(site, keyword, page: page);
+    }
+    return _searchInternal(
+      site,
+      keyword,
+      page: page,
+      cancelToken: cancelToken,
+    );
+  }
+
+  Future<List<VodItem>> _searchInternal(
+    SiteConfig site,
+    String keyword, {
+    int page = 1,
+    CancelToken? cancelToken,
   }) async {
     final kw = keyword.trim();
     if (kw.isEmpty) return const [];
     final base = _normalizeOrigin(site.apiUrl);
 
-    final primary = await _searchWithKeyword(site, base, kw, page: page);
+    final primary = await _searchWithKeyword(
+      site,
+      base,
+      kw,
+      page: page,
+      cancelToken: cancelToken,
+    );
     if (primary.items.isNotEmpty) {
       return await _maybeProxyItems(primary.items, site);
     }
 
-    if (page <= 1 && primary.validRouteIndex != null) {
+    if (page <= 1 &&
+        primary.validRouteIndex != null &&
+        !(cancelToken?.isCancelled ?? false)) {
       final fallback = TitleCleaner.extractMainTitleFallback(kw);
       if (fallback != null && fallback != kw) {
         final fbRes = await _searchWithKeyword(
@@ -452,6 +567,7 @@ class PanSiteEngine {
           fallback,
           page: page,
           onlyRouteIndex: primary.validRouteIndex,
+          cancelToken: cancelToken,
         );
         if (fbRes.items.isNotEmpty) {
           return await _maybeProxyItems(fbRes.items, site);
@@ -503,9 +619,6 @@ class PanSiteEngine {
     }
 
     if (!isWogg) {
-      // Mainstream MacCMS pan themes (huajuan, labi, huban, kuaiying, etc.)
-      // declare `/index.php/vod/search.html` in their homepage `<form>`; try
-      // that first to skip guaranteed 404 probes on `/vodsearch/`.
       return [rawRoutes[1], rawRoutes[0], rawRoutes[2], rawRoutes[3]];
     }
     return rawRoutes;
@@ -517,30 +630,35 @@ class PanSiteEngine {
     String kw, {
     required int page,
     int? onlyRouteIndex,
+    CancelToken? cancelToken,
   }) async {
     final encoded = Uri.encodeQueryComponent(kw);
     final candidates = _buildSearchRouteCandidates(site, base, encoded, page);
 
     for (final candidate in candidates) {
+      if (cancelToken?.isCancelled ?? false) break;
       if (onlyRouteIndex != null && candidate.routeIndex != onlyRouteIndex) {
         continue;
       }
       try {
-        final html = await _fetchHtml(candidate.url, site);
-        final items = parseSearchHtml(html, site);
+        final html = await _fetchHtml(
+          candidate.url,
+          site,
+          cancelToken: cancelToken,
+        );
+        final items = html.length >= isolateHtmlThresholdChars
+            ? await Isolate.run(() => _parseSearchHtmlStatic(html, site))
+            : _parseSearchHtmlStatic(html, site);
         final lower = html.toLowerCase();
         final looksValidHtml = lower.contains('<html') ||
             lower.contains('<body') ||
             lower.contains('vod');
         if (items.isNotEmpty) {
-          _preferredSearchRouteIndex[site.key] = candidate.routeIndex;
+          _putPreferredRoute(site.key, candidate.routeIndex);
           return (items: items, validRouteIndex: candidate.routeIndex);
         }
-        // A valid 200 OK search HTML page with 0 items means this site's search
-        // route works and genuinely has 0 hits for this keyword; stop trying
-        // fallback 404 route templates.
         if (looksValidHtml) {
-          _preferredSearchRouteIndex[site.key] = candidate.routeIndex;
+          _putPreferredRoute(site.key, candidate.routeIndex);
           return (
             items: const <VodItem>[],
             validRouteIndex: candidate.routeIndex,
@@ -549,13 +667,11 @@ class PanSiteEngine {
       } on DohRouteNotFoundException {
         // Explicit 404/410 route miss — try next MacCMS search route.
       } on DioException catch (e) {
+        if (e.type == DioExceptionType.cancel) rethrow;
         final status = e.response?.statusCode ?? 0;
         if (status == 404 || status == 410) {
-          // Route not found — try next MacCMS search route.
           continue;
         }
-        // Host-level failure (DNS NODATA, TLS handshake error, connection
-        // timeout/refused, WAF block): stop probing extra routes on a dead host.
         break;
       } catch (_) {
         // Try next MacCMS search route for non-network parse anomalies.
@@ -567,38 +683,57 @@ class PanSiteEngine {
   Future<VodItem?> fetchDetail(SiteConfig site, String vodIdOrPath) async {
     final detailUrl = _buildDetailUrl(site.apiUrl, vodIdOrPath);
     final html = await _fetchHtml(detailUrl, site);
-    final item = parseDetailHtml(html, site, vodIdOrPath);
+    final item = html.length >= isolateHtmlThresholdChars
+        ? await Isolate.run(
+            () => _parseDetailHtmlStatic(html, site, vodIdOrPath),
+          )
+        : _parseDetailHtmlStatic(html, site, vodIdOrPath);
     return _maybeProxySingleItem(item, site);
   }
 
   // ---------------------------------------------------------------------------
-  // Pure HTML Parsers (exposed for offline unit testing)
+  // Pure HTML Parsers (exposed for offline unit testing & isolate offload)
   // ---------------------------------------------------------------------------
 
-  HomePageData parseHomeHtml(String html, SiteConfig site) {
+  HomePageData parseHomeHtml(String html, SiteConfig site) =>
+      _parseHomeHtmlStatic(html, site);
+
+  static HomePageData _parseHomeHtmlStatic(String html, SiteConfig site) {
     final doc = html_parser.parse(html);
     final categories = _extractCategories(doc);
-    final items = _extractCardsFromDocument(doc, site);
+    final items =
+        _extractCardsFromDocument(doc, site, pageHasPanLinks: _panDomainHintRe.hasMatch(html));
     return HomePageData(categories: categories, items: items);
   }
 
-  List<VodItem> parseCardListHtml(String html, SiteConfig site) {
+  List<VodItem> parseCardListHtml(String html, SiteConfig site) =>
+      _parseCardListHtmlStatic(html, site);
+
+  static List<VodItem> _parseCardListHtmlStatic(String html, SiteConfig site) {
     final doc = html_parser.parse(html);
-    return _extractCardsFromDocument(doc, site);
+    return _extractCardsFromDocument(
+      doc,
+      site,
+      pageHasPanLinks: _panDomainHintRe.hasMatch(html),
+    );
   }
 
-  List<VodItem> parseSearchHtml(String html, SiteConfig site) {
+  List<VodItem> parseSearchHtml(String html, SiteConfig site) =>
+      _parseSearchHtmlStatic(html, site);
+
+  static List<VodItem> _parseSearchHtmlStatic(String html, SiteConfig site) {
     final doc = html_parser.parse(html);
     final results = <VodItem>[];
     final seenIds = <String>{};
+    final pageHasPanLinks = _panDomainHintRe.hasMatch(html);
 
-    // MacCMS search pages commonly use `.module-card-item` alongside poster cards.
     final searchCards = doc.querySelectorAll(
       '.module-card-item, .module-search-item, .stui-vodlist__media li, '
       '.module-poster-item, .module-item, .stui-vodlist__box, .vodlist_item, .myui-vodlist__box',
     );
     for (final card in searchCards) {
-      final item = _parseCardElement(card, site);
+      final item =
+          _parseCardElement(card, site, pageHasPanLinks: pageHasPanLinks);
       if (item != null && seenIds.add(item.id)) {
         results.add(item);
       }
@@ -607,6 +742,13 @@ class PanSiteEngine {
   }
 
   VodItem parseDetailHtml(
+    String html,
+    SiteConfig site,
+    String fallbackId,
+  ) =>
+      _parseDetailHtmlStatic(html, site, fallbackId);
+
+  static VodItem _parseDetailHtmlStatic(
     String html,
     SiteConfig site,
     String fallbackId,
@@ -639,7 +781,7 @@ class PanSiteEngine {
     final content = rawContent
         .replaceAll('[收起部分]', '')
         .replaceAll('[展开全部]', '')
-        .replaceAll(RegExp(r'\s+'), ' ')
+        .replaceAll(_multiWhitespaceRe, ' ')
         .trim();
 
     var year = '';
@@ -649,22 +791,25 @@ class PanSiteEngine {
     var remarks = '';
     var score = '';
 
-    // Parse `.module-info-item` / `.video-info-items` / `.stui-content__detail p` rows.
     final infoRows = doc.querySelectorAll(
       '.module-info-item, .video-info-items, .stui-content__detail p, .myui-content__detail p',
     );
     for (final row in infoRows) {
-      final text = row.text.replaceAll(RegExp(r'\s+'), ' ').trim();
+      final text = row.text.replaceAll(_multiWhitespaceRe, ' ').trim();
       if (text.isEmpty) continue;
-      if (director.isEmpty && (text.contains('导演') || text.contains('Director'))) {
+      if (director.isEmpty &&
+          (text.contains('导演') || text.contains('Director'))) {
         director = _stripLabel(text, ['导演：', '导演:', 'Director:']);
-      } else if (actor.isEmpty && (text.contains('主演') || text.contains('演员'))) {
+      } else if (actor.isEmpty &&
+          (text.contains('主演') || text.contains('演员'))) {
         actor = _stripLabel(text, ['主演：', '主演:', '演员：', '演员:']);
-      } else if (remarks.isEmpty && (text.contains('状态') || text.contains('备注') || text.contains('集数'))) {
+      } else if (remarks.isEmpty &&
+          (text.contains('状态') || text.contains('备注') || text.contains('集数'))) {
         remarks = TitleCleaner.cleanRemarks(
           _stripLabel(text, ['状态：', '状态:', '备注：', '备注:', '集数：', '集数:']),
         );
-      } else if (score.isEmpty && (text.contains('豆瓣') || text.contains('评分'))) {
+      } else if (score.isEmpty &&
+          (text.contains('豆瓣') || text.contains('评分'))) {
         final extracted = TitleCleaner.extractScore(text);
         if (extracted != null) score = extracted.toStringAsFixed(1);
       }
@@ -677,21 +822,22 @@ class PanSiteEngine {
       }
     }
 
-    // Also inspect tag chips (`.module-info-tag-link`) for year & area.
-    final tagLinks = doc.querySelectorAll('.module-info-tag-link a, .module-info-tag a');
+    final tagLinks =
+        doc.querySelectorAll('.module-info-tag-link a, .module-info-tag a');
     for (final a in tagLinks) {
       final t = a.text.trim();
       if (t.isEmpty) continue;
-      if (year.isEmpty && RegExp(r'^(?:19|20)\d{2}$').hasMatch(t)) {
+      if (year.isEmpty && _fourDigitYearExactRe.hasMatch(t)) {
         year = t;
-      } else if (area.isEmpty && !RegExp(r'^\d+$').hasMatch(t) && t.length <= 8) {
+      } else if (area.isEmpty && !_digitsOnlyRe.hasMatch(t) && t.length <= 8) {
         area = t;
       }
     }
 
-    final playSources = doc.documentElement != null
-        ? _extractPanPlaySources(doc.documentElement!, html)
-        : const <PlaySource>[];
+    final playSources =
+        (doc.documentElement != null && _panDomainHintRe.hasMatch(html))
+            ? _extractPanPlaySources(doc.documentElement!, html)
+            : const <PlaySource>[];
 
     final cleanDirector = TitleCleaner.cleanPeopleList(director);
     final cleanActor = TitleCleaner.cleanPeopleList(actor);
@@ -716,7 +862,7 @@ class PanSiteEngine {
   // Internal Extraction Helpers
   // ---------------------------------------------------------------------------
 
-  List<VodCategory> _extractCategories(Document doc) {
+  static List<VodCategory> _extractCategories(Document doc) {
     final categories = <VodCategory>[];
     final indexById = <String, int>{};
 
@@ -726,7 +872,7 @@ class PanSiteEngine {
     );
     for (final a in anchors) {
       final href = (a.attributes['href'] ?? '').trim();
-      final name = a.text.replaceAll(RegExp(r'\s+'), ' ').trim();
+      final name = a.text.replaceAll(_multiWhitespaceRe, ' ').trim();
       if (href.isEmpty || name.isEmpty || name.length > 12) continue;
       if (name == '首页' || name == '主页' || name == '留言' || name == '专题') {
         continue;
@@ -757,7 +903,11 @@ class PanSiteEngine {
     return categories;
   }
 
-  List<VodItem> _extractCardsFromDocument(Document doc, SiteConfig site) {
+  static List<VodItem> _extractCardsFromDocument(
+    Document doc,
+    SiteConfig site, {
+    required bool pageHasPanLinks,
+  }) {
     final items = <VodItem>[];
     final seenIds = <String>{};
 
@@ -767,7 +917,8 @@ class PanSiteEngine {
     );
 
     for (final card in cards) {
-      final item = _parseCardElement(card, site);
+      final item =
+          _parseCardElement(card, site, pageHasPanLinks: pageHasPanLinks);
       if (item != null && seenIds.add(item.id)) {
         items.add(item);
       }
@@ -775,7 +926,30 @@ class PanSiteEngine {
     return items;
   }
 
-  VodItem? _parseCardElement(Element card, SiteConfig site) {
+  /// Fast zero-serialization DOM subtree walk checking whether any attribute or
+  /// text node inside [root] mentions a supported cloud-drive domain.
+  /// Avoids serializing `card.outerHtml` and running 3 `querySelectorAll` sweeps
+  /// on the 99% of poster cards that contain no embedded share links.
+  static bool _subtreeContainsPanDomainHint(Node root) {
+    if (root is Text) {
+      return _panDomainHintRe.hasMatch(root.data);
+    }
+    if (root is Element) {
+      for (final val in root.attributes.values) {
+        if (_panDomainHintRe.hasMatch(val)) return true;
+      }
+      for (final child in root.nodes) {
+        if (_subtreeContainsPanDomainHint(child)) return true;
+      }
+    }
+    return false;
+  }
+
+  static VodItem? _parseCardElement(
+    Element card,
+    SiteConfig site, {
+    required bool pageHasPanLinks,
+  }) {
     Element? anchor;
     if (card.localName == 'a') {
       anchor = card;
@@ -835,7 +1009,11 @@ class PanSiteEngine {
     ]);
     final year = TitleCleaner.extractYear(yearText);
 
-    final embeddedSources = _extractPanPlaySources(card, card.outerHtml);
+    final embeddedSources =
+        (pageHasPanLinks && _subtreeContainsPanDomainHint(card))
+            ? _extractPanPlaySources(card, card.outerHtml)
+            : const <PlaySource>[];
+
     return VodItem(
       id: id,
       siteKey: site.key,
@@ -848,7 +1026,10 @@ class PanSiteEngine {
     );
   }
 
-  List<PlaySource> _extractPanPlaySources(Element docOrCard, String rawHtml) {
+  static List<PlaySource> _extractPanPlaySources(
+    Element docOrCard,
+    String rawHtml,
+  ) {
     final quarkEpisodes = <PlayEpisode>[];
     final ucEpisodes = <PlayEpisode>[];
     final baiduEpisodes = <PlayEpisode>[];
@@ -874,7 +1055,8 @@ class PanSiteEngine {
                 existing.name.startsWith('${parsed.provider.displayName} #'))
             ? cleanLabel
             : existing.name;
-        if (mergedPasscode != existing.passcode || mergedName != existing.name) {
+        if (mergedPasscode != existing.passcode ||
+            mergedName != existing.name) {
           list[existingIdx] = PlayEpisode(
             name: mergedName,
             url: existing.url,
@@ -903,8 +1085,7 @@ class PanSiteEngine {
       );
     }
 
-    // 1. Structured download rows across wogg/mogg/duoduo/labi/zhizhen/MacCMS
-    // themes (including tables and hidden download tabs).
+    // 1. Structured download rows across wogg/mogg/duoduo/labi/zhizhen/MacCMS themes.
     final rows = docOrCard.querySelectorAll(
       '.module-row-one, .module-row-info, .download-item, .downlist li, '
       '.down_list li, .dl_list li, #download-list li, .pan-list li, '
@@ -912,6 +1093,7 @@ class PanSiteEngine {
       '.stui-content__playlist li, .myui-content__list li, table tr',
     );
     for (final row in rows) {
+      if (!_subtreeContainsPanDomainHint(row)) continue;
       final rowText = row.text;
       final label = _firstNonEmpty([
         row.querySelector('.module-row-title h4')?.text,
@@ -954,6 +1136,7 @@ class PanSiteEngine {
       'a[href], [data-clipboard-text], [data-url], [data-href], [data-link], '
       'input[value], textarea',
     )) {
+      if (!_subtreeContainsPanDomainHint(el)) continue;
       final href = (el.attributes['href'] ?? '').trim();
       final clip = (el.attributes['data-clipboard-text'] ?? '').trim();
       final dataUrl = (el.attributes['data-url'] ?? '').trim();
@@ -1016,26 +1199,15 @@ class PanSiteEngine {
   static String _extractVodId(String href) {
     final trimmed = href.trim();
     if (trimmed.isEmpty) return '';
-    // Normalize MacCMS play links (often emitted on search cards) to detail
-    // pages so every Pan directory site reliably exposes all cloud share links.
-    final playIdMatch = RegExp(
-      r'^(?:/index\.php)?/vod/play/id/(\d+)(?:/|\.)',
-      caseSensitive: false,
-    ).firstMatch(trimmed);
+    final playIdMatch = _vodPlaySlashIdRe.firstMatch(trimmed);
     if (playIdMatch != null) {
       return '/index.php/vod/detail/id/${playIdMatch.group(1)}.html';
     }
-    final vodPlayMatch = RegExp(
-      r'^/vodplay/(\d+)(?:-|\.)',
-      caseSensitive: false,
-    ).firstMatch(trimmed);
+    final vodPlayMatch = _vodPlayDashIdRe.firstMatch(trimmed);
     if (vodPlayMatch != null) {
       return '/voddetail/${vodPlayMatch.group(1)}.html';
     }
 
-    // Prefer preserving the original relative detail path so non-standard
-    // MacCMS URL schemes (`/detail/x.html`, `/index.php/vod/detail/id/x.html`,
-    // `/voddetail/x.html`) resolve accurately without guessing.
     if (trimmed.startsWith('/')) {
       return trimmed;
     }
@@ -1059,7 +1231,7 @@ class PanSiteEngine {
     if (vodIdOrPath.startsWith('/')) {
       return '$origin$vodIdOrPath';
     }
-    if (RegExp(r'^\d+$').hasMatch(vodIdOrPath)) {
+    if (_digitsOnlyRe.hasMatch(vodIdOrPath)) {
       return '$origin/voddetail/$vodIdOrPath.html';
     }
     return '$origin/$vodIdOrPath';
@@ -1068,7 +1240,7 @@ class PanSiteEngine {
   static String _normalizeOrigin(String url) {
     final uri = Uri.tryParse(url.trim());
     if (uri == null || uri.host.isEmpty) {
-      return url.replaceAll(RegExp(r'/+$'), '');
+      return url.replaceAll(_trailingSlashesRe, '');
     }
     return '${uri.scheme}://${uri.authority}';
   }
@@ -1083,10 +1255,6 @@ class PanSiteEngine {
 
   static String _extractImageSrc(Element? el, {String baseUrl = ''}) {
     if (el == null) return '';
-    // Lazy-load real poster attributes ALWAYS take strict priority over `src`,
-    // and any placeholder image (1x1 transparent GIF, loading.png, lazy.svg,
-    // nopic, data:image/, bare `/`) is rejected so it never masks real posters
-    // or PosterCard's placeholder UI.
     for (final attr in const [
       'data-original',
       'data-src',
@@ -1147,7 +1315,8 @@ class PanSiteEngine {
 
   static String _firstNonEmpty(List<String?> candidates) {
     for (final c in candidates) {
-      final t = (c ?? '').replaceAll(RegExp(r'\s+'), ' ').trim();
+      if (c == null || c.isEmpty) continue;
+      final t = c.replaceAll(_multiWhitespaceRe, ' ').trim();
       if (t.isNotEmpty) return t;
     }
     return '';

@@ -49,9 +49,19 @@ class DetailPage extends StatefulWidget {
 
   /// Resolves the cloud drive provider representing [source], if any.
   static PanProvider? detectPanProviderForSource(PlaySource source) {
-    for (final ep in source.episodes) {
-      final p = detectPanProviderForEpisode(ep);
-      if (p != null) return p;
+    final eps = source.episodes;
+    if (eps.isNotEmpty) {
+      // Sample leading + trailing episodes instead of scanning 2,000+ URLs on
+      // direct HTTP routes where every episode is non-pan.
+      final headLimit = eps.length < 8 ? eps.length : 8;
+      for (var i = 0; i < headLimit; i++) {
+        final p = detectPanProviderForEpisode(eps[i]);
+        if (p != null) return p;
+      }
+      if (eps.length > headLimit) {
+        final lastP = detectPanProviderForEpisode(eps.last);
+        if (lastP != null) return lastP;
+      }
     }
     final lower = source.name.toLowerCase();
     if (lower.contains('百度')) return PanProvider.baidu;
@@ -59,6 +69,40 @@ class DetailPage extends StatefulWidget {
     if (lower.contains('uc')) return PanProvider.uc;
     return null;
   }
+
+  static final RegExp _genericPanNameRegExp = RegExp(
+    r'^(?:夸克|UC|百度)?(?:网盘)?\s*#?\d+$',
+    caseSensitive: false,
+  );
+  static final RegExp _httpUrlRegExp = RegExp(r'https?://\S+');
+  static final RegExp _videoExtRegExp = RegExp(
+    r'\.(?:mp4|mkv|avi|mov|flv|ts|m4v|webm|rmvb|wmv|mpg|mpeg|iso)$',
+    caseSensitive: false,
+  );
+  static final RegExp _promoBracketRegExp = RegExp(
+    r'[【\[](?:更多|关注|微信|资源|分享|首发|压制|字幕组)[^】\]]*[】\]]',
+  );
+  static final RegExp _panBoilerplateRegExp = RegExp(
+    r'(?:百度网盘|夸克网盘|UC\s*网盘|网盘资源|转存观看|复制链接|立即下载)',
+    caseSensitive: false,
+  );
+  static final RegExp _bareNumberRegExp = RegExp(r'^#?\d+$');
+  static final RegExp _seTokenRegExp = RegExp(
+    r'\b(S\d{1,2}E\d{1,3})\b',
+    caseSensitive: false,
+  );
+  static final RegExp _zhEpRegExp = RegExp(r'第\s*0*(\d{1,4})\s*[集话期]');
+  static final RegExp _epTokenRegExp = RegExp(
+    r'(?:^|[\s._\-\[\(])(EP?\d{1,4}|SP\d{1,2}|OVA\d{1,2})(?:$|[\s._\-\]\)])',
+    caseSensitive: false,
+  );
+  static final RegExp _dvTokenRegExp = RegExp(r'(?:^|[\s._\-])DV(?:$|[\s._\-])');
+  static final RegExp _releaseCodecRegExp = RegExp(
+    r'\b(?:WEB-?DL|WEBRip|x26[45]|H\.?26[45]|HEVC|AVC|AAC|DDP?5\.1|Atmos|DTS(?:-HD)?)\b',
+    caseSensitive: false,
+  );
+  static final RegExp _dotUnderscoreRegExp = RegExp(r'[._]+');
+  static final RegExp _multiSpaceRegExp = RegExp(r'\s+');
 
   /// Formats an episode/resource chip with an unmistakable `[夸克]` / `[UC]` /
   /// `[百度]` source badge plus purified quality/episode spec so cluttered raw
@@ -94,10 +138,7 @@ class DetailPage extends StatefulWidget {
     final name = ep.name.trim();
     final fileName = ep.panFileName.trim();
     final isGenericName = name.isEmpty ||
-        RegExp(
-          r'^(?:夸克|UC|百度)?(?:网盘)?\s*#?\d+$',
-          caseSensitive: false,
-        ).hasMatch(name) ||
+        _genericPanNameRegExp.hasMatch(name) ||
         name == provider.displayName;
     if (isGenericName && fileName.isNotEmpty) return fileName;
     if (name.isNotEmpty) return name;
@@ -110,44 +151,28 @@ class DetailPage extends StatefulWidget {
     required int maxLen,
   }) {
     var s = raw
-        .replaceAll(RegExp(r'https?://\S+'), ' ')
-        .replaceAll(
-          RegExp(
-            r'\.(?:mp4|mkv|avi|mov|flv|ts|m4v|webm|rmvb|wmv|mpg|mpeg|iso)$',
-            caseSensitive: false,
-          ),
-          '',
-        )
-        .replaceAll(RegExp(r'[【\[](?:更多|关注|微信|资源|分享|首发|压制|字幕组)[^】\]]*[】\]]'), ' ')
-        .replaceAll(
-          RegExp(
-            r'(?:百度网盘|夸克网盘|UC\s*网盘|网盘资源|转存观看|复制链接|立即下载)',
-            caseSensitive: false,
-          ),
-          ' ',
-        )
+        .replaceAll(_httpUrlRegExp, ' ')
+        .replaceAll(_videoExtRegExp, '')
+        .replaceAll(_promoBracketRegExp, ' ')
+        .replaceAll(_panBoilerplateRegExp, ' ')
         .trim();
 
-    if (s.isEmpty || RegExp(r'^#?\d+$').hasMatch(s)) {
+    if (s.isEmpty || _bareNumberRegExp.hasMatch(s)) {
       return '资源${index + 1}';
     }
 
     // Extract explicit episode marker (S01E01 / EP01 / E01 / 第01集 / SP01).
     String? epToken;
-    final seMatch =
-        RegExp(r'\b(S\d{1,2}E\d{1,3})\b', caseSensitive: false).firstMatch(s);
+    final seMatch = _seTokenRegExp.firstMatch(s);
     if (seMatch != null) {
       epToken = seMatch.group(1)!.toUpperCase();
     } else {
-      final zhEpMatch = RegExp(r'第\s*0*(\d{1,4})\s*[集话期]').firstMatch(s);
+      final zhEpMatch = _zhEpRegExp.firstMatch(s);
       if (zhEpMatch != null) {
         final numStr = zhEpMatch.group(1)!.padLeft(2, '0');
         epToken = '第$numStr集';
       } else {
-        final eMatch = RegExp(
-          r'(?:^|[\s._\-\[\(])(EP?\d{1,4}|SP\d{1,2}|OVA\d{1,2})(?:$|[\s._\-\]\)])',
-          caseSensitive: false,
-        ).firstMatch(s);
+        final eMatch = _epTokenRegExp.firstMatch(s);
         if (eMatch != null) {
           epToken = eMatch.group(1)!.toUpperCase();
         }
@@ -171,7 +196,7 @@ class DetailPage extends StatefulWidget {
 
     if (s.contains('杜比视界') ||
         upper.contains('DOLBY VISION') ||
-        RegExp(r'(?:^|[\s._\-])DV(?:$|[\s._\-])').hasMatch(upper)) {
+        _dvTokenRegExp.hasMatch(upper)) {
       addSpec('杜比视界');
     }
     if (upper.contains('HDR10+')) {
@@ -213,15 +238,9 @@ class DetailPage extends StatefulWidget {
     // No standard spec token matched (e.g. custom named folder/edition):
     // clean separators & release-group clutter into a concise readable label.
     final normalized = s
-        .replaceAll(
-          RegExp(
-            r'\b(?:WEB-?DL|WEBRip|x26[45]|H\.?26[45]|HEVC|AVC|AAC|DDP?5\.1|Atmos|DTS(?:-HD)?)\b',
-            caseSensitive: false,
-          ),
-          ' ',
-        )
-        .replaceAll(RegExp(r'[._]+'), ' ')
-        .replaceAll(RegExp(r'\s+'), ' ')
+        .replaceAll(_releaseCodecRegExp, ' ')
+        .replaceAll(_dotUnderscoreRegExp, ' ')
+        .replaceAll(_multiSpaceRegExp, ' ')
         .trim();
     if (normalized.isEmpty) return '资源${index + 1}';
     return _formatEpisodeLabel(normalized, maxLen: maxLen);
@@ -379,22 +398,14 @@ class _DetailPageState extends State<DetailPage> {
       DetailPage.detectPanProviderForSource(source);
 
   bool _routeNeedsCloudBinding(PlaySource source) {
+    final provider = _detectSourcePanProvider(source);
+    if (provider == null) return false;
     final storage = widget.sourceManager.storage;
-    for (final ep in source.episodes) {
-      final provider = DetailPage.detectPanProviderForEpisode(ep);
-      if (provider == PanProvider.quark &&
-          storage.quarkCookie.trim().isEmpty) {
-        return true;
-      }
-      if (provider == PanProvider.uc && storage.ucCookie.trim().isEmpty) {
-        return true;
-      }
-      if (provider == PanProvider.baidu &&
-          storage.baiduCookie.trim().isEmpty) {
-        return true;
-      }
-    }
-    return false;
+    return switch (provider) {
+      PanProvider.quark => storage.quarkCookie.trim().isEmpty,
+      PanProvider.uc => storage.ucCookie.trim().isEmpty,
+      PanProvider.baidu => storage.baiduCookie.trim().isEmpty,
+    };
   }
 
   VodItem _withOrderedRoutes(VodItem item) {
@@ -437,16 +448,9 @@ class _DetailPageState extends State<DetailPage> {
 
   String _bindingPromptForRoute(PlaySource source) {
     final pan = _detectSourcePanProvider(source);
-    return switch (pan) {
-      PanProvider.baidu =>
-        '该线路为百度网盘资源（自动适配 SVIP 原画 / 普通 1080P 免限速），扫码或粘贴 Cookie 绑定后即可秒播。',
-      PanProvider.quark =>
-        '该线路为夸克网盘 4K 原画资源，扫码登录或粘贴 Cookie 后即可免转码秒播。',
-      PanProvider.uc =>
-        '该线路为 UC 网盘 4K 原画资源，绑定 UC Cookie 后即可免转码秒播。',
-      null =>
-        '该线路为 4K 原画网盘资源，绑定夸克 / UC / 百度账号后即可免转码秒播。',
-    };
+    return pan != null
+        ? '未绑定${pan.displayName}，绑定后即可播放'
+        : '未绑定网盘账号，绑定后即可播放';
   }
 
   @override
@@ -686,9 +690,10 @@ class _DetailPageState extends State<DetailPage> {
                   bottom: false,
                   child: Padding(
                     padding: const EdgeInsets.only(top: 16, left: 20),
-                    child: KineoFocusableBox(
-                      ensureVisibleOnFocus: false,
-                      onTap: () => Navigator.of(context).maybePop(),
+                    child: RepaintBoundary(
+                      child: KineoFocusableBox(
+                        ensureVisibleOnFocus: false,
+                        onTap: () => Navigator.of(context).maybePop(),
                       builder: (_, focused, hovered) => ClipRRect(
                         borderRadius: BorderRadius.circular(24),
                         child: BackdropFilter(
@@ -733,6 +738,7 @@ class _DetailPageState extends State<DetailPage> {
                           ),
                         ),
                       ),
+                    ),
                     ),
                   ),
                 ),
@@ -934,7 +940,7 @@ class _DetailPageState extends State<DetailPage> {
           border: Border.all(color: p.hairline),
         ),
         child: Text(
-          '当前站点未解析到可播放线路，可点击上方「搜同名」切换其他站源。',
+          '当前站点暂无可播放线路',
           style: TextStyle(color: p.textSecondary),
         ),
       );
@@ -942,23 +948,25 @@ class _DetailPageState extends State<DetailPage> {
 
     final needsCloudAuth = _routeNeedsCloudBinding(activeSource);
     final total = activeSource.episodes.length;
-    final indexedEpisodes = List<({int originalIndex, PlayEpisode ep})>.generate(
-      total,
-      (i) => (originalIndex: i, ep: activeSource.episodes[i]),
-    );
-    final ordered =
-        _reversedOrder ? indexedEpisodes.reversed.toList() : indexedEpisodes;
 
-    // Paginate into 20-episode ranges when > 24 episodes
-    final useChunks = ordered.length > 24;
-    final chunkCount = useChunks ? (ordered.length / _pageChunkSize).ceil() : 1;
+    // Paginate into 20-episode ranges when > 24 episodes in O(visible) without
+    // allocating or reversing 2,000-element episode lists on build.
+    final useChunks = total > 24;
+    final chunkCount = useChunks ? (total / _pageChunkSize).ceil() : 1;
     final safeChunk = _selectedChunkIndex.clamp(0, chunkCount - 1);
-    final visible = useChunks
-        ? ordered.sublist(
-            safeChunk * _pageChunkSize,
-            ((safeChunk + 1) * _pageChunkSize).clamp(0, ordered.length),
-          )
-        : ordered;
+    final sliceStart = useChunks ? safeChunk * _pageChunkSize : 0;
+    final sliceEnd = useChunks
+        ? ((safeChunk + 1) * _pageChunkSize).clamp(0, total)
+        : total;
+    final visibleCount = sliceEnd - sliceStart;
+    final visible = List<({int originalIndex, PlayEpisode ep})>.generate(
+      visibleCount,
+      (i) {
+        final orderedPos = sliceStart + i;
+        final origIdx = _reversedOrder ? (total - 1 - orderedPos) : orderedPos;
+        return (originalIndex: origIdx, ep: activeSource.episodes[origIdx]);
+      },
+    );
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
@@ -1048,30 +1056,29 @@ class _DetailPageState extends State<DetailPage> {
 
         if (useChunks) ...[
           const SizedBox(height: 14),
-          SingleChildScrollView(
-            scrollDirection: Axis.horizontal,
-            padding: const EdgeInsets.symmetric(vertical: 4),
-            child: Row(
-              children: [
-                for (var c = 0; c < chunkCount; c++) ...[
-                  if (c > 0) const SizedBox(width: 8),
-                  KineoFocusPill(
-                    key: ValueKey('detail_chunk_$c'),
-                    label:
-                        '${c * _pageChunkSize + 1}-${((c + 1) * _pageChunkSize).clamp(1, ordered.length)}',
-                    selected: c == safeChunk,
-                    autoSelectOnFocus: true,
-                    fontSize: 12,
-                    borderRadius: 8,
-                    selectedColor: p.secondarySelectedBg,
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 12,
-                      vertical: 6,
-                    ),
-                    onSelect: () => setState(() => _selectedChunkIndex = c),
-                  ),
-                ],
-              ],
+          SizedBox(
+            height: 38,
+            child: ListView.separated(
+              scrollDirection: Axis.horizontal,
+              addAutomaticKeepAlives: false,
+              padding: const EdgeInsets.symmetric(vertical: 4),
+              itemCount: chunkCount,
+              separatorBuilder: (_, _) => const SizedBox(width: 8),
+              itemBuilder: (_, c) => KineoFocusPill(
+                key: ValueKey('detail_chunk_$c'),
+                label:
+                    '${c * _pageChunkSize + 1}-${((c + 1) * _pageChunkSize).clamp(1, total)}',
+                selected: c == safeChunk,
+                autoSelectOnFocus: true,
+                fontSize: 12,
+                borderRadius: 8,
+                selectedColor: p.secondarySelectedBg,
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 12,
+                  vertical: 6,
+                ),
+                onSelect: () => setState(() => _selectedChunkIndex = c),
+              ),
             ),
           ),
         ],
@@ -1092,6 +1099,7 @@ class _DetailPageState extends State<DetailPage> {
             return GridView.builder(
               shrinkWrap: true,
               physics: const NeverScrollableScrollPhysics(),
+              addAutomaticKeepAlives: false,
               gridDelegate: SliverGridDelegateWithMaxCrossAxisExtent(
                 maxCrossAxisExtent:
                     hasLongNames ? (isWide ? 360 : 320) : 170,

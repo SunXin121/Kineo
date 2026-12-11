@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 import '../storage/config_backup_service.dart';
 import 'source_manager.dart';
@@ -512,9 +513,9 @@ class LanPushServer {
       return;
     }
 
-    final bytes = <int>[];
+    final builder = BytesBuilder(copy: false);
     await for (final chunk in request) {
-      if (bytes.length + chunk.length > maxBodyBytes) {
+      if (builder.length + chunk.length > maxBodyBytes) {
         await _writeJson(
           response,
           HttpStatus.requestEntityTooLarge,
@@ -522,12 +523,12 @@ class LanPushServer {
         );
         return;
       }
-      bytes.addAll(chunk);
+      builder.add(chunk);
     }
 
     final String rawBody;
     try {
-      rawBody = utf8.decode(bytes);
+      rawBody = utf8.decode(builder.takeBytes());
     } catch (_) {
       await _writeJson(
         response,
@@ -684,7 +685,7 @@ class LanPushServer {
   }
 
   // ---------------------------------------------------------------------------
-  // Embedded Dark Mobile-First Responsive Web UI (`GET /`)
+  // Embedded Dark Mobile-First Responsive Web UI (`GET /`) — Config Backup Only
   // ---------------------------------------------------------------------------
 
   static const String _pushWebHtml = r'''<!DOCTYPE html>
@@ -692,7 +693,7 @@ class LanPushServer {
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1" />
-<title>Kineo 局域网扫码推送配置</title>
+<title>Kineo 配置备份与恢复</title>
 <style>
   :root {
     --bg: #0A0B0E;
@@ -724,35 +725,15 @@ class LanPushServer {
   }
   .brand { font-size: 20px; font-weight: 800; letter-spacing: 0.4px; }
   .brand span { color: var(--red); }
-  .badge {
-    font-size: 11px;
-    color: var(--muted);
-    background: var(--elev);
+  .card {
+    background: var(--card);
     border: 1px solid var(--line);
-    padding: 4px 10px;
-    border-radius: 999px;
+    border-radius: 16px;
+    padding: 18px;
+    box-shadow: 0 12px 32px rgba(0,0,0,0.35);
   }
-  .tabs {
-    display: grid;
-    grid-template-columns: repeat(4, 1fr);
-    gap: 8px;
-    margin-bottom: 14px;
-  }
-  .check-row {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 12px;
-    margin: 10px 0 6px;
-  }
-  .check-item {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    font-size: 12.5px;
-    color: var(--text);
-    cursor: pointer;
-    margin: 0;
-  }
+  h2 { margin: 0 0 14px; font-size: 16px; }
+  label { display: block; font-size: 12.5px; color: var(--muted); margin: 0 0 8px; }
   .mode-row {
     display: grid;
     grid-template-columns: 1fr 1fr;
@@ -776,7 +757,6 @@ class LanPushServer {
   }
   button.secondary {
     width: 100%;
-    margin-top: 10px;
     padding: 11px 16px;
     border: 1px solid var(--line);
     border-radius: 11px;
@@ -786,48 +766,6 @@ class LanPushServer {
     font-weight: 700;
     cursor: pointer;
   }
-  .tab {
-    border: 1px solid var(--line);
-    background: var(--card);
-    color: var(--muted);
-    padding: 10px 8px;
-    border-radius: 12px;
-    font-size: 13px;
-    font-weight: 600;
-    cursor: pointer;
-    transition: all .15s ease;
-  }
-  .tab.active {
-    background: var(--red);
-    border-color: var(--red);
-    color: #fff;
-  }
-  .card {
-    background: var(--card);
-    border: 1px solid var(--line);
-    border-radius: 16px;
-    padding: 18px;
-    box-shadow: 0 12px 32px rgba(0,0,0,0.35);
-  }
-  .panel { display: none; }
-  .panel.active { display: block; }
-  h2 { margin: 0 0 6px; font-size: 16px; }
-  p.desc { margin: 0 0 14px; font-size: 12.5px; color: var(--muted); line-height: 1.5; }
-  label { display: block; font-size: 12.5px; color: var(--muted); margin: 12px 0 6px; }
-  input[type="text"], textarea {
-    width: 100%;
-    background: var(--elev);
-    color: var(--text);
-    border: 1px solid var(--line);
-    border-radius: 11px;
-    padding: 11px 12px;
-    font-size: 13.5px;
-    outline: none;
-    font-family: inherit;
-  }
-  textarea { resize: vertical; min-height: 120px; line-height: 1.45; }
-  textarea.code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
-  input:focus, textarea:focus { border-color: var(--red); }
   .file-row {
     display: flex;
     align-items: center;
@@ -846,6 +784,7 @@ class LanPushServer {
     font-size: 13px;
     font-weight: 600;
     cursor: pointer;
+    margin: 0;
   }
   .file-name { font-size: 12px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   button.primary {
@@ -896,86 +835,30 @@ class LanPushServer {
 <body>
 <div class="wrap">
   <div class="header">
-    <div class="brand">Kineo <span>局域网推送</span></div>
-    <div class="badge">同 Wi-Fi 直连 · 零云端中转</div>
-  </div>
-
-  <div class="tabs">
-    <button id="tab-url" class="tab active" onclick="switchTab('url', this)">订阅链接</button>
-    <button id="tab-json" class="tab" onclick="switchTab('json', this)">传 JSON</button>
-    <button id="tab-auth" class="tab" onclick="switchTab('auth', this)">网盘/TMDB</button>
-    <button id="tab-backup" class="tab" onclick="switchTab('backup', this)">配置备份</button>
+    <div class="brand">Kineo <span>配置备份</span></div>
   </div>
 
   <div class="card">
-    <div id="panel-url" class="panel active">
-      <h2>推送在线订阅 URL</h2>
-      <p class="desc">支持 TVBox JSON 订阅链接、单站 CMS 或网盘目录站地址，推送后设备自动导入并刷新首页。</p>
-      <label for="subUrl">订阅地址 (http / https)</label>
-      <input id="subUrl" type="text" placeholder="https://.../kineo_sources.json" autocomplete="off" />
-      <button class="primary" onclick="pushData('subscription_url', document.getElementById('subUrl').value, this)">一键推送订阅</button>
-    </div>
-
-    <div id="panel-json" class="panel">
-      <h2>粘贴 JSON 或上传本地 .json 文件</h2>
-      <p class="desc">可直接选择手机里的 <code>kineo_sources.json</code> 文件，或直接粘贴整段 JSON / Base64 订阅内容。</p>
-      <div class="file-row">
-        <label class="file-btn" style="margin:0;">
-          选择本地 .json 文件
-          <input id="jsonFile" type="file" accept=".json,.txt,application/json,text/plain" style="display:none;" onchange="loadJsonFile(this)" />
-        </label>
-        <span id="fileName" class="file-name">未选择文件</span>
-      </div>
-      <textarea id="jsonText" class="code" placeholder='{"sites": [...], "lives": [...]}'></textarea>
-      <button class="primary" onclick="pushData('subscription_json', document.getElementById('jsonText').value, this, currentFileName)">一键导入 JSON 配置</button>
-    </div>
-
-    <div id="panel-auth" class="panel">
-      <h2>零打字同步网盘 Cookie 与 TMDB</h2>
-      <p class="desc">适合电视端快速配置，所有凭据仅在当前局域网内直传到目标设备本地存储。</p>
-      <div class="mini-group">
-        <label style="margin-top:0;" for="quarkCookie">夸克网盘 Cookie</label>
-        <textarea id="quarkCookie" style="min-height:72px;" placeholder="粘贴完整夸克网页端 Cookie..."></textarea>
-        <button class="primary" style="margin-top:10px;" onclick="pushData('quark_cookie', document.getElementById('quarkCookie').value, this)">推送夸克 Cookie</button>
-      </div>
-      <div class="mini-group">
-        <label style="margin-top:0;" for="ucCookie">UC 网盘 Cookie</label>
-        <textarea id="ucCookie" style="min-height:72px;" placeholder="粘贴完整 UC 网盘 Cookie..."></textarea>
-        <button class="primary" style="margin-top:10px;" onclick="pushData('uc_cookie', document.getElementById('ucCookie').value, this)">推送 UC Cookie</button>
-      </div>
-      <div class="mini-group">
-        <label style="margin-top:0;" for="baiduCookie">百度网盘 Cookie (BDUSS=...; STOKEN=...)</label>
-        <textarea id="baiduCookie" style="min-height:72px;" placeholder="粘贴包含 BDUSS / STOKEN 的百度网盘 Cookie..."></textarea>
-        <button class="primary" style="margin-top:10px;" onclick="pushData('baidu_cookie', document.getElementById('baiduCookie').value, this)">推送百度 Cookie</button>
-      </div>
-      <div class="mini-group">
-        <label style="margin-top:0;" for="tmdbToken">TMDB API Key / Bearer Token</label>
-        <input id="tmdbToken" type="text" placeholder="可选 TMDB 刮削密钥..." autocomplete="off" />
-        <button class="primary" style="margin-top:10px;" onclick="pushData('tmdb_token', document.getElementById('tmdbToken').value, this)">推送 TMDB Token</button>
-      </div>
-    </div>
-
-    <div id="panel-backup" class="panel">
+    <div id="panel-backup">
       <h2>配置文件备份与恢复</h2>
-      <p class="desc">默认导出本设备全部配置（站源、直播、PanSou、弹幕、去广告、主题、网盘凭据及观影记录）为 .json 文件，或上传配置文件恢复到此设备。</p>
       <div class="mini-group">
-        <label style="margin-top:0;">导出当前设备全部配置</label>
+        <label>导出当前设备配置</label>
         <button class="secondary" onclick="downloadBackup()">下载全部配置文件 (.json)</button>
       </div>
       <div class="mini-group">
-        <label style="margin-top:0;">上传配置文件恢复到此设备</label>
+        <label>上传配置文件恢复</label>
         <div class="file-row">
-          <label class="file-btn" style="margin:0;">
+          <label class="file-btn">
             选择配置文件 (.json)
             <input id="backupFile" type="file" accept=".json,application/json" style="display:none;" onchange="loadBackupFile(this)" />
           </label>
           <span id="backupFileName" class="file-name">未选择文件</span>
         </div>
         <div class="mode-row">
-          <button id="modeMerge" class="mode-btn active" type="button" onclick="setBackupMode('merge')">合并导入（推荐）</button>
-          <button id="modeReplace" class="mode-btn" type="button" onclick="setBackupMode('replace')">覆盖导入（替换）</button>
+          <button id="modeMerge" class="mode-btn active" type="button" onclick="setBackupMode('merge')">合并导入</button>
+          <button id="modeReplace" class="mode-btn" type="button" onclick="setBackupMode('replace')">覆盖导入</button>
         </div>
-        <button class="primary" onclick="pushBackup(this)">上传配置文件并恢复</button>
+        <button class="primary" onclick="pushBackup(this)">上传并恢复</button>
       </div>
     </div>
 
@@ -984,16 +867,9 @@ class LanPushServer {
 </div>
 
 <script>
-let currentFileName = '';
 let currentBackupFileName = '';
 let selectedBackupContent = '';
 let backupMode = 'merge';
-function switchTab(id, btn) {
-  document.querySelectorAll('.tab').forEach(b => b.classList.remove('active'));
-  document.querySelectorAll('.panel').forEach(p => p.classList.remove('active'));
-  btn.classList.add('active');
-  document.getElementById('panel-' + id).classList.add('active');
-}
 function setBackupMode(mode) {
   backupMode = mode;
   document.getElementById('modeMerge').classList.toggle('active', mode === 'merge');
@@ -1001,7 +877,7 @@ function setBackupMode(mode) {
 }
 function downloadBackup() {
   window.location.href = '/api/export';
-  showStatus(true, '已开始下载设备全部配置文件 (.json)');
+  showStatus(true, '已开始下载全部配置文件 (.json)');
 }
 function loadBackupFile(input) {
   const file = input.files && input.files[0];
@@ -1018,7 +894,7 @@ function loadBackupFile(input) {
   const reader = new FileReader();
   reader.onload = function(e) {
     selectedBackupContent = String(e.target.result || '');
-    showStatus(true, '已选择配置文件「' + currentBackupFileName + '」，请点击下方按钮上传并恢复');
+    showStatus(true, '已选择「' + currentBackupFileName + '」');
   };
   reader.onerror = function() {
     selectedBackupContent = '';
@@ -1062,54 +938,6 @@ function showStatus(ok, msg) {
   box.className = 'status ' + (ok ? 'ok' : 'err');
   box.textContent = msg;
 }
-function loadJsonFile(input) {
-  const file = input.files && input.files[0];
-  if (!file) return;
-  if (file.size > 8 * 1024 * 1024) {
-    showStatus(false, '文件超过 8 MB 上限，请精简后再上传');
-    return;
-  }
-  currentFileName = file.name || '';
-  document.getElementById('fileName').textContent = currentFileName;
-  const reader = new FileReader();
-  reader.onload = function(e) {
-    document.getElementById('jsonText').value = String(e.target.result || '');
-    showStatus(true, '已读取文件「' + currentFileName + '」，请点击下方按钮导入');
-  };
-  reader.onerror = function() {
-    showStatus(false, '读取本地文件失败');
-  };
-  reader.readAsText(file, 'utf-8');
-}
-async function pushData(type, value, btn, fileName) {
-  const trimmed = (value || '').trim();
-  if (!trimmed) {
-    showStatus(false, '请先填写或选择需要推送的内容');
-    return;
-  }
-  const origText = btn.textContent;
-  btn.disabled = true;
-  btn.textContent = '推送中...';
-  try {
-    const res = await fetch('/api/push', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json; charset=utf-8' },
-      body: JSON.stringify({ type: type, value: trimmed, fileName: fileName || '' })
-    });
-    const data = await res.json().catch(() => ({ ok: false, message: '设备返回了非 JSON 响应' }));
-    showStatus(Boolean(res.ok && data.ok), data.message || (res.ok ? '推送成功' : '推送失败'));
-  } catch (err) {
-    showStatus(false, '无法连接到设备，请确认弹窗未关闭且手机与设备在同一 Wi-Fi：' + err);
-  } finally {
-    btn.disabled = false;
-    btn.textContent = origText;
-  }
-}
-(function() {
-  const hash = (window.location.hash || '').replace('#', '').trim().toLowerCase();
-  const btn = hash ? document.getElementById('tab-' + hash) : null;
-  if (btn) switchTab(hash, btn);
-})();
 </script>
 </body>
 </html>

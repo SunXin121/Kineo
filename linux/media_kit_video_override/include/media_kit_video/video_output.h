@@ -69,7 +69,14 @@ gboolean video_output_copy_sw_buffer(VideoOutput* self,
 
 gboolean video_output_is_destroyed(VideoOutput* self);
 
+gboolean video_output_peek_new_frame(VideoOutput* self);
+
 gboolean video_output_consume_new_frame(VideoOutput* self);
+
+void video_output_get_dimensions(VideoOutput* self,
+                                 gint64* out_width,
+                                 gint64* out_height,
+                                 gboolean refresh_from_mpv);
 
 void video_output_lock_gl(VideoOutput* self);
 

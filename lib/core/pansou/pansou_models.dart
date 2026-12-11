@@ -221,6 +221,9 @@ abstract final class PansouCloudCatalog {
     return 'http';
   }
 
+  static final RegExp _pan123UrlRegex =
+      RegExp(r'123(?:684|865|912|592|pan)\.(?:com|cn)/s/');
+
   static String detectCheckKindFromUrl(String url) {
     final lower = url.toLowerCase();
     if (lower.contains('pan.quark.cn/s/') || lower.contains('pan.qoark.cn/s/')) {
@@ -246,7 +249,7 @@ abstract final class PansouCloudCatalog {
         lower.contains('115cdn.com/s/')) {
       return 'pan115';
     }
-    if (RegExp(r'123(?:684|865|912|592|pan)\.(?:com|cn)/s/').hasMatch(lower)) {
+    if (_pan123UrlRegex.hasMatch(lower)) {
       return 'pan123';
     }
     if (lower.contains('pan.xunlei.com/s/')) {

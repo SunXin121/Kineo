@@ -1649,14 +1649,17 @@ CCTV-1,https://live.example.net/c1_a.m3u8
       final client = HttpClient();
       addTearDown(() => client.close(force: true));
 
-      // 1. GET / returns responsive Chinese push webpage
+      // 1. GET / returns streamlined backup-only Chinese webpage (phone push tabs removed)
       final getReq = await client.getUrl(Uri.parse('http://127.0.0.1:$port/'));
       final getRes = await getReq.close();
       final html = await utf8.decodeStream(getRes);
       expect(getRes.statusCode, HttpStatus.ok);
       expect(html, contains('Kineo'));
-      expect(html, contains('推送在线订阅 URL'));
+      expect(html, contains('配置文件备份与恢复'));
       expect(html, contains('/api/push'));
+      expect(html, isNot(contains('推送在线订阅 URL')));
+      expect(html, isNot(contains('panel-url')));
+      expect(html, isNot(contains('panel-auth')));
 
       // 2. POST /api/push with full subscription JSON applies sites + lives
       const sampleConfig = '''
@@ -2365,7 +2368,7 @@ CCTV-1,https://live.example.net/c1_a.m3u8
         isTrue,
       );
 
-      // 3. Guardrail: Never trigger on DVD
+      // 3. Guardrail: Never trigger on DVD or Dolby Audio / Atmos-only tags (杜比音效 / 杜比全景声)
       expect(
         DoviP5Shader.shouldApplyCorrection(
           const DoviDetectionInput(
@@ -2374,6 +2377,53 @@ CCTV-1,https://live.example.net/c1_a.m3u8
           ),
         ),
         isFalse,
+      );
+      for (final audioOnly in [
+        'Movie.2026.4K.10bit.SDR.杜比音效.mkv',
+        'Movie.2026.2160p.HEVC.杜比全景声.mp4',
+        'Drama.S01E02.4K.杜比Atmos.mkv',
+        'Concert.4K.杜比5.1.mkv',
+      ]) {
+        expect(
+          DoviP5Shader.shouldApplyCorrection(
+            DoviDetectionInput(
+              fileName: audioOnly,
+              qualityLabel: '4K 原画',
+              colormatrix: 'bt.709',
+              primaries: 'bt.709',
+              gamma: 'bt.1886',
+              pixelformat: 'p010',
+            ),
+          ),
+          isFalse,
+          reason: 'Audio-only Dolby label must not trigger P5 color shader: $audioOnly',
+        );
+      }
+      // Combined Dolby Vision + Dolby Atmos still triggers properly
+      expect(
+        DoviP5Shader.shouldApplyCorrection(
+          const DoviDetectionInput(
+            fileName: 'Movie.2026.4K.杜比视界.杜比全景声.mkv',
+            qualityLabel: '4K 原画',
+            pixelformat: 'p010',
+          ),
+        ),
+        isTrue,
+      );
+      // Folder/route-level Dolby Vision signal (e.g. `02.mp4` inside `4K DV杜比视界 高码率`)
+      expect(
+        DoviP5Shader.selectEngine(
+          const DoviDetectionInput(
+            title: '疾风劲草',
+            routeName: '夸克网盘 · 4K 杜比视界 高码',
+            episodeName: '02',
+            fileName: '02.mp4',
+            qualityLabel: '4K 原画',
+            container: 'mp4',
+          ),
+          isApple: true,
+        ),
+        ActiveDoviEngine.nativeAppleEdr,
       );
 
       // 4. Guardrail: Never trigger on HDR10 / HLG / DoVi Profile 8 (bt.2020 / pq / hlg)
@@ -2457,6 +2507,22 @@ CCTV-1,https://live.example.net/c1_a.m3u8
       expect(DoviP5Shader.buildHookShader(colormatrix: 'bt.709'), contains('0.212600'));
       expect(DoviP5Shader.buildHookShader(colormatrix: 'bt.601'), contains('0.299000'));
       expect(DoviP5Shader.buildHookShader(colormatrix: 'bt.2020-ncl'), contains('0.262700'));
+
+      // libmpv maps MP_CSP_DOLBYVISION (`colormatrix == "dolbyvision"`) and bt.2100-pq
+      // to BT.2020-NCL in `mp_get_csp_matrix`, so normalizeColorMatrix & buildHookShader
+      // must invert BT.2020-NCL (`0.262700`) and apply SMPTE ST 2128 2x chroma + 2% crosstalk.
+      expect(DoviP5Shader.normalizeColorMatrix('dolbyvision'), 'bt.2020-ncl');
+      expect(DoviP5Shader.normalizeColorMatrix('dovi'), 'bt.2020-ncl');
+      expect(DoviP5Shader.normalizeColorMatrix('bt.2100-pq'), 'bt.2020-ncl');
+      final doviFull = DoviP5Shader.buildHookShader(
+        colormatrix: 'dolbyvision',
+        colorlevels: 'full',
+      );
+      expect(doviFull, contains('[bt.2020-ncl/full]'));
+      expect(doviFull, contains('0.262700'));
+      expect(doviFull, contains('0.195068'));
+      expect(doviFull, contains('-1.353760'));
+      expect(doviFull, contains('283.650911'));
     });
 
     test('builds libplacebo vf specs and routes RPU vs custom shader cleanly', () {
@@ -2592,6 +2658,44 @@ CCTV-1,https://live.example.net/c1_a.m3u8
           isApple: false,
         ),
         ActiveDoviEngine.none,
+      );
+    });
+
+    test('writes persistent GLSL shader files atomically without deleting sibling matrices and classifies non-fatal shader errors', () async {
+      final shaderDir = Directory.systemTemp.createTempSync('kineo_dovi_dir_');
+      addTearDown(() => shaderDir.deleteSync(recursive: true));
+
+      final f709 = await DoviP5Shader.writeTempShaderFile(
+        colormatrix: 'bt.709',
+        colorlevels: 'limited',
+        directory: shaderDir,
+      );
+      final f2020 = await DoviP5Shader.writeTempShaderFile(
+        colormatrix: 'bt.2020-ncl',
+        colorlevels: 'limited',
+        directory: shaderDir,
+      );
+
+      // Both shader variants remain intact on disk so mpv's async render thread
+      // never hits ENOENT when video-params updates mid-stream on iOS.
+      expect(f709.existsSync(), isTrue);
+      expect(f2020.existsSync(), isTrue);
+      expect(f709.path, isNot(f2020.path));
+      expect(await f709.readAsString(), contains('[bt.709/limited]'));
+      expect(await f2020.readAsString(), contains('[bt.2020-ncl/limited]'));
+
+      // Classify optional GLSL open errors as non-fatal while preserving real stream errors.
+      expect(
+        DoviP5Shader.isNonFatalShaderError(
+          'Failed to open /private/var/mobile/Containers/Data/Application/7F2AB742-D107-4E02-89C8-F65DDEE0C13B/tmp/kineo_dovi_p5_bt_709_limited.glsl.',
+        ),
+        isTrue,
+      );
+      expect(
+        DoviP5Shader.isNonFatalShaderError(
+          'Failed to open https://cdn.example.com/4k_movie.mkv.',
+        ),
+        isFalse,
       );
     });
   });
@@ -4282,6 +4386,507 @@ https://cdn.example.invalid/ad/preroll.ts
           ),
         );
       });
+
+      test(
+        'Cloud drives isolate temp reuse by exact share+file identity so identical filenames (11.mkv) across different shows never replay previous drama',
+        () async {
+          // 0. Extension mismatch guard in matchesFileName
+          expect(QuarkDriveEngine.matchesFileName('11.mp4', '11.mkv'), isFalse);
+          expect(QuarkDriveEngine.matchesFileName('11.mkv', '11.mkv'), isTrue);
+          expect(QuarkDriveEngine.matchesFileName('11.mkv', '11'), isTrue);
+
+          // 1. Baidu scoped folder naming: different shares & different fsIds in
+          //    the same share ALWAYS get distinct folders.
+          final dirShowA = BaiduDriveEngine.buildScopedTempFolderName(
+            surl: '1ShowASurlAAA',
+            fsId: '100011',
+          );
+          final dirShowB = BaiduDriveEngine.buildScopedTempFolderName(
+            surl: '1ShowBSurlBBB',
+            fsId: '200011',
+          );
+          final dirShowB4k = BaiduDriveEngine.buildScopedTempFolderName(
+            surl: '1ShowBSurlBBB',
+            fsId: '200099',
+          );
+          expect(dirShowA, isNot(dirShowB));
+          expect(dirShowB, isNot(dirShowB4k));
+          expect(dirShowA.length, lessThanOrEqualTo(48));
+          expect(dirShowB.length, lessThanOrEqualTo(48));
+
+          // 2. Baidu end-to-end: legacy `/Kineo_Temp/11/11.mkv` and Show A's
+          //    `11.mkv` exist; playing Show B's `11.mkv` (same episode name "11")
+          //    MUST transfer Show B into its own scoped folder and stream Show B!
+          final baiduDirs = <String, List<Map<String, dynamic>>>{
+            '/Kineo_Temp': [
+              {
+                'fs_id': 9001,
+                'server_filename': '11',
+                'path': '/Kineo_Temp/11',
+                'isdir': 1,
+              },
+            ],
+            '/Kineo_Temp/11': [
+              {
+                'fs_id': 99999,
+                'server_filename': '11.mkv',
+                'path': '/Kineo_Temp/11/11.mkv',
+                'size': 1500000000,
+                'isdir': 0,
+              },
+            ],
+          };
+          final transferredCalls = <({String fsId, String destDir})>[];
+          var nextBaiduSavedFsId = 500000;
+
+          final baiduDio = Dio()
+            ..httpClientAdapter = _MockDohAdapter((options) async {
+              final u = options.uri.toString();
+              if (u.contains('api/gettemplatevariable')) {
+                return ResponseBody.fromString(
+                  jsonEncode({
+                    'errno': 0,
+                    'result': {'bdstoken': 'tok_iso'},
+                  }),
+                  200,
+                );
+              }
+              if (u.contains('pan.baidu.com/api/list')) {
+                final dir = options.uri.queryParameters['dir'] ?? '';
+                if (!baiduDirs.containsKey(dir)) {
+                  return ResponseBody.fromString(jsonEncode({'errno': -9}), 200);
+                }
+                return ResponseBody.fromString(
+                  jsonEncode({'errno': 0, 'list': baiduDirs[dir]}),
+                  200,
+                );
+              }
+              if (u.contains('pan.baidu.com/api/create')) {
+                final path = ((options.data as Map?)?['path'] ?? '').toString();
+                baiduDirs.putIfAbsent(path, () => <Map<String, dynamic>>[]);
+                return ResponseBody.fromString(jsonEncode({'errno': 0}), 200);
+              }
+              if (u.contains('pan.baidu.com/share/transfer')) {
+                final data = options.data as Map?;
+                final rawFsidList = (data?['fsidlist'] ?? '').toString();
+                final destDir = (data?['path'] ?? '').toString();
+                final srcFsId =
+                    rawFsidList.replaceAll('[', '').replaceAll(']', '').trim();
+                transferredCalls.add((fsId: srcFsId, destDir: destDir));
+                final newFsId = nextBaiduSavedFsId++;
+                final savedPath = '$destDir/11.mkv';
+                baiduDirs.putIfAbsent(destDir, () => <Map<String, dynamic>>[]).add({
+                  'fs_id': newFsId,
+                  'server_filename': '11.mkv',
+                  'path': savedPath,
+                  'size': srcFsId == '100011' ? 1500000000 : 2400000000,
+                  'isdir': 0,
+                });
+                return ResponseBody.fromString(
+                  jsonEncode({
+                    'errno': 0,
+                    'extra': {
+                      'list': [
+                        {'from': '/11.mkv', 'to': savedPath},
+                      ],
+                    },
+                  }),
+                  200,
+                );
+              }
+              if (u.contains('xpan/nas?method=uinfo')) {
+                return ResponseBody.fromString(
+                  jsonEncode({'errno': 0, 'baidu_name': 'SVIP', 'vip_type': 2}),
+                  200,
+                );
+              }
+              if (u.contains('d.pcs.baidu.com/rest/2.0/pcs/file')) {
+                final targetPath = options.uri.queryParameters['path'] ?? '';
+                return ResponseBody.fromString(
+                  jsonEncode({
+                    'urls': [
+                      {
+                        'url':
+                            'https://bd-cdn.baidupcs.com/file?src=${Uri.encodeQueryComponent(targetPath)}',
+                      },
+                    ],
+                  }),
+                  200,
+                );
+              }
+              return ResponseBody.fromString(jsonEncode({'errno': 0}), 200);
+            });
+
+          final baiduEngine =
+              BaiduDriveEngine(httpClient: kineo_http.HttpClient(dio: baiduDio));
+
+          final streamA = await baiduEngine.resolveDirectStream(
+            surl: '1ShowASurlAAA',
+            passcode: '',
+            fsId: '100011',
+            fileName: '11.mkv',
+            cookie: 'BDUSS=iso_bduss; STOKEN=iso_stoken',
+            shareId: '111',
+            uk: '222',
+            seriesTitle: '11',
+            expectedSize: 1500000000,
+          );
+          final streamB = await baiduEngine.resolveDirectStream(
+            surl: '1ShowBSurlBBB',
+            passcode: '',
+            fsId: '200011',
+            fileName: '11.mkv',
+            cookie: 'BDUSS=iso_bduss; STOKEN=iso_stoken',
+            shareId: '333',
+            uk: '444',
+            seriesTitle: '11',
+            expectedSize: 2400000000,
+          );
+
+          expect(transferredCalls, hasLength(2));
+          expect(transferredCalls[0].fsId, '100011');
+          expect(transferredCalls[1].fsId, '200011');
+          expect(transferredCalls[0].destDir, isNot(transferredCalls[1].destDir));
+          expect(streamA.url, contains(dirShowA));
+          expect(streamB.url, contains(dirShowB));
+          expect(streamB.url, isNot(contains(dirShowA)));
+          expect(streamB.url, isNot(contains('%2FKineo_Temp%2F11%2F')));
+
+          // 3. Baidu shared fallback dir (`/Kineo_Temp`) when subdir creation fails:
+          //    existing stale `11.mkv` in `/Kineo_Temp` MUST be deleted & never reused!
+          final fallbackFiles = <Map<String, dynamic>>[
+            {
+              'fs_id': 777001,
+              'server_filename': '11.mkv',
+              'path': '/Kineo_Temp/11.mkv',
+              'size': 1500000000,
+              'isdir': 0,
+            },
+          ];
+          final deletedPaths = <String>[];
+          var fallbackTransfers = 0;
+
+          final fallbackDio = Dio()
+            ..httpClientAdapter = _MockDohAdapter((options) async {
+              final u = options.uri.toString();
+              if (u.contains('api/gettemplatevariable')) {
+                return ResponseBody.fromString(
+                  jsonEncode({
+                    'errno': 0,
+                    'result': {'bdstoken': 'tok_fb'},
+                  }),
+                  200,
+                );
+              }
+              if (u.contains('pan.baidu.com/api/list')) {
+                final dir = options.uri.queryParameters['dir'] ?? '';
+                if (dir == '/Kineo_Temp') {
+                  return ResponseBody.fromString(
+                    jsonEncode({'errno': 0, 'list': fallbackFiles}),
+                    200,
+                  );
+                }
+                return ResponseBody.fromString(jsonEncode({'errno': -9}), 200);
+              }
+              if (u.contains('pan.baidu.com/api/create')) {
+                return ResponseBody.fromString(jsonEncode({'errno': -7}), 200);
+              }
+              if (u.contains('pan.baidu.com/api/filemanager')) {
+                final rawList =
+                    ((options.data as Map?)?['filelist'] ?? '[]').toString();
+                final parsed = (jsonDecode(rawList) as List).cast<String>();
+                deletedPaths.addAll(parsed);
+                fallbackFiles.removeWhere((f) => parsed.contains(f['path']));
+                return ResponseBody.fromString(jsonEncode({'errno': 0}), 200);
+              }
+              if (u.contains('pan.baidu.com/share/transfer')) {
+                fallbackTransfers++;
+                fallbackFiles.insert(0, {
+                  'fs_id': 888002,
+                  'server_filename': '11.mkv',
+                  'path': '/Kineo_Temp/11.mkv',
+                  'size': 2400000000,
+                  'isdir': 0,
+                });
+                return ResponseBody.fromString(
+                  jsonEncode({
+                    'errno': 0,
+                    'extra': {
+                      'list': [
+                        {'from': '/11.mkv', 'to': '/Kineo_Temp/11.mkv'},
+                      ],
+                    },
+                  }),
+                  200,
+                );
+              }
+              if (u.contains('xpan/nas?method=uinfo')) {
+                return ResponseBody.fromString(
+                  jsonEncode({'errno': 0, 'baidu_name': 'SVIP', 'vip_type': 2}),
+                  200,
+                );
+              }
+              if (u.contains('d.pcs.baidu.com/rest/2.0/pcs/file')) {
+                // Force fallback to xpan/multimedia so URL reflects the transferred fs_id.
+                return ResponseBody.fromString(
+                  jsonEncode({'urls': []}),
+                  200,
+                );
+              }
+              if (u.contains('xpan/multimedia')) {
+                final fsids = options.uri.queryParameters['fsids'] ?? '';
+                return ResponseBody.fromString(
+                  jsonEncode({
+                    'errno': 0,
+                    'list': [
+                      {
+                        'fs_id': 888002,
+                        'dlink': 'https://d.pcs.baidu.com/file?fsids=$fsids',
+                      },
+                    ],
+                  }),
+                  200,
+                );
+              }
+              return ResponseBody.fromString(jsonEncode({'errno': 0}), 200);
+            });
+
+          final fallbackEngine = BaiduDriveEngine(
+            httpClient: kineo_http.HttpClient(dio: fallbackDio),
+          );
+          final fbStream = await fallbackEngine.resolveDirectStream(
+            surl: '1ShowBSurlBBB',
+            passcode: '',
+            fsId: '200011',
+            fileName: '11.mkv',
+            cookie: 'BDUSS=fb_bduss; STOKEN=fb_stoken',
+            shareId: '333',
+            uk: '444',
+            seriesTitle: '11',
+            expectedSize: 2400000000,
+          );
+          expect(deletedPaths, contains('/Kineo_Temp/11.mkv'));
+          expect(fallbackTransfers, 1);
+          expect(fbStream.url, contains('888002'));
+          expect(fbStream.url, isNot(contains('777001')));
+
+          // 4. Quark & UC: flat `/Kineo_Temp` already containing Show A's `11.mkv`
+          //    MUST NEVER hijack Show B's `11.mkv`; exact same `(pwdId, fid)` DOES
+          //    hit in-memory cache and auto-heals if deleted on cloud drive.
+          Future<void> verifyQuarkLikeIsolation({required bool isUc}) async {
+            final savedPairs = <String>[];
+            var saveSeq = 0;
+            final activeSavedFids = <String>{'stale_show_a_fid'};
+
+            final adapter = _MockDohAdapter((options) async {
+              final u = options.uri.toString();
+              if (u.contains('file/sort')) {
+                final pdir = options.uri.queryParameters['pdir_fid'] ?? '';
+                if (pdir == '0') {
+                  return ResponseBody.fromString(
+                    jsonEncode({
+                      'status': 200,
+                      'data': {
+                        'list': [
+                          {
+                            'fid': 'kineo_temp_fid',
+                            'file_name': 'Kineo_Temp',
+                            'dir': true,
+                          },
+                        ],
+                      },
+                    }),
+                    200,
+                  );
+                }
+                // `/Kineo_Temp` already has stale `11.mkv` from Show A!
+                return ResponseBody.fromString(
+                  jsonEncode({
+                    'status': 200,
+                    'data': {
+                      'list': [
+                        {
+                          'fid': 'stale_show_a_fid',
+                          'file_name': '11.mkv',
+                          'dir': false,
+                        },
+                      ],
+                    },
+                  }),
+                  200,
+                );
+              }
+              if (u.contains('share/sharepage/save')) {
+                final data = options.data is Map
+                    ? options.data as Map
+                    : jsonDecode(options.data.toString()) as Map;
+                final pwdId = (data['pwd_id'] ?? '').toString();
+                final fid = ((data['fid_list'] as List).first).toString();
+                savedPairs.add('$pwdId:$fid');
+                saveSeq++;
+                final newFid = 'saved_${pwdId}_${fid}_$saveSeq';
+                activeSavedFids.add(newFid);
+                return ResponseBody.fromString(
+                  jsonEncode({
+                    'status': 200,
+                    'data': {'task_id': 'task_$newFid'},
+                  }),
+                  200,
+                );
+              }
+              if (u.contains('clouddrive/task')) {
+                final taskId = options.uri.queryParameters['task_id'] ?? '';
+                final savedFid = taskId.replaceFirst('task_', '');
+                return ResponseBody.fromString(
+                  jsonEncode({
+                    'status': 200,
+                    'data': {
+                      'status': 2,
+                      'save_as': {
+                        'save_as_top_fids': [savedFid],
+                      },
+                    },
+                  }),
+                  200,
+                );
+              }
+              if (u.contains('file/download') || u.contains('file/v2/download')) {
+                final data = options.data is Map
+                    ? options.data as Map
+                    : jsonDecode(options.data.toString()) as Map;
+                final fid = ((data['fids'] as List).first).toString();
+                if (!activeSavedFids.contains(fid)) {
+                  return ResponseBody.fromString(
+                    jsonEncode({'status': 404, 'data': []}),
+                    200,
+                  );
+                }
+                return ResponseBody.fromString(
+                  jsonEncode({
+                    'status': 200,
+                    'data': [
+                      {'download_url': 'https://cdn.cloud.test/$fid.mkv'},
+                    ],
+                  }),
+                  200,
+                );
+              }
+              if (u.contains('file/v2/play')) {
+                return ResponseBody.fromString(
+                  jsonEncode({'status': 200, 'data': {'video_list': []}}),
+                  200,
+                );
+              }
+              return ResponseBody.fromString(jsonEncode({'status': 200}), 200);
+            });
+
+            final dio = Dio()..httpClientAdapter = adapter;
+            final http = kineo_http.HttpClient(dio: dio);
+
+            if (isUc) {
+              final uc = UcDriveEngine(httpClient: http);
+              final sA = await uc.resolveDirectStream(
+                pwdId: 'pwdShowA',
+                passcode: '',
+                fid: 'fidA11',
+                shareFidToken: 'tokA',
+                fileName: '11.mkv',
+                cookie: '__pus=user1; __puus=p1',
+                stoken: 'stA',
+              );
+              final sB = await uc.resolveDirectStream(
+                pwdId: 'pwdShowB',
+                passcode: '',
+                fid: 'fidB11',
+                shareFidToken: 'tokB',
+                fileName: '11.mkv',
+                cookie: '__pus=user1; __puus=p1',
+                stoken: 'stB',
+              );
+              // Re-playing Show B hits cache without saving again.
+              final sB2 = await uc.resolveDirectStream(
+                pwdId: 'pwdShowB',
+                passcode: '',
+                fid: 'fidB11',
+                shareFidToken: 'tokB',
+                fileName: '11.mkv',
+                cookie: '__pus=user1; __puus=p2',
+                stoken: 'stB',
+              );
+              expect(sA.url, contains('saved_pwdShowA_fidA11_1'));
+              expect(sB.url, contains('saved_pwdShowB_fidB11_2'));
+              expect(sB.url, isNot(contains('stale_show_a_fid')));
+              expect(sB2.url, sB.url);
+              expect(savedPairs, ['pwdShowA:fidA11', 'pwdShowB:fidB11']);
+
+              // Simulate cloud deletion of Show B's cached fid -> auto-heals!
+              activeSavedFids.remove('saved_pwdShowB_fidB11_2');
+              final sBHealed = await uc.resolveDirectStream(
+                pwdId: 'pwdShowB',
+                passcode: '',
+                fid: 'fidB11',
+                shareFidToken: 'tokB',
+                fileName: '11.mkv',
+                cookie: '__pus=user1; __puus=p2',
+                stoken: 'stB',
+              );
+              expect(sBHealed.url, contains('saved_pwdShowB_fidB11_3'));
+              expect(savedPairs, hasLength(3));
+            } else {
+              final quark = QuarkDriveEngine(httpClient: http);
+              final sA = await quark.resolveDirectStream(
+                pwdId: 'pwdShowA',
+                passcode: '',
+                fid: 'fidA11',
+                shareFidToken: 'tokA',
+                fileName: '11.mkv',
+                cookie: '__pus=user1; __puus=p1',
+                stoken: 'stA',
+              );
+              final sB = await quark.resolveDirectStream(
+                pwdId: 'pwdShowB',
+                passcode: '',
+                fid: 'fidB11',
+                shareFidToken: 'tokB',
+                fileName: '11.mkv',
+                cookie: '__pus=user1; __puus=p1',
+                stoken: 'stB',
+              );
+              final sB2 = await quark.resolveDirectStream(
+                pwdId: 'pwdShowB',
+                passcode: '',
+                fid: 'fidB11',
+                shareFidToken: 'tokB',
+                fileName: '11.mkv',
+                cookie: '__pus=user1; __puus=p2',
+                stoken: 'stB',
+              );
+              expect(sA.url, contains('saved_pwdShowA_fidA11_1'));
+              expect(sB.url, contains('saved_pwdShowB_fidB11_2'));
+              expect(sB.url, isNot(contains('stale_show_a_fid')));
+              expect(sB2.url, sB.url);
+              expect(savedPairs, ['pwdShowA:fidA11', 'pwdShowB:fidB11']);
+
+              // Simulate cloud deletion of Show B's cached fid -> auto-heals!
+              activeSavedFids.remove('saved_pwdShowB_fidB11_2');
+              final sBHealed = await quark.resolveDirectStream(
+                pwdId: 'pwdShowB',
+                passcode: '',
+                fid: 'fidB11',
+                shareFidToken: 'tokB',
+                fileName: '11.mkv',
+                cookie: '__pus=user1; __puus=p2',
+                stoken: 'stB',
+              );
+              expect(sBHealed.url, contains('saved_pwdShowB_fidB11_3'));
+              expect(savedPairs, hasLength(3));
+            }
+          }
+
+          await verifyQuarkLikeIsolation(isUc: false);
+          await verifyQuarkLikeIsolation(isUc: true);
+        },
+      );
     });
 
     group('PosterUrlSanitizer, Sibling Poster Backfill & Dead-Host Fast-Fail', () {
@@ -4744,6 +5349,7 @@ class _FakeSuggestHttpClient extends kineo_http.HttpClient {
     bool mobileUa = false,
     bool allowComments = false,
     Duration? receiveTimeout,
+    CancelToken? cancelToken,
   }) async {
     if (throwOnGet) {
       throw DioException(

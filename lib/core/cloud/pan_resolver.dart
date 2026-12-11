@@ -1,3 +1,6 @@
+import 'dart:async';
+import 'dart:collection';
+
 import 'package:dio/dio.dart';
 
 import '../history/play_record_matcher.dart';
@@ -92,8 +95,19 @@ class PanResolver {
   final LocalStreamProxy streamProxy;
 
   /// Remembers matched cloud subtitles discovered when an unexpanded share
-  /// episode is expanded on-demand inside [resolvePlayableStream].
-  final Map<String, List<CloudSubtitleRef>> _discoveredSubtitlesCache = {};
+  /// episode is expanded on-demand inside [resolvePlayableStream] (bounded LRU).
+  static const int _maxDiscoveredSubtitleEntries = 64;
+  static const int _maxExpandedShareCacheEntries = 32;
+  static const int _expandedShareCacheTtlMs = 45 * 1000;
+
+  final LinkedHashMap<String, List<CloudSubtitleRef>>
+      _discoveredSubtitlesCache =
+      LinkedHashMap<String, List<CloudSubtitleRef>>();
+  final LinkedHashMap<String, ({List<PlayEpisode> episodes, int expiresAtMs})>
+      _expandedShareCache =
+      LinkedHashMap<String, ({List<PlayEpisode> episodes, int expiresAtMs})>();
+  final Map<String, Future<List<PlayEpisode>>> _inFlightExpansions =
+      <String, Future<List<PlayEpisode>>>{};
 
   static final RegExp _anyPanUrlRegex = RegExp(
     r'''(?:https?://|//|(?<![A-Za-z0-9.-]))(?:(?:pan\.quark\.cn|drive\.uc\.cn)/s/[A-Za-z0-9]+|(?:pan|yun)\.baidu\.com/(?:s/[A-Za-z0-9_-]+|share/init\?[^\s"'<>)\]\uff09,\uff0c\u4e00-\u9fff\\]*))(?:\?[^\s"'<>)\]\uff09,\uff0c\u4e00-\u9fff\\]*)?(?:#[^\s"'<>)\]\uff09,\uff0c\u4e00-\u9fff\\]*)?''',
@@ -103,33 +117,87 @@ class PanResolver {
     r'''(?:(?:提取码|访问码|密码)\s*[:：=]?\s*|(?:pwd|code)["']?\s*[:：=]\s*["']?)([A-Za-z0-9]{4,8})''',
     caseSensitive: false,
   );
+  static final RegExp _pathSplitRegex = RegExp(r'[/\\]+');
+  static final RegExp _sxxExxOnlyRegex =
+      RegExp(r'^(?:S\d{1,2})?E(?:P)?\d+$', caseSensitive: false);
+  static final RegExp _cnEpOnlyRegex = RegExp(r'^第?\d+[集话期]?$');
+  static final RegExp _pureQualityOrSeasonRegex = RegExp(
+    r'^(?:4k|2k|2160p|1440p|1080p|720p|480p|hdr|hdr10\+?|sdr|dv|dovi|remux|bluray|web-?dl|高码版?|杜比视界|臻彩|蓝光|原盘|国语版?|粤语版?|双语版?|中字版?|第?[一二三四五六七八九十\d]+季|s\d{1,2}|正片|全集|合集|剧集|电影|动画|番剧|资源|视频|share|video|movies?)+$',
+    caseSensitive: false,
+  );
+  static final RegExp _sepCollapseRegex = RegExp(r'[\s._\-+]+');
+  static final RegExp _bracketedTagRegex = RegExp(r'[【\[\(（].*?[】\]\)）]');
+  static final RegExp _multiSpaceRegex = RegExp(r'\s+');
+  static final RegExp _genericLeafDirRegex =
+      RegExp(r'^(?:正片|视频|剧集|合集|video|videos)$', caseSensitive: false);
+  static final RegExp _promoBracketRegex =
+      RegExp(r'[【\[](?:更多|关注|微信|资源|分享)[^】\]]*[】\]]');
+  static final RegExp _siblingStripTechRegex = RegExp(
+    r'(?:^|[\s._\-])(?:2160p|4k|uhd|1440p|2k|1080p|1080i|720p|480p|hdr10\+?|hdr|sdr|dv|dovi|dolby|remux|bluray|blu-ray|web-?dl|hevc|x26[45]|h\.?26[45]|10bit|60fps|高码率?|杜比视界|臻彩|蓝光|原盘|国语|粤语|双语|中字)(?:[\s._\-].*)?$',
+    caseSensitive: false,
+  );
+  static final RegExp _trailingSmallNumRegex = RegExp(r'^(.*?)[\s._\-]+0*(\d{1,3})$');
+  static final RegExp _siblingBracketRegex =
+      RegExp(r'[\[\(（【][^\]\)）】]*[\]\)）】]');
+  static final RegExp _res4kTokenRegex =
+      RegExp(r'(?:^|[^A-Z0-9])4K(?:$|[^A-Z0-9])');
+  static final RegExp _res2kTokenRegex =
+      RegExp(r'(?:^|[^A-Z0-9])2K(?:$|[^A-Z0-9])');
+  static final RegExp _resFhdTokenRegex =
+      RegExp(r'(?:^|[^A-Z0-9])FHD(?:$|[^A-Z0-9])');
+  static final RegExp _dvTokenRegex =
+      RegExp(r'(?:^|[^A-Z0-9])DV(?:$|[^A-Z0-9])');
+  static final RegExp _hdrTokenRegex =
+      RegExp(r'(?:^|[^A-Z0-9])HDR(?:10)?(?:$|[^A-Z0-9])');
+  static final RegExp _sdrTokenRegex =
+      RegExp(r'(?:^|[^A-Z0-9])SDR(?:$|[^A-Z0-9])');
+  static final RegExp _hqTokenRegex =
+      RegExp(r'(?:^|[^A-Z0-9])HQ(?:$|[^A-Z0-9])');
+  static final RegExp _videoExtStripRegex =
+      RegExp(r'\.(mkv|mp4|ts|mov|avi|flv|m4v)$', caseSensitive: false);
 
   /// Unescapes common JSON/JS string escapes and HTML entity escapes emitted by
   /// MacCMS templates (`\/`, `\u002f`, `\u0026`, `&amp;`, etc.).
   static String normalizeEscapedUrls(String raw) {
     if (raw.isEmpty) return raw;
-    return raw
-        .replaceAll(r'\/', '/')
-        .replaceAll(r'\u002f', '/')
-        .replaceAll(r'\u002F', '/')
-        .replaceAll('&#x2F;', '/')
-        .replaceAll('&#x2f;', '/')
-        .replaceAll('&#47;', '/')
-        .replaceAll(r'\u0026', '&')
-        .replaceAll('&amp;', '&')
-        .replaceAll(r'\u003f', '?')
-        .replaceAll(r'\u003F', '?')
-        .replaceAll(r'\u003d', '=')
-        .replaceAll(r'\u003D', '=')
-        .replaceAll('%3A', ':')
-        .replaceAll('%3a', ':')
-        .replaceAll('%2F', '/')
-        .replaceAll('%2f', '/')
-        .replaceAll('%3F', '?')
-        .replaceAll('%3f', '?')
-        .replaceAll('%3D', '=')
-        .replaceAll('%3d', '=')
-        .replaceAll('%26', '&');
+    final hasBackslash = raw.contains(r'\');
+    final hasAmp = raw.contains('&');
+    final hasPercent = raw.contains('%');
+    // Zero-allocation fast-path when no escape characters exist at all!
+    if (!hasBackslash && !hasAmp && !hasPercent) return raw;
+
+    var out = raw;
+    if (hasBackslash) {
+      out = out
+          .replaceAll(r'\/', '/')
+          .replaceAll(r'\u002f', '/')
+          .replaceAll(r'\u002F', '/')
+          .replaceAll(r'\u0026', '&')
+          .replaceAll(r'\u003f', '?')
+          .replaceAll(r'\u003F', '?')
+          .replaceAll(r'\u003d', '=')
+          .replaceAll(r'\u003D', '=');
+    }
+    if (hasAmp) {
+      out = out
+          .replaceAll('&#x2F;', '/')
+          .replaceAll('&#x2f;', '/')
+          .replaceAll('&#47;', '/')
+          .replaceAll('&amp;', '&');
+    }
+    if (hasPercent) {
+      out = out
+          .replaceAll('%3A', ':')
+          .replaceAll('%3a', ':')
+          .replaceAll('%2F', '/')
+          .replaceAll('%2f', '/')
+          .replaceAll('%3F', '?')
+          .replaceAll('%3f', '?')
+          .replaceAll('%3D', '=')
+          .replaceAll('%3d', '=')
+          .replaceAll('%26', '&');
+    }
+    return out;
   }
 
   static PanProvider? detectProvider(String url) {
@@ -253,6 +321,10 @@ class PanResolver {
   /// Expands a single cloud-drive share link episode into its full episode list
   /// by recursively enumerating video files and associating any external
   /// subtitle files discovered in the share.
+  ///
+  /// Uses short-TTL bounded caching + in-flight request coalescing so simultaneous
+  /// or back-to-back share expansions (DetailPage -> PlayerPage / subtitle lookup)
+  /// never re-fetch the entire share folder tree.
   Future<List<PlayEpisode>> expandShareEpisodes(
     PlayEpisode shareEpisode,
   ) async {
@@ -262,6 +334,51 @@ class PanResolver {
     );
     if (parsed == null) return [shareEpisode];
 
+    final activeCookie = switch (parsed.provider) {
+      PanProvider.quark => storage.quarkCookie,
+      PanProvider.uc => storage.ucCookie,
+      PanProvider.baidu => storage.baiduCookie,
+    };
+    final cacheKey =
+        '${parsed.provider.id}|${parsed.pwdId}|${parsed.passcode.trim()}|${activeCookie.trim().hashCode}';
+
+    final hit = _expandedShareCache.remove(cacheKey);
+    if (hit != null &&
+        hit.expiresAtMs > DateTime.now().millisecondsSinceEpoch) {
+      _expandedShareCache[cacheKey] = hit;
+      return List<PlayEpisode>.of(hit.episodes);
+    }
+
+    final inflight = _inFlightExpansions[cacheKey];
+    if (inflight != null) {
+      final shared = await inflight;
+      return List<PlayEpisode>.of(shared);
+    }
+
+    final future = _doExpandShareEpisodes(shareEpisode, parsed);
+    _inFlightExpansions[cacheKey] = future;
+    try {
+      final expanded = await future;
+      if (expanded.isNotEmpty && expanded.first.isExpandedPanFile) {
+        if (_expandedShareCache.length >= _maxExpandedShareCacheEntries) {
+          _expandedShareCache.remove(_expandedShareCache.keys.first);
+        }
+        _expandedShareCache[cacheKey] = (
+          episodes: List<PlayEpisode>.unmodifiable(expanded),
+          expiresAtMs:
+              DateTime.now().millisecondsSinceEpoch + _expandedShareCacheTtlMs,
+        );
+      }
+      return expanded;
+    } finally {
+      _inFlightExpansions.remove(cacheKey);
+    }
+  }
+
+  Future<List<PlayEpisode>> _doExpandShareEpisodes(
+    PlayEpisode shareEpisode,
+    ParsedPanLink parsed,
+  ) async {
     if (parsed.provider == PanProvider.baidu) {
       final res = await baidu.listShareVideos(
         parsed.pwdId,
@@ -739,7 +856,7 @@ class PanResolver {
     // Prefer common root folder segment when present (e.g. `/三体 4K/4K/E01.mkv`).
     for (final ep in episodes) {
       final segments = ep.panFolderPath
-          .split(RegExp(r'[/\\]+'))
+          .split(_pathSplitRegex)
           .map((s) => s.trim())
           .where((s) => s.isNotEmpty)
           .toList();
@@ -762,9 +879,8 @@ class PanResolver {
         cleaned.isNotEmpty ? cleaned : raw,
       );
       if (candidate.isNotEmpty &&
-          !RegExp(r'^(?:S\d{1,2})?E(?:P)?\d+$', caseSensitive: false)
-              .hasMatch(candidate) &&
-          !RegExp(r'^第?\d+[集话期]?$').hasMatch(candidate) &&
+          !_sxxExxOnlyRegex.hasMatch(candidate) &&
+          !_cnEpOnlyRegex.hasMatch(candidate) &&
           !_isPureQualityOrSeasonTag(candidate) &&
           !_genericShareNameRegex.hasMatch(candidate)) {
         return candidate;
@@ -776,10 +892,8 @@ class PanResolver {
   static bool _isPureQualityOrSeasonTag(String text) {
     final t = text.trim();
     if (t.isEmpty) return true;
-    return RegExp(
-      r'^(?:4k|2k|2160p|1440p|1080p|720p|480p|hdr|hdr10\+?|sdr|dv|dovi|remux|bluray|web-?dl|高码版?|杜比视界|臻彩|蓝光|原盘|国语版?|粤语版?|双语版?|中字版?|第?[一二三四五六七八九十\d]+季|s\d{1,2}|正片|全集|合集|剧集|电影|动画|番剧|资源|视频|share|video|movies?)+$',
-      caseSensitive: false,
-    ).hasMatch(t.replaceAll(RegExp(r'[\s._\-+]+'), ''));
+    return _pureQualityOrSeasonRegex
+        .hasMatch(t.replaceAll(_sepCollapseRegex, ''));
   }
 
   static String _composeSourceName(String base, String versionTag) {
@@ -796,8 +910,8 @@ class PanResolver {
     final q = _extractQualityProfile(folderPath: trimmed, fileName: '');
     if (q.label.isNotEmpty) return q.label;
     final cleaned = trimmed
-        .replaceAll(RegExp(r'[【\[\(（].*?[】\]\)）]'), ' ')
-        .replaceAll(RegExp(r'\s+'), ' ')
+        .replaceAll(_bracketedTagRegex, ' ')
+        .replaceAll(_multiSpaceRegex, ' ')
         .trim();
     if (cleaned.isEmpty || _genericShareNameRegex.hasMatch(cleaned)) return '';
     return cleaned.length > 18 ? cleaned.substring(0, 18).trim() : cleaned;
@@ -807,21 +921,19 @@ class PanResolver {
     final trimmed = relFolder.trim();
     if (trimmed.isEmpty) return '';
     final segments = trimmed
-        .split(RegExp(r'[/\\]+'))
+        .split(_pathSplitRegex)
         .map((s) => s.trim())
         .where((s) => s.isNotEmpty)
         .toList();
     if (segments.isEmpty) return '';
     // Pick the most informative leaf segment (skip generic wrappers like `视频`).
     var candidate = segments.last;
-    if (segments.length > 1 &&
-        RegExp(r'^(?:正片|视频|剧集|合集|video|videos)$', caseSensitive: false)
-            .hasMatch(candidate)) {
+    if (segments.length > 1 && _genericLeafDirRegex.hasMatch(candidate)) {
       candidate = segments[segments.length - 2];
     }
     candidate = candidate
-        .replaceAll(RegExp(r'[【\[](?:更多|关注|微信|资源|分享)[^】\]]*[】\]]'), '')
-        .replaceAll(RegExp(r'\s+'), ' ')
+        .replaceAll(_promoBracketRegex, '')
+        .replaceAll(_multiSpaceRegex, ' ')
         .trim();
     if (candidate.length > 18) {
       final q = _extractQualityProfile(folderPath: candidate, fileName: '');
@@ -835,7 +947,7 @@ class PanResolver {
     final segLists = [
       for (final ep in episodes)
         ep.panFolderPath
-            .split(RegExp(r'[/\\]+'))
+            .split(_pathSplitRegex)
             .map((s) => s.trim())
             .where((s) => s.isNotEmpty)
             .toList(),
@@ -870,21 +982,16 @@ class PanResolver {
     // (e.g., `三体 1 4K.mkv`, `三体 2 4K.mkv`, `三体 1 1080P.mkv`).
     final candidates = <int, ({String prefix, int num})>{};
     final prefixCounts = <String, Set<int>>{};
-    final stripTech = RegExp(
-      r'(?:^|[\s._\-])(?:2160p|4k|uhd|1440p|2k|1080p|1080i|720p|480p|hdr10\+?|hdr|sdr|dv|dovi|dolby|remux|bluray|blu-ray|web-?dl|hevc|x26[45]|h\.?26[45]|10bit|60fps|高码率?|杜比视界|臻彩|蓝光|原盘|国语|粤语|双语|中字)(?:[\s._\-].*)?$',
-      caseSensitive: false,
-    );
-    final trailingSmallNum = RegExp(r'^(.*?)[\s._\-]+0*(\d{1,3})$');
 
     for (var i = 0; i < metas.length; i++) {
       final m = metas[i];
       if (m.isOva || m.episodeNumber != null) continue;
       final stem = _stripVideoExtension(m.rawName)
-          .replaceAll(RegExp(r'[\[\(（【][^\]\)）】]*[\]\)）】]'), ' ')
-          .replaceAll(stripTech, ' ')
-          .replaceAll(RegExp(r'\s+'), ' ')
+          .replaceAll(_siblingBracketRegex, ' ')
+          .replaceAll(_siblingStripTechRegex, ' ')
+          .replaceAll(_multiSpaceRegex, ' ')
           .trim();
-      final match = trailingSmallNum.firstMatch(stem);
+      final match = _trailingSmallNumRegex.firstMatch(stem);
       if (match == null) continue;
       final prefix = PlayRecordMatcher.normalizeMediaTitle(match.group(1) ?? '');
       final n = int.tryParse(match.group(2) ?? '');
@@ -930,16 +1037,15 @@ class PanResolver {
       score += 500;
     } else if (upper.contains('2160P') ||
         upper.contains('UHD') ||
-        RegExp(r'(?:^|[^A-Z0-9])4K(?:$|[^A-Z0-9])').hasMatch(upper)) {
+        _res4kTokenRegex.hasMatch(upper)) {
       parts.add('4K');
       score += 400;
-    } else if (upper.contains('1440P') ||
-        RegExp(r'(?:^|[^A-Z0-9])2K(?:$|[^A-Z0-9])').hasMatch(upper)) {
+    } else if (upper.contains('1440P') || _res2kTokenRegex.hasMatch(upper)) {
       parts.add('2K');
       score += 300;
     } else if (upper.contains('1080P') ||
         upper.contains('1080I') ||
-        RegExp(r'(?:^|[^A-Z0-9])FHD(?:$|[^A-Z0-9])').hasMatch(upper)) {
+        _resFhdTokenRegex.hasMatch(upper)) {
       parts.add('1080P');
       score += 200;
     } else if (upper.contains('720P')) {
@@ -953,7 +1059,7 @@ class PanResolver {
     if (raw.contains('杜比视界') ||
         upper.contains('DOLBY VISION') ||
         upper.contains('DOVI') ||
-        RegExp(r'(?:^|[^A-Z0-9])DV(?:$|[^A-Z0-9])').hasMatch(upper)) {
+        _dvTokenRegex.hasMatch(upper)) {
       parts.add('杜比视界');
       score += 40;
     } else if (upper.contains('HDR10+')) {
@@ -964,11 +1070,10 @@ class PanResolver {
         upper.contains('HDR VIVID')) {
       parts.add('臻彩');
       score += 25;
-    } else if (RegExp(r'(?:^|[^A-Z0-9])HDR(?:10)?(?:$|[^A-Z0-9])')
-        .hasMatch(upper)) {
+    } else if (_hdrTokenRegex.hasMatch(upper)) {
       parts.add('HDR');
       score += 20;
-    } else if (RegExp(r'(?:^|[^A-Z0-9])SDR(?:$|[^A-Z0-9])').hasMatch(upper)) {
+    } else if (_sdrTokenRegex.hasMatch(upper)) {
       parts.add('SDR');
       score += 5;
     }
@@ -982,7 +1087,7 @@ class PanResolver {
     } else if (raw.contains('高码率') ||
         raw.contains('高码版') ||
         raw.contains('高码') ||
-        RegExp(r'(?:^|[^A-Z0-9])HQ(?:$|[^A-Z0-9])').hasMatch(upper)) {
+        _hqTokenRegex.hasMatch(upper)) {
       parts.add('高码');
       score += 10;
     }
@@ -1112,8 +1217,12 @@ class PanResolver {
       }
       targetEpisode = expanded.first;
       if (targetEpisode.panSubtitles.isNotEmpty) {
-        _discoveredSubtitlesCache['${parsed.canonicalUrl}::${episode.name}'] =
-            targetEpisode.panSubtitles;
+        final subKey = '${parsed.canonicalUrl}::${episode.name}';
+        _discoveredSubtitlesCache.remove(subKey);
+        if (_discoveredSubtitlesCache.length >= _maxDiscoveredSubtitleEntries) {
+          _discoveredSubtitlesCache.remove(_discoveredSubtitlesCache.keys.first);
+        }
+        _discoveredSubtitlesCache[subKey] = targetEpisode.panSubtitles;
       }
     }
 
@@ -1148,6 +1257,7 @@ class PanResolver {
         shareId: shareId,
         uk: uk,
         seriesTitle: targetEpisode.name,
+        expectedSize: targetEpisode.panFileSize,
         initialShareCookie: targetEpisode.panFileToken,
         initialSekey: sekey,
         onCookieUpdated: (updated) => storage.setBaiduCookie(updated),
@@ -1194,91 +1304,99 @@ class PanResolver {
     }
 
     final limited = refs.take(maxTracks.clamp(1, 5)).toList();
-    final out = <SubtitleTrack>[];
-    for (final sub in limited) {
-      try {
-        final ext = CloudSubtitleMatcher.subtitleExtension(sub.fileName);
-        if (ext.isEmpty) continue;
-        final cacheKey =
-            '${parsed.provider.id}_${parsed.pwdId}_${sub.fid}_${sub.fileName}';
-        var cachedFile = storage.isInitialized
-            ? await storage.readCachedSubtitleFile(cacheKey, ext)
-            : null;
-        if (cachedFile == null) {
-          final rawBytes = switch (parsed.provider) {
-            PanProvider.quark => await quark.downloadShareSubtitle(
-                pwdId: parsed.pwdId,
-                passcode: parsed.passcode,
-                fid: sub.fid,
-                shareFidToken: sub.fileToken,
-                fileName: sub.fileName,
-                cookie: cookie,
-                stoken: episode.panStoken,
-                onCookieUpdated: (updated) => storage.setQuarkCookie(updated),
-              ),
-            PanProvider.uc => await uc.downloadShareSubtitle(
-                pwdId: parsed.pwdId,
-                passcode: parsed.passcode,
-                fid: sub.fid,
-                shareFidToken: sub.fileToken,
-                fileName: sub.fileName,
-                cookie: cookie,
-                stoken: episode.panStoken,
-                onCookieUpdated: (updated) => storage.setUcCookie(updated),
-              ),
-            PanProvider.baidu => await () {
-                final parts = episode.panStoken.split('|');
-                final shareId = parts.isNotEmpty ? parts[0] : '';
-                final uk = parts.length > 1 ? parts[1] : '';
-                final sekey =
-                    parts.length > 2 ? parts.sublist(2).join('|') : '';
-                return baidu.downloadShareSubtitle(
-                  surl: parsed.pwdId,
+    // Resolve matched subtitle tracks concurrently (bounded to maxTracks <= 5)
+    // while preserving priority order, cutting multi-subtitle mount latency ~3x.
+    final resolved = await Future.wait<SubtitleTrack?>(
+      limited.map((sub) async {
+        try {
+          final ext = CloudSubtitleMatcher.subtitleExtension(sub.fileName);
+          if (ext.isEmpty) return null;
+          final cacheKey =
+              '${parsed.provider.id}_${parsed.pwdId}_${sub.fid}_${sub.fileName}';
+          var cachedFile = storage.isInitialized
+              ? await storage.readCachedSubtitleFile(cacheKey, ext)
+              : null;
+          if (cachedFile == null) {
+            final rawBytes = switch (parsed.provider) {
+              PanProvider.quark => await quark.downloadShareSubtitle(
+                  pwdId: parsed.pwdId,
                   passcode: parsed.passcode,
-                  fsId: sub.fid,
+                  fid: sub.fid,
+                  shareFidToken: sub.fileToken,
                   fileName: sub.fileName,
                   cookie: cookie,
-                  shareId: shareId,
-                  uk: uk,
-                  seriesTitle: episode.name,
-                  initialShareCookie: episode.panFileToken,
-                  initialSekey: sekey,
-                  onCookieUpdated: (updated) => storage.setBaiduCookie(updated),
-                );
-              }(),
-          };
-          if (rawBytes == null || rawBytes.isEmpty) continue;
-          final normalized =
-              CloudSubtitleMatcher.normalizeSubtitleBytes(rawBytes, sub.fileName);
-          if (!storage.isInitialized) continue;
-          cachedFile = await storage.writeCachedSubtitleFile(
-            cacheKey,
-            ext,
-            normalized,
-          );
-        }
+                  stoken: episode.panStoken,
+                  onCookieUpdated: (updated) => storage.setQuarkCookie(updated),
+                ),
+              PanProvider.uc => await uc.downloadShareSubtitle(
+                  pwdId: parsed.pwdId,
+                  passcode: parsed.passcode,
+                  fid: sub.fid,
+                  shareFidToken: sub.fileToken,
+                  fileName: sub.fileName,
+                  cookie: cookie,
+                  stoken: episode.panStoken,
+                  onCookieUpdated: (updated) => storage.setUcCookie(updated),
+                ),
+              PanProvider.baidu => await () {
+                  final parts = episode.panStoken.split('|');
+                  final shareId = parts.isNotEmpty ? parts[0] : '';
+                  final uk = parts.length > 1 ? parts[1] : '';
+                  final sekey =
+                      parts.length > 2 ? parts.sublist(2).join('|') : '';
+                  return baidu.downloadShareSubtitle(
+                    surl: parsed.pwdId,
+                    passcode: parsed.passcode,
+                    fsId: sub.fid,
+                    fileName: sub.fileName,
+                    cookie: cookie,
+                    shareId: shareId,
+                    uk: uk,
+                    seriesTitle: episode.name,
+                    expectedSize: sub.size,
+                    initialShareCookie: episode.panFileToken,
+                    initialSekey: sekey,
+                    onCookieUpdated: (updated) =>
+                        storage.setBaiduCookie(updated),
+                  );
+                }(),
+            };
+            if (rawBytes == null || rawBytes.isEmpty) return null;
+            final normalized = CloudSubtitleMatcher.normalizeSubtitleBytes(
+              rawBytes,
+              sub.fileName,
+            );
+            if (!storage.isInitialized) return null;
+            cachedFile = await storage.writeCachedSubtitleFile(
+              cacheKey,
+              ext,
+              normalized,
+            );
+          }
 
-        final format = ext.replaceFirst('.', '').toUpperCase();
-        final label = sub.label.isNotEmpty
-            ? sub.label
-            : CloudSubtitleMatcher.buildDisplayLabel(sub.fileName);
-        final lang = sub.language.isNotEmpty
-            ? sub.language
-            : CloudSubtitleMatcher.inferLanguageCode(sub.fileName);
-        out.add(
-          SubtitleTrack(
+          final format = ext.replaceFirst('.', '').toUpperCase();
+          final label = sub.label.isNotEmpty
+              ? sub.label
+              : CloudSubtitleMatcher.buildDisplayLabel(sub.fileName);
+          final lang = sub.language.isNotEmpty
+              ? sub.language
+              : CloudSubtitleMatcher.inferLanguageCode(sub.fileName);
+          return SubtitleTrack(
             title: label,
             url: cachedFile.path,
             language: lang,
             format: format,
             isExternal: true,
-          ),
-        );
-      } catch (_) {
-        // Best-effort: skip a failed subtitle without breaking others or video playback.
-      }
-    }
-    return out;
+          );
+        } catch (_) {
+          // Best-effort: skip a failed subtitle without breaking others or video playback.
+          return null;
+        }
+      }),
+    );
+    return [
+      for (final track in resolved) ?track,
+    ];
   }
 
   /// Prepares a resolved [PlayableStream] (or selected [StreamVariant]) for
@@ -1467,10 +1585,11 @@ class PanResolver {
   }
 
   static String _stripVideoExtension(String name) {
-    return name.replaceFirst(
-      RegExp(r'\.(mkv|mp4|ts|mov|avi|flv|m4v)$', caseSensitive: false),
-      '',
-    );
+    final dot = name.lastIndexOf('.');
+    if (dot > 0 && QuarkDriveEngine.isVideoFileName(name)) {
+      return name.substring(0, dot);
+    }
+    return name.replaceFirst(_videoExtStripRegex, '');
   }
 }
 

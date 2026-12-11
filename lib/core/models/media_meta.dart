@@ -30,6 +30,7 @@ class MediaMeta {
   static const Duration hitTtl = Duration(days: 30);
   static const Duration missTtl = Duration(days: 3);
   static const Duration tempFailureTtl = Duration(minutes: 10);
+  static final RegExp _genreSplitRegex = RegExp(r'[,/·]');
 
   final String cleanTitle;
   final String doubanId;
@@ -156,7 +157,7 @@ class MediaMeta {
         if (s.isNotEmpty) genres.add(s);
       }
     } else if (rawGenres is String && rawGenres.trim().isNotEmpty) {
-      for (final part in rawGenres.split(RegExp(r'[,/·]'))) {
+      for (final part in rawGenres.split(_genreSplitRegex)) {
         final s = part.trim();
         if (s.isNotEmpty) genres.add(s);
       }

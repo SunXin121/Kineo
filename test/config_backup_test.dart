@@ -209,9 +209,9 @@ Future<void> _seedRichConfig(StorageService storage, SourceManager manager) asyn
   await storage.saveDanmakuSettings(
     const DanmakuSettings(
       enabled: true,
-      sourceType: 'custom',
-      apiBase: 'https://dm.example.com',
-      apiToken: 'custom-dm-token',
+      sourceOrder: ['douban', '360', 'bilibili', 'dandan'],
+      bilibiliCookie: 'SESSDATA=custom-dm-token',
+      enableThirdPartyFallback: false,
       maxCount: 10000,
       traditionalToSimplified: true,
       opacity: 0.72,
@@ -363,9 +363,9 @@ void main() {
       expect(sanitizedLegacyPs.enabledCloudTypes, ['quark', 'uc']);
 
       final dm = envB.storage.getDanmakuSettings();
-      expect(dm.sourceType, 'custom');
-      expect(dm.apiBase, 'https://dm.example.com');
-      expect(dm.apiToken, 'custom-dm-token');
+      expect(dm.sourceOrder, ['douban', '360', 'bilibili', 'dandan']);
+      expect(dm.bilibiliCookie, 'SESSDATA=custom-dm-token');
+      expect(dm.enableThirdPartyFallback, isFalse);
       expect(dm.maxCount, 10000);
       expect(dm.traditionalToSimplified, isTrue);
       expect(dm.opacity, closeTo(0.72, 0.001));
@@ -417,8 +417,11 @@ void main() {
       expect(ps['password'], '');
 
       final dm = cfg['danmaku'] as Map<String, dynamic>;
-      expect(dm['apiBase'], 'https://dm.example.com');
-      expect(dm['apiToken'], '');
+      expect(dm['sourceOrder'], ['douban', '360', 'bilibili', 'dandan']);
+      expect(dm['bilibiliCookie'], '');
+      expect(dm['doubanCookie'], '');
+      expect(dm['dandanplayAccount'], '');
+      expect(dm['dandanplayPassword'], '');
 
       expect(jsonStr, isNot(contains('quark_secret_123')));
       expect(jsonStr, isNot(contains('bd_secret_789')));
@@ -743,8 +746,11 @@ void main() {
         );
         await tester.pumpAndSettle();
 
-        // Renamed section; no TV Quick Actions, no export toggles, no clipboard buttons
+        // Streamlined Settings: no Appearance & Theme, no TV Quick Actions,
+        // no phone QR push, no PanSou cloud-scope selector, backup at bottom
         expect(find.text('TV / 快捷操作'), findsNothing);
+        expect(find.text('外观与主题'), findsNothing);
+        expect(find.text('手机扫码推送（TV 推荐）'), findsNothing);
         expect(find.text('配置备份与恢复'), findsOneWidget);
         expect(find.text('一键导入导出配置'), findsNothing);
         expect(find.text('一键复制配置'), findsNothing);
@@ -758,20 +764,11 @@ void main() {
           findsNothing,
         );
 
-        // Cloud drive selector only contains Quark, UC, Baidu
-        expect(
-          find.byKey(const ValueKey('settings_pansou_cloud_quark')),
-          findsOneWidget,
-        );
-        expect(
-          find.byKey(const ValueKey('settings_pansou_cloud_uc')),
-          findsOneWidget,
-        );
-        expect(
-          find.byKey(const ValueKey('settings_pansou_cloud_baidu')),
-          findsOneWidget,
-        );
-        for (final removed in const [
+        // Cloud drive scope selector removed from Settings (moved to cloud search UI)
+        for (final code in const [
+          'quark',
+          'uc',
+          'baidu',
           'tianyi',
           '123',
           'mobile',
@@ -780,16 +777,21 @@ void main() {
           'xunlei',
         ]) {
           expect(
-            find.byKey(ValueKey('settings_pansou_cloud_$removed')),
+            find.byKey(ValueKey('settings_pansou_cloud_$code')),
             findsNothing,
           );
         }
-        expect(find.text('天翼云盘'), findsNothing);
-        expect(find.text('123云盘'), findsNothing);
-        expect(find.text('移动云盘'), findsNothing);
-        expect(find.text('115网盘'), findsNothing);
-        expect(find.text('阿里云盘'), findsNothing);
-        expect(find.text('迅雷云盘'), findsNothing);
+
+        // All 3 cloud cards unify actions to (扫码登录, 粘贴, 清理)
+        expect(find.text('扫码登录'), findsNWidgets(3));
+        expect(find.text('粘贴'), findsNWidgets(3));
+        expect(find.text('清理'), findsNWidgets(3));
+
+        // 配置备份与恢复 is placed at the bottom (below 播放器与关于)
+        expect(
+          tester.getTopLeft(find.text('配置备份与恢复')).dy,
+          greaterThan(tester.getTopLeft(find.text('播放器与关于')).dy),
+        );
 
         // Export full config via native save picker
         final exportFileBtn =
@@ -826,9 +828,32 @@ void main() {
         );
         await tester.pumpAndSettle();
 
+        // Verify 3-button bars fit cleanly on a SINGLE ROW on 390px mobile!
+        final pasteJsonRect =
+            tester.getRect(find.byKey(const ValueKey('settings_paste_json_btn')));
+        final addSiteRect =
+            tester.getRect(find.byKey(const ValueKey('settings_add_site_btn')));
+        final addLiveRect =
+            tester.getRect(find.byKey(const ValueKey('settings_add_live_btn')));
+        expect((pasteJsonRect.top - addSiteRect.top).abs(), lessThan(2.0));
+        expect((addSiteRect.top - addLiveRect.top).abs(), lessThan(2.0));
+        expect(addLiveRect.right, lessThanOrEqualTo(390.0));
+
+        final exportBtnMob =
+            find.byKey(const ValueKey('settings_config_export_file_btn'));
         final importFileBtn =
             find.byKey(const ValueKey('settings_config_import_file_btn'));
+        final lanSyncBtnMob =
+            find.byKey(const ValueKey('settings_config_lan_sync_btn'));
         await tester.ensureVisible(importFileBtn);
+        await tester.pumpAndSettle();
+        final expRect = tester.getRect(exportBtnMob);
+        final impRect = tester.getRect(importFileBtn);
+        final lanRect = tester.getRect(lanSyncBtnMob);
+        expect((expRect.top - impRect.top).abs(), lessThan(2.0));
+        expect((impRect.top - lanRect.top).abs(), lessThan(2.0));
+        expect(lanRect.right, lessThanOrEqualTo(390.0));
+
         await tester.tap(importFileBtn);
         await _settleIo(tester);
 

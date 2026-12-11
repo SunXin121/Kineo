@@ -14,6 +14,13 @@ class SubscriptionLoader {
 
   final HttpClient _http;
 
+  static final RegExp _htmlTitleRegex = RegExp(
+    r'<title[^>]*>([^<]+)</title>',
+    caseSensitive: false,
+  );
+  static final RegExp _siteKeyCleanRegex = RegExp(r'[^a-z0-9\u4e00-\u9fff]+');
+  static final RegExp _siteKeyTrimUnderscoreRegex = RegExp(r'^_+|_+$');
+
   Future<SubscriptionImportResult> loadFromUrl(
     String rawUrl, {
     int depth = 0,
@@ -67,12 +74,11 @@ class SubscriptionLoader {
     }
 
     // If the URL returned an HTML website, treat it as a Pan HTML directory site.
-    if (trimmed.toLowerCase().startsWith('<!doctype html') ||
-        trimmed.toLowerCase().startsWith('<html')) {
-      final titleMatch = RegExp(
-        r'<title[^>]*>([^<]+)</title>',
-        caseSensitive: false,
-      ).firstMatch(rawText);
+    final lowerHead =
+        (trimmed.length > 24 ? trimmed.substring(0, 24) : trimmed).toLowerCase();
+    if (lowerHead.startsWith('<!doctype html') ||
+        lowerHead.startsWith('<html')) {
+      final titleMatch = _htmlTitleRegex.firstMatch(rawText);
       final rawTitle = titleMatch?.group(1)?.trim() ?? uri.host;
       final cleanName = TitleCleaner.cleanSiteName(rawTitle);
       final origin = '${uri.scheme}://${uri.authority}';
@@ -436,8 +442,8 @@ class SubscriptionLoader {
   static String _makeSiteKey(String seed, int index) {
     final normalized = seed
         .toLowerCase()
-        .replaceAll(RegExp(r'[^a-z0-9\u4e00-\u9fff]+'), '_')
-        .replaceAll(RegExp(r'^_+|_+$'), '');
+        .replaceAll(_siteKeyCleanRegex, '_')
+        .replaceAll(_siteKeyTrimUnderscoreRegex, '');
     if (normalized.isEmpty) return 'site_$index';
     return normalized;
   }

@@ -181,9 +181,12 @@ void main() {
       ),
     );
     await tester.pumpAndSettle();
-    expect(find.text('默认直播 EPG 节目单 (XMLTV / .xml.gz)'), findsOneWidget);
+    expect(find.text('默认 EPG 节目单'), findsOneWidget);
     expect(find.text('VOD M3U8 去广告引擎'), findsOneWidget);
-    expect(find.text('清理字幕缓存'), findsOneWidget);
+    expect(
+      find.byKey(const ValueKey('settings_clear_subtitle_cache_btn')),
+      findsOneWidget,
+    );
 
     // 3. LivePage renders EPG program preview & executes batch probe showing 42ms badge
     await manager.addCustomLiveSource(

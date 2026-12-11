@@ -51,7 +51,14 @@ class DoubanDiscoveryEngine {
     'tv_global_best_weekly',
   ];
 
+  static final Map<String, String> _categoryNameById = {
+    for (final c in defaultCategories) c.typeId: c.typeName,
+  };
+
   final HttpClient _http;
+  Future<HomePageData>? _inFlightHome;
+  final Map<String, Future<List<VodItem>>> _inFlightCategory = {};
+  final Map<String, Future<List<VodItem>>> _inFlightCollectionUrl = {};
 
   static bool isDoubanSiteKey(String key) => key.trim() == siteKey;
 
@@ -158,7 +165,20 @@ class DoubanDiscoveryEngine {
 
   /// Fetches the discovery homepage by interleaving hot movies and hot TV shows
   /// alongside the full curated category strip.
-  Future<HomePageData> fetchHome() async {
+  Future<HomePageData> fetchHome() {
+    final pending = _inFlightHome;
+    if (pending != null) return pending;
+    late final Future<HomePageData> task;
+    task = _fetchHomeInternal().whenComplete(() {
+      if (identical(_inFlightHome, task)) {
+        _inFlightHome = null;
+      }
+    });
+    _inFlightHome = task;
+    return task;
+  }
+
+  Future<HomePageData> _fetchHomeInternal() async {
     final results = await Future.wait<List<VodItem>>([
       fetchCategory('movie_hot_gaia', page: 1, pageSize: 18)
           .catchError((_) => const <VodItem>[]),
@@ -196,34 +216,65 @@ class DoubanDiscoveryEngine {
     int page = 1,
     int pageSize = 20,
     BrowseFilterSelection? filters,
-  }) async {
+  }) {
     final safeId = collectionId.trim().isEmpty
         ? defaultCategories.first.typeId
         : collectionId.trim();
-    final categoryName = defaultCategories
-            .where((c) => c.typeId == safeId)
-            .map((c) => c.typeName)
-            .firstOrNull ??
-        '';
+    final filterKey = (filters == null || filters.isEmpty)
+        ? ''
+        : '${filters.channel}|${filters.sortBy}|${filters.genreClass}|${filters.area}|${filters.year}';
+    final inflightKey = '$safeId|$page|$pageSize|$filterKey';
+    final pending = _inFlightCategory[inflightKey];
+    if (pending != null) return pending;
 
-    Future<List<VodItem>> fetchCollectionPage(String cid, int p) async {
+    late final Future<List<VodItem>> task;
+    task = _fetchCategoryInternal(
+      safeId,
+      page: page,
+      pageSize: pageSize,
+      filters: filters,
+    ).whenComplete(() {
+      if (identical(_inFlightCategory[inflightKey], task)) {
+        _inFlightCategory.remove(inflightKey);
+      }
+    });
+    _inFlightCategory[inflightKey] = task;
+    return task;
+  }
+
+  Future<List<VodItem>> _fetchCategoryInternal(
+    String safeId, {
+    required int page,
+    required int pageSize,
+    BrowseFilterSelection? filters,
+  }) async {
+    final categoryName = _categoryNameById[safeId] ?? '';
+
+    Future<List<VodItem>> fetchCollectionPage(String cid, int p) {
       final safePage = p < 1 ? 1 : p;
       final start = (safePage - 1) * pageSize;
       final url =
           'https://m.douban.com/rexxar/api/v2/subject_collection/'
           '${Uri.encodeComponent(cid)}/items?start=$start&count=$pageSize';
-      final decoded = await _http.getJson(
-        url,
-        headers: const {'Referer': 'https://m.douban.com/'},
-        mobileUa: true,
-        receiveTimeout: const Duration(seconds: 10),
-      );
-      final label = defaultCategories
-              .where((c) => c.typeId == cid)
-              .map((c) => c.typeName)
-              .firstOrNull ??
-          categoryName;
-      return parseCollectionItems(decoded, categoryName: label);
+      final existing = _inFlightCollectionUrl[url];
+      if (existing != null) return existing;
+      late final Future<List<VodItem>> req;
+      req = () async {
+        final decoded = await _http.getJson(
+          url,
+          headers: const {'Referer': 'https://m.douban.com/'},
+          mobileUa: true,
+          receiveTimeout: const Duration(seconds: 10),
+        );
+        final label = _categoryNameById[cid] ?? categoryName;
+        return parseCollectionItems(decoded, categoryName: label);
+      }().whenComplete(() {
+        if (identical(_inFlightCollectionUrl[url], req)) {
+          _inFlightCollectionUrl.remove(url);
+        }
+      });
+      _inFlightCollectionUrl[url] = req;
+      return req;
     }
 
     if (filters == null || filters.isEmpty) {
@@ -377,23 +428,11 @@ class DoubanDiscoveryEngine {
     if (decoded is! Map) return const [];
     final rawItems = decoded['items'];
     if (rawItems is! List || rawItems.isEmpty) return const [];
-    final realOnly = rawItems.where((raw) {
-      if (raw is! Map) return false;
-      final type = (raw['type'] ?? '').toString().trim();
-      final card = (raw['card'] ?? '').toString().trim();
-      if (type == 'subject_collection' ||
-          card == 'subject_collection' ||
-          type == 'playlist' ||
-          card == 'doulist' ||
-          type == 'ad') {
-        return false;
-      }
-      if (type.isNotEmpty && type != 'movie' && type != 'tv') {
-        return false;
-      }
-      return raw['pic'] is Map;
-    }).toList();
-    return _parseRawEntries(realOnly, categoryName: categoryName);
+    return _parseRawEntries(
+      rawItems,
+      categoryName: categoryName,
+      filterRecommendEntries: true,
+    );
   }
 
   /// Pure offline parser for Douban Rexxar `subject_collection` JSON payloads.
@@ -410,12 +449,28 @@ class DoubanDiscoveryEngine {
   static List<VodItem> _parseRawEntries(
     List<dynamic> rawItems, {
     String categoryName = '',
+    bool filterRecommendEntries = false,
   }) {
     final items = <VodItem>[];
     final seen = <String>{};
 
     for (final raw in rawItems) {
       if (raw is! Map) continue;
+      if (filterRecommendEntries) {
+        final type = (raw['type'] ?? '').toString().trim();
+        final card = (raw['card'] ?? '').toString().trim();
+        if (type == 'subject_collection' ||
+            card == 'subject_collection' ||
+            type == 'playlist' ||
+            card == 'doulist' ||
+            type == 'ad') {
+          continue;
+        }
+        if (type.isNotEmpty && type != 'movie' && type != 'tv') {
+          continue;
+        }
+        if (raw['pic'] is! Map) continue;
+      }
       final id = (raw['id'] ?? '').toString().trim();
       final title = (raw['title'] ?? '').toString().trim();
       if (id.isEmpty || title.isEmpty || !seen.add(id)) continue;

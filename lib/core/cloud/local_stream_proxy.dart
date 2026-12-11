@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:collection';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
@@ -135,6 +136,22 @@ class LocalStreamProxy {
     'dby1',
   };
 
+  static final RegExp _m3u8UriAttrRegex = RegExp(r'URI="([^"]+)"');
+  static final RegExp _contentRangeTotalRegex =
+      RegExp(r'bytes\s+\d+-\d+/(\d+)', caseSensitive: false);
+  static final RegExp _contentRangeStartRegex =
+      RegExp(r'bytes\s+(\d+)-\d+/(?:\d+|\*)', caseSensitive: false);
+  static final RegExp _byteRangeRegex =
+      RegExp(r'bytes\s*=\s*(\d*)\s*-\s*(\d*)', caseSensitive: false);
+
+  static const int _passthroughFlushThresholdBytes = 256 * 1024;
+  static const int _maxCachedVodPlaylistsPerStream = 16;
+  static const int _maxCachedVodPlaylistBytesPerStream = 2 * 1024 * 1024;
+  static const int _vodPlaylistCacheTtlMs = 60 * 1000;
+  static const int _maxCachedHlsKeysPerStream = 32;
+  static const int _maxCacheableHlsKeyBytes = 4096;
+  static const int _hlsKeyCacheTtlMs = 5 * 60 * 1000;
+
   final int firstChunkSize;
   final int chunkSize;
   final int maxConcurrency;
@@ -224,80 +241,156 @@ class LocalStreamProxy {
             config: effectiveConfig,
             baseUri: baseUri,
           ).filtered
-        : content.replaceAll('\r\n', '\n');
-    final lines = filteredContent.split('\n');
-    final out = <String>[];
+        : (content.contains('\r') ? content.replaceAll('\r\n', '\n') : content);
+
+    final encodedToken = Uri.encodeQueryComponent(token);
+    final m3u8Prefix = 'http://127.0.0.1:$port/hls.m3u8?token=$encodedToken&u=';
+    final segPrefix = 'http://127.0.0.1:$port/hls/seg?token=$encodedToken&u=';
+
+    // Precompute fast RFC 3986 origin + directory base for common relative refs
+    // to avoid thousands of `baseUri.resolve(...)` + `Uri` object allocations.
+    final canFastResolve = baseUri.hasScheme &&
+        baseUri.hasAuthority &&
+        !baseUri.hasFragment &&
+        (baseUri.scheme == 'http' || baseUri.scheme == 'https');
+    final baseOrigin =
+        canFastResolve ? '${baseUri.scheme}://${baseUri.authority}' : '';
+    final String baseDirUrl;
+    if (canFastResolve) {
+      final p = baseUri.path;
+      final slash = p.lastIndexOf('/');
+      final dir = slash >= 0 ? p.substring(0, slash + 1) : '/';
+      baseDirUrl = '$baseOrigin$dir';
+    } else {
+      baseDirUrl = '';
+    }
+
+    String buildLocalUrl(bool isPlaylist, String targetUrl) {
+      final b64 = base64Url.encode(utf8.encode(targetUrl));
+      final encodedU = b64.contains('=') ? b64.replaceAll('=', '%3D') : b64;
+      return '${isPlaylist ? m3u8Prefix : segPrefix}$encodedU';
+    }
+
+    String resolveTarget(String rawRef) {
+      final ref = rawRef.trim();
+      if (ref.isEmpty) return baseUri.toString();
+      if (canFastResolve) {
+        if ((ref.startsWith('https://') || ref.startsWith('http://')) &&
+            !ref.contains('/.')) {
+          return ref;
+        }
+        if (!ref.startsWith('//') &&
+            !ref.startsWith('.') &&
+            !ref.startsWith('?') &&
+            !ref.startsWith('#') &&
+            !ref.contains('/.') &&
+            !ref.contains('\\')) {
+          final colon = ref.indexOf(':');
+          final slash = ref.indexOf('/');
+          final hasScheme = colon > 0 && (slash < 0 || colon < slash);
+          if (!hasScheme) {
+            return ref.startsWith('/') ? '$baseOrigin$ref' : '$baseDirUrl$ref';
+          }
+        }
+      }
+      return baseUri.resolve(ref).toString();
+    }
+
+    // Single-pass index-slicing rewrite into a `StringBuffer` (eliminates
+    // `split('\n')` list allocation + intermediate `List<String>` + `join`).
+    final out = StringBuffer();
+    final len = filteredContent.length;
     var nextLineIsSubPlaylist = false;
+    var pos = 0;
+    var isFirstLine = true;
 
-    String buildLocalUrl(String path, String targetUrl) {
-      final encoded = base64Url.encode(utf8.encode(targetUrl));
-      return Uri(
-        scheme: 'http',
-        host: '127.0.0.1',
-        port: port,
-        path: path,
-        queryParameters: {'token': token, 'u': encoded},
-      ).toString();
-    }
+    while (pos <= len) {
+      final nl = filteredContent.indexOf('\n', pos);
+      final rawEnd = nl < 0 ? len : nl;
+      if (!isFirstLine) {
+        out.writeCharCode(0x0A);
+      }
+      isFirstLine = false;
 
-    String resolveTarget(String rawRef) =>
-        baseUri.resolve(rawRef.trim()).toString();
+      var trimStart = pos;
+      var trimEnd = rawEnd;
+      while (trimStart < trimEnd &&
+          filteredContent.codeUnitAt(trimStart) <= 0x20) {
+        trimStart++;
+      }
+      while (trimEnd > trimStart &&
+          filteredContent.codeUnitAt(trimEnd - 1) <= 0x20) {
+        trimEnd--;
+      }
 
-    for (final rawLine in lines) {
-      final line = rawLine.trim();
-      if (line.isEmpty) {
-        out.add(rawLine);
+      if (trimStart == trimEnd) {
+        if (rawEnd > pos) {
+          out.write(filteredContent.substring(pos, rawEnd));
+        }
+        if (nl < 0) break;
+        pos = nl + 1;
         continue;
       }
 
-      if (line.startsWith('#')) {
-        if (line.startsWith('#EXT-X-STREAM-INF')) {
+      final firstCu = filteredContent.codeUnitAt(trimStart);
+      if (firstCu == 0x23) {
+        // '#' tag or comment line
+        if (filteredContent.startsWith('#EXT-X-STREAM-INF', trimStart)) {
           nextLineIsSubPlaylist = true;
-          out.add(rawLine);
-          continue;
+          out.write(filteredContent.substring(pos, rawEnd));
+        } else if (filteredContent.startsWith('#EXT-X-KEY', trimStart) ||
+            filteredContent.startsWith('#EXT-X-SESSION-KEY', trimStart) ||
+            filteredContent.startsWith('#EXT-X-MAP', trimStart) ||
+            filteredContent.startsWith('#EXT-X-PART', trimStart) ||
+            filteredContent.startsWith('#EXT-X-PRELOAD-HINT', trimStart) ||
+            filteredContent.startsWith(
+              '#EXT-X-I-FRAME-STREAM-INF',
+              trimStart,
+            ) ||
+            filteredContent.startsWith('#EXT-X-MEDIA', trimStart)) {
+          final line = filteredContent.substring(trimStart, trimEnd);
+          if (!line.contains('URI="')) {
+            out.write(filteredContent.substring(pos, rawEnd));
+          } else {
+            final isMediaPlaylistAttr = line.startsWith('#EXT-X-MEDIA') ||
+                line.startsWith('#EXT-X-I-FRAME-STREAM-INF');
+            final rewrittenTag = line.replaceAllMapped(
+              _m3u8UriAttrRegex,
+              (m) {
+                final ref = m.group(1) ?? '';
+                if (ref.isEmpty) return m.group(0)!;
+                final abs = resolveTarget(ref);
+                final isSubPlaylist = isMediaPlaylistAttr || isPlaylistUrl(abs);
+                if (isSubPlaylist) {
+                  return 'URI="${buildLocalUrl(true, abs)}"';
+                }
+                return proxySegments
+                    ? 'URI="${buildLocalUrl(false, abs)}"'
+                    : 'URI="$abs"';
+              },
+            );
+            out.write(rewrittenTag);
+          }
+        } else {
+          out.write(filteredContent.substring(pos, rawEnd));
         }
-        if (line.startsWith('#EXT-X-KEY') ||
-            line.startsWith('#EXT-X-SESSION-KEY') ||
-            line.startsWith('#EXT-X-MAP') ||
-            line.startsWith('#EXT-X-PART') ||
-            line.startsWith('#EXT-X-PRELOAD-HINT') ||
-            line.startsWith('#EXT-X-I-FRAME-STREAM-INF') ||
-            line.startsWith('#EXT-X-MEDIA')) {
-          final isMediaPlaylistAttr = line.startsWith('#EXT-X-MEDIA') ||
-              line.startsWith('#EXT-X-I-FRAME-STREAM-INF');
-          final rewrittenTag = line.replaceAllMapped(
-            RegExp(r'URI="([^"]+)"'),
-            (m) {
-              final ref = m.group(1) ?? '';
-              if (ref.isEmpty) return m.group(0)!;
-              final abs = resolveTarget(ref);
-              final isSubPlaylist = isMediaPlaylistAttr || isPlaylistUrl(abs);
-              if (isSubPlaylist) {
-                return 'URI="${buildLocalUrl('/hls.m3u8', abs)}"';
-              }
-              return proxySegments
-                  ? 'URI="${buildLocalUrl('/hls/seg', abs)}"'
-                  : 'URI="$abs"';
-            },
-          );
-          out.add(rewrittenTag);
-          continue;
+      } else {
+        final line = filteredContent.substring(trimStart, trimEnd);
+        final absUrl = resolveTarget(line);
+        final isSubPlaylist = nextLineIsSubPlaylist || isPlaylistUrl(absUrl);
+        nextLineIsSubPlaylist = false;
+        if (isSubPlaylist) {
+          out.write(buildLocalUrl(true, absUrl));
+        } else {
+          out.write(proxySegments ? buildLocalUrl(false, absUrl) : absUrl);
         }
-        out.add(rawLine);
-        continue;
       }
 
-      final absUrl = resolveTarget(line);
-      final isSubPlaylist = nextLineIsSubPlaylist || isPlaylistUrl(absUrl);
-      nextLineIsSubPlaylist = false;
-      if (isSubPlaylist) {
-        out.add(buildLocalUrl('/hls.m3u8', absUrl));
-      } else {
-        out.add(proxySegments ? buildLocalUrl('/hls/seg', absUrl) : absUrl);
-      }
+      if (nl < 0) break;
+      pos = nl + 1;
     }
 
-    return out.join('\n');
+    return out.toString();
   }
 
   /// Builds an Apple `AVURLAsset`-friendly `.mp4` route on the running loopback
@@ -623,7 +716,7 @@ class LocalStreamProxy {
       ..maxConnectionsPerHost =
           max(max(maxConcurrency, multiMirrorConcurrency) * 2, 32)
       ..connectionTimeout = connectTimeout
-      ..idleTimeout = const Duration(seconds: 15);
+      ..idleTimeout = const Duration(seconds: 30);
     _client = client;
 
     final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
@@ -1284,6 +1377,30 @@ class LocalStreamProxy {
       return;
     }
 
+    final isHead = request.method.toUpperCase() == 'HEAD';
+
+    // Serve static VOD `#EXT-X-ENDLIST` playlists from bounded per-stream LRU
+    // cache when `libmpv`/`AVPlayer` re-polls or switches tracks.
+    if (!isHead) {
+      final cachedBytes = entry.readCachedVodPlaylist(targetUrl);
+      if (cachedBytes != null) {
+        response.statusCode = HttpStatus.ok;
+        response.headers.set(
+          HttpHeaders.contentTypeHeader,
+          'application/vnd.apple.mpegurl; charset=utf-8',
+        );
+        response.headers.set(HttpHeaders.cacheControlHeader, 'no-store');
+        response.headers.set(
+          HttpHeaders.contentLengthHeader,
+          cachedBytes.length.toString(),
+        );
+        response.add(cachedBytes);
+        await response.flush();
+        await response.close();
+        return;
+      }
+    }
+
     final cancelToken = _CancellationToken();
     final activeReqs = <HttpClientRequest>{};
     void cancelAll() {
@@ -1316,7 +1433,7 @@ class LocalStreamProxy {
         return;
       }
 
-      if (request.method.toUpperCase() == 'HEAD') {
+      if (isHead) {
         _abortSilently(opened.request, upRes);
         response.statusCode = HttpStatus.ok;
         response.headers.set(
@@ -1328,7 +1445,12 @@ class LocalStreamProxy {
         return;
       }
 
-      final bytes = await _readUpTo(upRes, 2 * 1024 * 1024);
+      final bytes = await _readUpTo(
+        upRes,
+        2 * 1024 * 1024,
+        abortRequestOnTruncate: opened.request,
+      );
+      activeReqs.remove(opened.request);
       final body = utf8.decode(bytes, allowMalformed: true);
       if (!body.contains('#EXTM3U')) {
         response.statusCode = HttpStatus.badGateway;
@@ -1346,7 +1468,10 @@ class LocalStreamProxy {
               proxySegments: entry.proxySegments,
             )
           : body;
-      final outBytes = utf8.encode(outputText);
+      final outBytes = Uint8List.fromList(utf8.encode(outputText));
+      if (body.contains('#EXT-X-ENDLIST')) {
+        entry.storeCachedVodPlaylist(targetUrl, outBytes);
+      }
       response.statusCode = HttpStatus.ok;
       response.headers.set(
         HttpHeaders.contentTypeHeader,
@@ -1372,12 +1497,48 @@ class LocalStreamProxy {
     }
   }
 
+  static bool _isCacheableHlsKeyUrl(String? url) {
+    if (url == null || url.isEmpty) return false;
+    var end = url.length;
+    final q = url.indexOf('?');
+    if (q >= 0 && q < end) end = q;
+    final h = url.indexOf('#');
+    if (h >= 0 && h < end) end = h;
+    if (end < 4) return false;
+    return url.substring(end - 4, end).toLowerCase() == '.key';
+  }
+
   Future<void> _servePassthrough(
     HttpRequest request,
     _RegisteredStream entry, {
     String? targetUrlOverride,
   }) async {
     final response = request.response;
+    final rangeHeader = request.headers.value(HttpHeaders.rangeHeader);
+    final isKeyCandidate = targetUrlOverride != null &&
+        (rangeHeader == null || rangeHeader.trim().isEmpty) &&
+        request.method.toUpperCase() == 'GET' &&
+        _isCacheableHlsKeyUrl(targetUrlOverride);
+
+    if (isKeyCandidate) {
+      final cachedKey = entry.readCachedHlsKey(targetUrlOverride);
+      if (cachedKey != null) {
+        response.statusCode = HttpStatus.ok;
+        if (cachedKey.contentType.isNotEmpty) {
+          response.headers
+              .set(HttpHeaders.contentTypeHeader, cachedKey.contentType);
+        }
+        response.headers.set(
+          HttpHeaders.contentLengthHeader,
+          cachedKey.bytes.length.toString(),
+        );
+        response.add(cachedKey.bytes);
+        await response.flush();
+        await response.close();
+        return;
+      }
+    }
+
     final cancelToken = _CancellationToken();
     final activeReqs = <HttpClientRequest>{};
     StreamSubscription<List<int>>? sub;
@@ -1385,7 +1546,11 @@ class LocalStreamProxy {
     void cancelAll() {
       if (cancelToken.isCancelled) return;
       cancelToken.cancel();
-      sub?.cancel();
+      final s = sub;
+      sub = null;
+      if (s != null) {
+        unawaited(s.cancel());
+      }
       for (final req in activeReqs.toList()) {
         try {
           req.abort();
@@ -1398,7 +1563,6 @@ class LocalStreamProxy {
     unawaited(response.done.catchError((_) {}).whenComplete(cancelAll));
 
     try {
-      final rangeHeader = request.headers.value(HttpHeaders.rangeHeader);
       final opened = await _openUpstreamWithRedirects(
         entry,
         targetUrlOverride: targetUrlOverride,
@@ -1431,20 +1595,74 @@ class LocalStreamProxy {
         );
       }
 
+      if (request.method.toUpperCase() == 'HEAD') {
+        _abortSilently(opened.request, upRes);
+        activeReqs.remove(opened.request);
+        await response.close();
+        return;
+      }
+
+      final shouldCaptureKey = isKeyCandidate &&
+          upRes.statusCode == HttpStatus.ok &&
+          (upRes.contentLength < 0 ||
+              upRes.contentLength <= _maxCacheableHlsKeyBytes);
+      BytesBuilder? keyCapture =
+          shouldCaptureKey ? BytesBuilder(copy: false) : null;
+
+      // Backpressure-aware zero-accumulation chunked streaming: flushes and
+      // pauses upstream socket reads whenever 256 KB is queued to the loopback
+      // client, preventing multi-hundred-MB heap accumulation when paused, and
+      // immediately aborts upstream socket on client disconnect/seek.
       final done = Completer<void>();
+      var pendingFlushBytes = 0;
+      var flushInFlight = false;
+      var upstreamEnded = false;
+
       sub = upRes.listen(
         (chunk) {
-          if (cancelToken.isCancelled) return;
+          if (cancelToken.isCancelled || chunk.isEmpty) return;
           entry.speedMeter.record(chunk.length);
+          if (keyCapture != null) {
+            if (keyCapture!.length + chunk.length <= _maxCacheableHlsKeyBytes) {
+              keyCapture!.add(chunk);
+            } else {
+              keyCapture = null;
+            }
+          }
           try {
             response.add(chunk);
+            pendingFlushBytes += chunk.length;
+            if (pendingFlushBytes >= _passthroughFlushThresholdBytes &&
+                !flushInFlight) {
+              pendingFlushBytes = 0;
+              flushInFlight = true;
+              sub?.pause();
+              response.flush().then((_) {
+                flushInFlight = false;
+                if (!cancelToken.isCancelled) {
+                  sub?.resume();
+                  if (upstreamEnded && !done.isCompleted) {
+                    done.complete();
+                  }
+                }
+              }, onError: (_) {
+                flushInFlight = false;
+                cancelAll();
+                if (!done.isCompleted) done.complete();
+              });
+            }
           } catch (_) {
             cancelAll();
             if (!done.isCompleted) done.complete();
           }
         },
         onDone: () {
-          if (!done.isCompleted) done.complete();
+          upstreamEnded = true;
+          activeReqs.remove(opened.request);
+          sub = null;
+          if (!flushInFlight && !done.isCompleted) {
+            done.complete();
+          }
         },
         onError: (Object err) {
           if (!done.isCompleted) done.completeError(err);
@@ -1452,8 +1670,19 @@ class LocalStreamProxy {
         cancelOnError: true,
       );
       await done.future;
-      await response.flush();
-      await response.close();
+      if (!cancelToken.isCancelled) {
+        if (keyCapture != null &&
+            keyCapture!.isNotEmpty &&
+            targetUrlOverride != null) {
+          entry.storeCachedHlsKey(
+            targetUrlOverride,
+            keyCapture!.takeBytes(),
+            ct ?? 'application/octet-stream',
+          );
+        }
+        await response.flush();
+        await response.close();
+      }
     } catch (_) {
       cancelAll();
       try {
@@ -1621,23 +1850,20 @@ class LocalStreamProxy {
 
   static int? _parseContentRangeTotal(String? header) {
     if (header == null || header.isEmpty) return null;
-    final match = RegExp(r'bytes\s+\d+-\d+/(\d+)', caseSensitive: false)
-        .firstMatch(header);
+    final match = _contentRangeTotalRegex.firstMatch(header);
     if (match == null) return null;
     return int.tryParse(match.group(1) ?? '');
   }
 
   static int? _parseContentRangeStart(String? header) {
     if (header == null || header.isEmpty) return null;
-    final match = RegExp(r'bytes\s+(\d+)-\d+/(?:\d+|\*)', caseSensitive: false)
-        .firstMatch(header);
+    final match = _contentRangeStartRegex.firstMatch(header);
     if (match == null) return null;
     return int.tryParse(match.group(1) ?? '');
   }
 
   static ({int start, int end})? _parseByteRange(String header, int total) {
-    final match = RegExp(r'bytes\s*=\s*(\d*)\s*-\s*(\d*)', caseSensitive: false)
-        .firstMatch(header);
+    final match = _byteRangeRegex.firstMatch(header);
     if (match == null) return null;
     final startStr = match.group(1) ?? '';
     final endStr = match.group(2) ?? '';
@@ -1662,29 +1888,45 @@ class LocalStreamProxy {
 
   static Future<Uint8List> _readUpTo(
     HttpClientResponse res,
-    int maxBytes,
-  ) async {
+    int maxBytes, {
+    HttpClientRequest? abortRequestOnTruncate,
+  }) async {
     final builder = BytesBuilder(copy: false);
     final done = Completer<void>();
+    final expectsBoundedEof =
+        res.contentLength >= 0 && res.contentLength <= maxBytes;
+    var finishedNaturally = false;
+    var truncatedEarly = false;
     late StreamSubscription<List<int>> sub;
     sub = res.listen(
       (chunk) {
         if (chunk.isEmpty) return;
         final remaining = maxBytes - builder.length;
         if (remaining <= 0) {
-          if (!done.isCompleted) done.complete();
+          if (!expectsBoundedEof && !done.isCompleted) {
+            truncatedEarly = true;
+            done.complete();
+          }
           return;
         }
         if (chunk.length <= remaining) {
           builder.add(chunk);
         } else {
           builder.add(chunk.sublist(0, remaining));
+          truncatedEarly = true;
         }
-        if (builder.length >= maxBytes && !done.isCompleted) {
+        // Only cut off early before `onDone` if upstream is streaming beyond
+        // `maxBytes`; when `Content-Length <= maxBytes`, allowing `onDone` to
+        // fire returns the warm TCP+TLS socket to `HttpClient`'s idle pool!
+        if (builder.length >= maxBytes &&
+            !expectsBoundedEof &&
+            !done.isCompleted) {
+          truncatedEarly = true;
           done.complete();
         }
       },
       onDone: () {
+        finishedNaturally = true;
         if (!done.isCompleted) done.complete();
       },
       onError: (Object err) {
@@ -1695,7 +1937,14 @@ class LocalStreamProxy {
     try {
       await done.future;
     } finally {
-      await sub.cancel();
+      if (!finishedNaturally) {
+        await sub.cancel();
+        if (truncatedEarly && abortRequestOnTruncate != null) {
+          try {
+            abortRequestOnTruncate.abort();
+          } catch (_) {}
+        }
+      }
     }
     return builder.takeBytes();
   }
@@ -1824,6 +2073,7 @@ class _SpeedSample {
 class _RollingSpeedMeter {
   static const int _windowMs = 3000;
   final List<_SpeedSample> _samples = [];
+  int _head = 0;
   int _windowBytes = 0;
 
   void record(int bytes) {
@@ -1837,15 +2087,25 @@ class _RollingSpeedMeter {
   double bytesPerSecond() {
     final now = DateTime.now().millisecondsSinceEpoch;
     _prune(now);
-    if (_samples.isEmpty || _windowBytes <= 0) return 0;
-    final spanMs = max(now - _samples.first.timestampMs, 350);
+    if (_head >= _samples.length || _windowBytes <= 0) return 0;
+    final spanMs = max(now - _samples[_head].timestampMs, 350);
     return _windowBytes * 1000.0 / spanMs;
   }
 
   void _prune(int now) {
     final cutoff = now - _windowMs;
-    while (_samples.isNotEmpty && _samples.first.timestampMs < cutoff) {
-      _windowBytes -= _samples.removeAt(0).bytes;
+    final len = _samples.length;
+    while (_head < len && _samples[_head].timestampMs < cutoff) {
+      _windowBytes -= _samples[_head].bytes;
+      _head++;
+    }
+    if (_head >= len) {
+      _samples.clear();
+      _head = 0;
+      _windowBytes = 0;
+    } else if (_head >= 64 && _head * 2 >= len) {
+      _samples.removeRange(0, _head);
+      _head = 0;
     }
     if (_windowBytes < 0) _windowBytes = 0;
   }
@@ -1896,11 +2156,14 @@ class _RegisteredStream {
             _MirrorState(u),
         ],
         _baseHeaders = Map<String, String>.from(initialHeaders),
+        _cleanBaseHeaders = <String, String>{},
         effectiveConcurrency = streamConcurrencyCap {
     for (final entry in _baseHeaders.entries) {
-      if (entry.key.toLowerCase() == 'cookie') {
+      final lower = entry.key.toLowerCase();
+      if (lower == 'cookie') {
         _cookie = entry.value;
-        break;
+      } else if (lower != 'range') {
+        _cleanBaseHeaders[entry.key] = entry.value;
       }
     }
   }
@@ -1913,9 +2176,104 @@ class _RegisteredStream {
   final M3u8AdFilterConfig? adFilterConfig;
   final bool proxySegments;
   final Map<String, String> _baseHeaders;
+  final Map<String, String> _cleanBaseHeaders;
   final _RollingSpeedMeter speedMeter = _RollingSpeedMeter();
   final List<_RangeSession> sessions = [];
   final Set<void Function()> passthroughCancels = {};
+
+  final LinkedHashMap<String, ({Uint8List bytes, int expiresAtMs})>
+      _vodPlaylistCache =
+      LinkedHashMap<String, ({Uint8List bytes, int expiresAtMs})>();
+  int _vodPlaylistCachedBytes = 0;
+
+  final LinkedHashMap<
+      String,
+      ({
+        Uint8List bytes,
+        String contentType,
+        int expiresAtMs,
+      })> _hlsKeyCache = LinkedHashMap<
+      String,
+      ({
+        Uint8List bytes,
+        String contentType,
+        int expiresAtMs,
+      })>();
+
+  Uint8List? readCachedVodPlaylist(String targetUrl) {
+    final hit = _vodPlaylistCache.remove(targetUrl);
+    if (hit == null) return null;
+    if (hit.expiresAtMs <= DateTime.now().millisecondsSinceEpoch) {
+      _vodPlaylistCachedBytes =
+          max(0, _vodPlaylistCachedBytes - hit.bytes.length);
+      return null;
+    }
+    _vodPlaylistCache[targetUrl] = hit;
+    return hit.bytes;
+  }
+
+  void storeCachedVodPlaylist(String targetUrl, Uint8List bytes) {
+    if (disposed ||
+        bytes.isEmpty ||
+        bytes.length > LocalStreamProxy._maxCachedVodPlaylistBytesPerStream) {
+      return;
+    }
+    final prev = _vodPlaylistCache.remove(targetUrl);
+    if (prev != null) {
+      _vodPlaylistCachedBytes =
+          max(0, _vodPlaylistCachedBytes - prev.bytes.length);
+    }
+    while (_vodPlaylistCache.isNotEmpty &&
+        (_vodPlaylistCache.length >=
+                LocalStreamProxy._maxCachedVodPlaylistsPerStream ||
+            _vodPlaylistCachedBytes + bytes.length >
+                LocalStreamProxy._maxCachedVodPlaylistBytesPerStream)) {
+      final oldestKey = _vodPlaylistCache.keys.first;
+      final removed = _vodPlaylistCache.remove(oldestKey);
+      if (removed != null) {
+        _vodPlaylistCachedBytes =
+            max(0, _vodPlaylistCachedBytes - removed.bytes.length);
+      }
+    }
+    _vodPlaylistCache[targetUrl] = (
+      bytes: bytes,
+      expiresAtMs: DateTime.now().millisecondsSinceEpoch +
+          LocalStreamProxy._vodPlaylistCacheTtlMs,
+    );
+    _vodPlaylistCachedBytes += bytes.length;
+  }
+
+  ({Uint8List bytes, String contentType})? readCachedHlsKey(String keyUrl) {
+    final hit = _hlsKeyCache.remove(keyUrl);
+    if (hit == null) return null;
+    if (hit.expiresAtMs <= DateTime.now().millisecondsSinceEpoch) {
+      return null;
+    }
+    _hlsKeyCache[keyUrl] = hit;
+    return (bytes: hit.bytes, contentType: hit.contentType);
+  }
+
+  void storeCachedHlsKey(
+    String keyUrl,
+    Uint8List bytes,
+    String contentType,
+  ) {
+    if (disposed ||
+        bytes.isEmpty ||
+        bytes.length > LocalStreamProxy._maxCacheableHlsKeyBytes) {
+      return;
+    }
+    _hlsKeyCache.remove(keyUrl);
+    if (_hlsKeyCache.length >= LocalStreamProxy._maxCachedHlsKeysPerStream) {
+      _hlsKeyCache.remove(_hlsKeyCache.keys.first);
+    }
+    _hlsKeyCache[keyUrl] = (
+      bytes: bytes,
+      contentType: contentType,
+      expiresAtMs: DateTime.now().millisecondsSinceEpoch +
+          LocalStreamProxy._hlsKeyCacheTtlMs,
+    );
+  }
 
   int _rrCursor = 0;
   int effectiveConcurrency;
@@ -2005,16 +2363,13 @@ class _RegisteredStream {
   }
 
   Map<String, String> buildUpstreamHeaders(Map<String, String> extra) {
-    final out = <String, String>{};
-    _baseHeaders.forEach((k, v) {
-      if (k.toLowerCase() != 'cookie' && k.toLowerCase() != 'range') {
-        out[k] = v;
-      }
-    });
-    if (_cookie.trim().isNotEmpty) {
+    final out = Map<String, String>.of(_cleanBaseHeaders);
+    if (_cookie.isNotEmpty) {
       out['Cookie'] = _cookie;
     }
-    out.addAll(extra);
+    if (extra.isNotEmpty) {
+      out.addAll(extra);
+    }
     return out;
   }
 
@@ -2033,6 +2388,9 @@ class _RegisteredStream {
     if (disposed) return;
     disposed = true;
     headCache = null;
+    _vodPlaylistCache.clear();
+    _vodPlaylistCachedBytes = 0;
+    _hlsKeyCache.clear();
     probeCancelToken?.cancel();
     if (probeRequests != null) {
       for (final req in probeRequests!.toList()) {
@@ -2366,6 +2724,13 @@ class _RangeSession {
         final buffer = Uint8List(expectedLen);
         var offset = 0;
         final done = Completer<void>();
+        // When upstream sends an exact bounded 206 `Content-Length == expectedLen`,
+        // allow `onDone` to complete `done` instead of cancelling `sub` inside
+        // `onData` so `dart:io` returns the warm TCP+TLS socket to `HttpClient`'s
+        // keep-alive pool (eliminating 100% of per-chunk TCP/TLS handshakes!).
+        final expectsExactEof =
+            res.contentLength >= 0 && res.contentLength <= expectedLen;
+        var finishedNaturally = false;
 
         sub = res.listen(
           (piece) {
@@ -2379,17 +2744,20 @@ class _RangeSession {
             entry.speedMeter.record(piece.length);
             final remaining = expectedLen - offset;
             if (remaining <= 0) {
-              if (!done.isCompleted) done.complete();
+              if (!expectsExactEof && !done.isCompleted) done.complete();
               return;
             }
             final toCopy = piece.length <= remaining ? piece.length : remaining;
             buffer.setRange(offset, offset + toCopy, piece, 0);
             offset += toCopy;
-            if (offset >= expectedLen && !done.isCompleted) {
+            if (offset >= expectedLen &&
+                !expectsExactEof &&
+                !done.isCompleted) {
               done.complete();
             }
           },
           onDone: () {
+            finishedNaturally = true;
             if (!done.isCompleted) done.complete();
           },
           onError: (Object e) {
@@ -2402,7 +2770,15 @@ class _RangeSession {
         await done.future.timeout(proxy.chunkTimeout);
 
         _activeSubs.remove(sub);
-        await sub.cancel();
+        if (!finishedNaturally) {
+          await sub.cancel();
+          if (offset >= expectedLen) {
+            // Oversized response (e.g. 200 OK full body on byte 0): abort tail.
+            try {
+              activeReq.abort();
+            } catch (_) {}
+          }
+        }
         _activeRequests.remove(activeReq);
 
         if (offset < expectedLen) {

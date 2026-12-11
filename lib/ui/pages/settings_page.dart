@@ -9,17 +9,16 @@ import 'package:qr_flutter/qr_flutter.dart';
 
 import '../../core/cloud/baidu_drive.dart';
 import '../../core/cloud/quark_drive.dart';
-import '../../core/danmaku/danmaku_models.dart';
-import '../../core/danmaku/danmaku_service.dart';
 import '../../core/models/site_config.dart';
 import '../../core/pansou/pansou_models.dart';
+import '../../core/player/download_manager.dart';
 import '../../core/player/m3u8_ad_filter.dart';
+import '../../core/player/player_preferences.dart';
 import '../../core/sources/lan_push_server.dart';
 import '../../core/sources/source_manager.dart';
 import '../../core/storage/config_backup_service.dart';
 import '../../core/storage/storage_service.dart';
 import '../theme/kineo_theme.dart';
-import '../widgets/danmaku_panel.dart';
 import '../widgets/tv_focusable.dart';
 
 /// Complete Cinema Settings Page:
@@ -42,12 +41,10 @@ class SettingsPage extends StatefulWidget {
 }
 
 class _SettingsPageState extends State<SettingsPage> {
+  static final RegExp _listSplitRegExp = RegExp(r'[\r\n,，]+');
+
   final TextEditingController _subUrlController = TextEditingController();
   final TextEditingController _tmdbController = TextEditingController();
-  final TextEditingController _danmakuApiBaseController =
-      TextEditingController();
-  final TextEditingController _danmakuApiTokenController =
-      TextEditingController();
   final TextEditingController _pansouApiUrlController = TextEditingController();
   final TextEditingController _pansouUserController = TextEditingController();
   final TextEditingController _pansouPassController = TextEditingController();
@@ -63,7 +60,6 @@ class _SettingsPageState extends State<SettingsPage> {
   bool _isExportingConfig = false;
   bool _isImportingConfig = false;
   String? _lastExportedConfigPath;
-  bool _testingDanmaku = false;
   bool _testingPansou = false;
   CloudAccountInfo? _quarkAccount;
   CloudAccountInfo? _ucAccount;
@@ -72,8 +68,7 @@ class _SettingsPageState extends State<SettingsPage> {
   bool _checkingUc = false;
   bool _checkingBaidu = false;
   int _metaCacheCount = 0;
-  DanmakuCacheStats _danmakuCacheStats =
-      const DanmakuCacheStats(count: 0, totalBytes: 0);
+  int _offlineCacheBytes = 0;
 
   @override
   void initState() {
@@ -84,6 +79,8 @@ class _SettingsPageState extends State<SettingsPage> {
       _loadAsyncStatuses();
     }
     widget.sourceManager.addListener(_onManagerChanged);
+    widget.sourceManager.downloadManager.tasksListenable
+        .addListener(_onDownloadTasksChanged);
     FocusManager.instance.addListener(_onGlobalFocusChanged);
   }
 
@@ -92,9 +89,6 @@ class _SettingsPageState extends State<SettingsPage> {
     if (!storage.isInitialized) return;
     _subUrlController.text = storage.subscriptionUrl;
     _tmdbController.text = storage.tmdbToken;
-    final dm = storage.getDanmakuSettings();
-    _danmakuApiBaseController.text = dm.apiBase;
-    _danmakuApiTokenController.text = dm.apiToken;
     final ps = storage.getPansouSettings();
     _pansouApiUrlController.text = ps.apiUrl;
     _pansouUserController.text = ps.username;
@@ -111,12 +105,12 @@ class _SettingsPageState extends State<SettingsPage> {
   @override
   void dispose() {
     FocusManager.instance.removeListener(_onGlobalFocusChanged);
+    widget.sourceManager.downloadManager.tasksListenable
+        .removeListener(_onDownloadTasksChanged);
     widget.sourceManager.removeListener(_onManagerChanged);
     _settingsRootFocus.dispose();
     _subUrlController.dispose();
     _tmdbController.dispose();
-    _danmakuApiBaseController.dispose();
-    _danmakuApiTokenController.dispose();
     _pansouApiUrlController.dispose();
     _pansouUserController.dispose();
     _pansouPassController.dispose();
@@ -159,14 +153,69 @@ class _SettingsPageState extends State<SettingsPage> {
     if (mounted) setState(() {});
   }
 
+  void _onDownloadTasksChanged() {
+    unawaited(_refreshOfflineCacheBytes());
+  }
+
+  Future<void> _refreshOfflineCacheBytes() async {
+    if (!widget.sourceManager.storage.isInitialized) return;
+    final bytes =
+        await widget.sourceManager.downloadManager.getTotalCacheBytes();
+    if (!mounted) return;
+    if (bytes != _offlineCacheBytes) {
+      setState(() => _offlineCacheBytes = bytes);
+    }
+  }
+
+  Future<void> _updatePlayerPreferences(PlayerPreferences next) async {
+    await widget.sourceManager.savePlayerPreferences(next);
+    if (mounted) setState(() {});
+  }
+
+  Future<void> _clearOfflineCache() async {
+    final dm = widget.sourceManager.downloadManager;
+    final hasTasks = dm.tasks.isNotEmpty || _offlineCacheBytes > 0;
+    if (!hasTasks) {
+      _toast('当前暂无离线缓存');
+      return;
+    }
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('清空离线缓存'),
+        content: Text(
+          '确认清空全部离线缓存（${DownloadManager.formatBytes(_offlineCacheBytes)}）吗？此操作不可撤销。',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            key: const ValueKey('settings_confirm_clear_offline_btn'),
+            onPressed: () => Navigator.of(ctx).pop(true),
+            child: const Text('确认清空'),
+          ),
+        ],
+      ),
+    );
+    if (ok != true || !mounted) return;
+    await dm.clearAll();
+    if (mounted) {
+      setState(() => _offlineCacheBytes = 0);
+      _toast('已清空全部离线缓存');
+    }
+  }
+
   Future<void> _loadAsyncStatuses() async {
     final storage = widget.sourceManager.storage;
     final count = await widget.sourceManager.mediaMetaService.getDiskCacheCount();
-    final dmStats = await storage.getDanmakuCacheStats();
+    final offlineBytes =
+        await widget.sourceManager.downloadManager.getTotalCacheBytes();
     if (!mounted) return;
     setState(() {
       _metaCacheCount = count;
-      _danmakuCacheStats = dmStats;
+      _offlineCacheBytes = offlineBytes;
     });
 
     if (storage.quarkCookie.trim().isNotEmpty) {
@@ -268,31 +317,18 @@ class _SettingsPageState extends State<SettingsPage> {
     _toast('已添加直播源');
   }
 
-  Future<void> _showLanPushQrDialog({String initialTabHash = ''}) async {
+  Future<void> _showLanBackupQrDialog() async {
     await showDialog<void>(
       context: context,
       barrierDismissible: true,
-      builder: (_) => _LanPushQrDialog(
+      builder: (_) => _LanBackupQrDialog(
         sourceManager: widget.sourceManager,
-        initialTabHash: initialTabHash,
-        onPushApplied: (payload, result) {
+        onBackupApplied: (result) {
           if (!mounted || !result.ok) return;
-          final storage = widget.sourceManager.storage;
-          if (payload.type == LanPushType.fullConfig ||
-              payload.type == LanPushType.subscriptionJson) {
-            _syncControllersFromStorage();
-            unawaited(_loadAsyncStatuses());
-          } else if (payload.type == LanPushType.subscriptionUrl) {
-            _subUrlController.text = storage.subscriptionUrl;
-          } else if (payload.type == LanPushType.tmdbToken) {
-            _tmdbController.text = storage.tmdbToken;
-          } else if (payload.type == LanPushType.quarkCookie ||
-              payload.type == LanPushType.ucCookie ||
-              payload.type == LanPushType.baiduCookie) {
-            unawaited(_loadAsyncStatuses());
-          }
+          _syncControllersFromStorage();
+          unawaited(_loadAsyncStatuses());
           setState(() {});
-          _toast('扫码推送成功：${result.message}');
+          _toast('配置恢复成功：${result.message}');
         },
       ),
     );
@@ -465,7 +501,7 @@ class _SettingsPageState extends State<SettingsPage> {
       if (e is MissingPluginException ||
           e is UnsupportedError ||
           e is PlatformException) {
-        _toast('当前设备暂不支持系统文件选择器，请使用「局域网扫码上传」导入配置文件');
+        _toast('当前设备暂不支持系统文件选择器，请使用「扫码上传」导入配置');
       } else {
         _toast('读取配置文件失败：$e');
       }
@@ -518,8 +554,11 @@ class _SettingsPageState extends State<SettingsPage> {
     final cookie = await showDialog<String>(
       context: context,
       barrierDismissible: false,
-      builder: (_) => _QuarkQrLoginDialog(
-        quarkEngine: widget.sourceManager.panResolver.quark,
+      builder: (_) => _CasQrLoginDialog(
+        title: '夸克网盘扫码登录',
+        pendingHint: '请使用手机夸克 App 扫描二维码',
+        createSession: widget.sourceManager.panResolver.quark.createQrLoginSession,
+        pollStatus: widget.sourceManager.panResolver.quark.pollQrLogin,
       ),
     );
     if (cookie != null && cookie.isNotEmpty) {
@@ -532,6 +571,30 @@ class _SettingsPageState extends State<SettingsPage> {
           info != null
               ? '夸克网盘绑定成功：${info.nickname}'
               : '夸克 Cookie 已保存',
+        );
+      }
+    }
+  }
+
+  Future<void> _showUcQrLoginDialog() async {
+    final cookie = await showDialog<String>(
+      context: context,
+      barrierDismissible: false,
+      builder: (_) => _CasQrLoginDialog(
+        title: 'UC 网盘扫码登录',
+        pendingHint: '请使用手机 UC App 扫描二维码',
+        createSession: widget.sourceManager.panResolver.uc.createQrLoginSession,
+        pollStatus: widget.sourceManager.panResolver.uc.pollQrLogin,
+      ),
+    );
+    if (cookie != null && cookie.isNotEmpty) {
+      await widget.sourceManager.storage.setUcCookie(cookie);
+      final info =
+          await widget.sourceManager.panResolver.uc.verifyCookie(cookie);
+      if (mounted) {
+        setState(() => _ucAccount = info);
+        _toast(
+          info != null ? 'UC 网盘绑定成功：${info.nickname}' : 'UC Cookie 已保存',
         );
       }
     }
@@ -684,9 +747,9 @@ class _SettingsPageState extends State<SettingsPage> {
       return '已绑定：${acc.nickname} · $vipLabel$quota';
     }
     if (initialized && rawCookie.trim().isNotEmpty) {
-      return '已保存 Cookie（点击刷新或重新绑定）';
+      return '已保存 Cookie';
     }
-    return '未绑定 · 零 AppKey 扫码 / 粘贴 Cookie（SVIP 原画 + 普通号免限速 1080P）';
+    return '未绑定';
   }
 
   void _toast(String text) {
@@ -695,80 +758,12 @@ class _SettingsPageState extends State<SettingsPage> {
   }
 
   // ---------------------------------------------------------------------------
-  // Danmaku & PanSou Settings Actions
+  // PanSou Settings Actions
   // ---------------------------------------------------------------------------
-
-  Future<void> _saveDanmakuDraft(DanmakuSettings next) async {
-    await widget.sourceManager.saveDanmakuSettings(next);
-    if (mounted) setState(() {});
-  }
-
-  Future<void> _testDanmakuConnection() async {
-    if (_testingDanmaku) return;
-    final storage = widget.sourceManager.storage;
-    final current = storage.isInitialized
-        ? storage.getDanmakuSettings()
-        : DanmakuSettings.defaults;
-    final draft = current.copyWith(
-      apiBase: _danmakuApiBaseController.text.trim(),
-      apiToken: _danmakuApiTokenController.text.trim(),
-    );
-    setState(() => _testingDanmaku = true);
-    try {
-      final msg =
-          await widget.sourceManager.danmakuService.testConnection(draft);
-      _toast(msg);
-    } catch (e) {
-      _toast('弹幕源测试失败：${DanmakuService.formatError(e)}');
-    } finally {
-      if (mounted) setState(() => _testingDanmaku = false);
-    }
-  }
-
-  Future<void> _clearDanmakuCache() async {
-    final removed =
-        await widget.sourceManager.storage.clearDanmakuCache(expiredOnly: false);
-    widget.sourceManager.danmakuService.clearMemoryCache();
-    final stats = await widget.sourceManager.storage.getDanmakuCacheStats();
-    if (!mounted) return;
-    setState(() => _danmakuCacheStats = stats);
-    _toast(removed > 0 ? '已清空 $removed 集弹幕缓存' : '本地弹幕缓存已为空');
-  }
-
-  void _openDanmakuFiltersModal() {
-    final p = context.kineo;
-    showModalBottomSheet<void>(
-      context: context,
-      backgroundColor: p.surface,
-      isScrollControlled: true,
-      builder: (_) => DanmakuPanelSheet(
-        danmakuService: widget.sourceManager.danmakuService,
-        mediaTitle: '',
-        fileName: '',
-        year: '',
-        episodeIndex: 0,
-        episodeNumber: null,
-        seasonNumber: null,
-        totalFiles: 1,
-        mediaKey: '',
-        durationSec: null,
-        loadedInfo: null,
-        isMatching: false,
-        visible: true,
-        statusNote: '',
-        initialSubTab: 1,
-        onDanmakuLoaded: (_) {},
-        onToggleVisible: () {},
-        onFiltersUpdated: () async {
-          if (mounted) setState(() {});
-        },
-      ),
-    );
-  }
 
   List<String> _parseBlacklistInput(String raw) {
     return raw
-        .split(RegExp(r'[\r\n,，]+'))
+        .split(_listSplitRegExp)
         .map((e) => e.trim())
         .where((e) => e.isNotEmpty)
         .toList();
@@ -822,7 +817,6 @@ class _SettingsPageState extends State<SettingsPage> {
     final sites = widget.sourceManager.sites;
     final activeKey = widget.sourceManager.activeSite?.key ?? '';
     final lives = widget.sourceManager.liveSources;
-    final currentThemeMode = widget.sourceManager.themeMode;
     final viewPadding = MediaQuery.paddingOf(context);
 
     return Focus(
@@ -852,25 +846,9 @@ class _SettingsPageState extends State<SettingsPage> {
                 ),
                 const SizedBox(height: 16),
 
-                // 0. Appearance / Theme Mode Switcher
-                _buildThemeSection(
-                  p: p,
-                  currentThemeMode: currentThemeMode,
-                ),
-                const SizedBox(height: 18),
-
-                // 0.5 Configuration Backup & Restore
-                _buildConfigBackupSection(
-                  p: p,
-                  initialized: initialized,
-                  storage: storage,
-                ),
-                const SizedBox(height: 18),
-
                 // 1. Subscription & Sites
                 _SettingsSection(
                   title: '站源与订阅',
-                  subtitle: '支持 TVBox JSON 订阅、网盘目录站 (panHtml) 与苹果 CMS JSON/XML',
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
@@ -880,7 +858,7 @@ class _SettingsPageState extends State<SettingsPage> {
                             child: KineoTvTextField(
                               controller: _subUrlController,
                               decoration: InputDecoration(
-                                hintText: '输入 TVBox JSON 订阅 URL 或单站地址（按确定编辑）',
+                                hintText: '输入订阅或站源 URL',
                                 prefixIcon: Icon(
                                   Icons.link_rounded,
                                   color: p.textSecondary,
@@ -889,50 +867,83 @@ class _SettingsPageState extends State<SettingsPage> {
                               onSubmitted: (_) => _importSubscription(),
                             ),
                           ),
-                        const SizedBox(width: 10),
-                        FilledButton.icon(
-                          onPressed: _isImporting ? null : _importSubscription,
-                          icon: _isImporting
-                              ? const SizedBox(
-                                  width: 16,
-                                  height: 16,
-                                  child: CircularProgressIndicator(
-                                    strokeWidth: 2,
-                                    color: Colors.white,
-                                  ),
-                                )
-                              : const Icon(Icons.download_rounded, size: 18),
-                          label: const Text('一键导入'),
-                        ),
-                      ],
-                    ),
-                    const SizedBox(height: 12),
-                    Wrap(
-                      spacing: 10,
-                      runSpacing: 8,
-                      children: [
-                        FilledButton.tonalIcon(
-                          onPressed: _showLanPushQrDialog,
-                          icon: const Icon(Icons.qr_code_2_rounded, size: 18),
-                          label: const Text('手机扫码推送（TV 推荐）'),
-                        ),
-                        OutlinedButton.icon(
-                          onPressed: _showPasteJsonImportDialog,
-                          icon: const Icon(Icons.data_object_rounded, size: 18),
-                          label: const Text('粘贴 JSON 导入'),
-                        ),
-                        OutlinedButton.icon(
-                          onPressed: _showAddSiteDialog,
-                          icon: const Icon(Icons.add_rounded, size: 18),
-                          label: const Text('手动添加站源'),
-                        ),
-                        OutlinedButton.icon(
-                          onPressed: _showAddLiveDialog,
-                          icon: const Icon(Icons.live_tv_rounded, size: 18),
-                          label: const Text('添加直播 M3U / TXT'),
-                        ),
-                      ],
-                    ),
+                          const SizedBox(width: 10),
+                          FilledButton.icon(
+                            onPressed: _isImporting ? null : _importSubscription,
+                            icon: _isImporting
+                                ? const SizedBox(
+                                    width: 16,
+                                    height: 16,
+                                    child: CircularProgressIndicator(
+                                      strokeWidth: 2,
+                                      color: Colors.white,
+                                    ),
+                                  )
+                                : const Icon(Icons.download_rounded, size: 18),
+                            label: const Text('导入'),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 12),
+                      _ResponsiveThreeButtonBar(
+                        flexes: const [1, 1, 1],
+                        buttons: [
+                          (compact) => OutlinedButton.icon(
+                                key: const ValueKey('settings_paste_json_btn'),
+                                style: compact ? _compactActionBtnStyle : null,
+                                onPressed: _showPasteJsonImportDialog,
+                                icon: Icon(
+                                  Icons.data_object_rounded,
+                                  size: compact ? 15 : 17,
+                                ),
+                                label: Text(
+                                  '粘贴JSON',
+                                  maxLines: 1,
+                                  softWrap: false,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: compact
+                                      ? const TextStyle(fontSize: 12)
+                                      : null,
+                                ),
+                              ),
+                          (compact) => OutlinedButton.icon(
+                                key: const ValueKey('settings_add_site_btn'),
+                                style: compact ? _compactActionBtnStyle : null,
+                                onPressed: _showAddSiteDialog,
+                                icon: Icon(
+                                  Icons.add_rounded,
+                                  size: compact ? 15 : 17,
+                                ),
+                                label: Text(
+                                  '添加站源',
+                                  maxLines: 1,
+                                  softWrap: false,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: compact
+                                      ? const TextStyle(fontSize: 12)
+                                      : null,
+                                ),
+                              ),
+                          (compact) => OutlinedButton.icon(
+                                key: const ValueKey('settings_add_live_btn'),
+                                style: compact ? _compactActionBtnStyle : null,
+                                onPressed: _showAddLiveDialog,
+                                icon: Icon(
+                                  Icons.live_tv_rounded,
+                                  size: compact ? 15 : 17,
+                                ),
+                                label: Text(
+                                  '添加直播',
+                                  maxLines: 1,
+                                  softWrap: false,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: compact
+                                      ? const TextStyle(fontSize: 12)
+                                      : null,
+                                ),
+                              ),
+                        ],
+                      ),
                     if (sites.isNotEmpty) ...[
                       const SizedBox(height: 16),
                       Text(
@@ -1090,7 +1101,7 @@ class _SettingsPageState extends State<SettingsPage> {
                           child: KineoTvTextField(
                             controller: _defaultEpgUrlController,
                             decoration: const InputDecoration(
-                              labelText: '默认直播 EPG 节目单 (XMLTV / .xml.gz)',
+                              labelText: '默认 EPG 节目单',
                               hintText: 'https://epg.example.com/e.xml.gz',
                             ),
                           ),
@@ -1125,94 +1136,72 @@ class _SettingsPageState extends State<SettingsPage> {
 
               // 2. Quark, UC & Baidu Cloud Binding
               _SettingsSection(
-                title: '网盘绑定 (夸克 / UC / 百度)',
-                subtitle: '夸克 / UC 自动转存 /Kineo_Temp 原画；百度零 AppKey 扫码双通道（SVIP 原画 / 普通 1080P）',
+                title: '网盘绑定',
                 child: Column(
                   children: [
                     _CloudBindCard(
-                      title: '夸克网盘 (Quark)',
+                      key: const ValueKey('settings_quark_card'),
+                      title: '夸克网盘',
                       statusText: _checkingQuark
-                          ? '正在校验账号状态...'
+                          ? '正在校验...'
                           : _quarkAccount != null
                               ? '已绑定：${_quarkAccount!.nickname}'
                                   '${_quarkAccount!.totalBytes > 0 ? ' · 已用 ${formatBytes(_quarkAccount!.usedBytes)} / ${formatBytes(_quarkAccount!.totalBytes)}' : ''}'
                               : (initialized && storage.quarkCookie.isNotEmpty
-                                  ? '已保存 Cookie（点击刷新或重新绑定）'
-                                  : '未绑定 · 扫码即享 4K 原画秒播'),
+                                  ? '已保存 Cookie'
+                                  : '未绑定'),
                       bound: initialized && storage.quarkCookie.isNotEmpty,
-                      actions: [
-                        FilledButton.icon(
-                          onPressed: _showQuarkQrLoginDialog,
-                          icon: const Icon(Icons.qr_code_rounded, size: 18),
-                          label: const Text('扫码登录'),
-                        ),
-                        OutlinedButton(
-                          onPressed: () =>
-                              _showPasteCookieDialog(isQuark: true),
-                          child: const Text('手动粘贴 Cookie'),
-                        ),
-                        if (initialized && storage.quarkCookie.isNotEmpty)
-                          OutlinedButton(
-                            onPressed: () => _clearCloudTemp(isQuark: true),
-                            child: const Text('清理 /Kineo_Temp'),
-                          ),
-                      ],
+                      qrBtnKey: const ValueKey('settings_quark_qr_btn'),
+                      pasteBtnKey: const ValueKey('settings_quark_paste_btn'),
+                      clearBtnKey: const ValueKey('settings_quark_clear_temp_btn'),
+                      onQrLogin: _showQuarkQrLoginDialog,
+                      onPaste: () => _showPasteCookieDialog(isQuark: true),
+                      onClear: initialized && storage.quarkCookie.isNotEmpty
+                          ? () => _clearCloudTemp(isQuark: true)
+                          : null,
                     ),
                     const SizedBox(height: 12),
                     _CloudBindCard(
-                      title: 'UC 网盘 (drive.uc.cn)',
+                      key: const ValueKey('settings_uc_card'),
+                      title: 'UC 网盘',
                       statusText: _checkingUc
-                          ? '正在校验账号状态...'
+                          ? '正在校验...'
                           : _ucAccount != null
                               ? '已绑定：${_ucAccount!.nickname}'
                                   '${_ucAccount!.totalBytes > 0 ? ' · 已用 ${formatBytes(_ucAccount!.usedBytes)} / ${formatBytes(_ucAccount!.totalBytes)}' : ''}'
                               : (initialized && storage.ucCookie.isNotEmpty
                                   ? '已保存 Cookie'
-                                  : '未绑定 · 支持 UC 分享链接原画直链'),
+                                  : '未绑定'),
                       bound: initialized && storage.ucCookie.isNotEmpty,
-                      actions: [
-                        OutlinedButton.icon(
-                          onPressed: () =>
-                              _showPasteCookieDialog(isQuark: false),
-                          icon: const Icon(Icons.key_rounded, size: 17),
-                          label: const Text('手动粘贴 Cookie'),
-                        ),
-                        if (initialized && storage.ucCookie.isNotEmpty)
-                          OutlinedButton(
-                            onPressed: () => _clearCloudTemp(isQuark: false),
-                            child: const Text('清理 /Kineo_Temp'),
-                          ),
-                      ],
+                      qrBtnKey: const ValueKey('settings_uc_qr_btn'),
+                      pasteBtnKey: const ValueKey('settings_uc_paste_btn'),
+                      clearBtnKey: const ValueKey('settings_uc_clear_temp_btn'),
+                      onQrLogin: _showUcQrLoginDialog,
+                      onPaste: () => _showPasteCookieDialog(isQuark: false),
+                      onClear: initialized && storage.ucCookie.isNotEmpty
+                          ? () => _clearCloudTemp(isQuark: false)
+                          : null,
                     ),
                     const SizedBox(height: 12),
                     _CloudBindCard(
                       key: const ValueKey('settings_baidu_card'),
-                      title: '百度网盘 (pan.baidu.com)',
+                      title: '百度网盘',
                       statusText: _formatBaiduStatusText(
                         initialized,
                         initialized ? storage.baiduCookie : '',
                       ),
                       bound:
                           initialized && storage.baiduCookie.trim().isNotEmpty,
-                      actions: [
-                        FilledButton.icon(
-                          key: const ValueKey('settings_baidu_qr_btn'),
-                          onPressed: _showBaiduQrLoginDialog,
-                          icon: const Icon(Icons.qr_code_rounded, size: 18),
-                          label: const Text('百度官方扫码'),
-                        ),
-                        OutlinedButton(
-                          key: const ValueKey('settings_baidu_paste_btn'),
-                          onPressed: _showPasteBaiduCookieDialog,
-                          child: const Text('粘贴 Cookie'),
-                        ),
-                        if (initialized && storage.baiduCookie.trim().isNotEmpty)
-                          OutlinedButton(
-                            key: const ValueKey('settings_baidu_clear_temp_btn'),
-                            onPressed: _clearBaiduTemp,
-                            child: const Text('清理 /Kineo_Temp'),
-                          ),
-                      ],
+                      qrBtnKey: const ValueKey('settings_baidu_qr_btn'),
+                      pasteBtnKey: const ValueKey('settings_baidu_paste_btn'),
+                      clearBtnKey:
+                          const ValueKey('settings_baidu_clear_temp_btn'),
+                      onQrLogin: _showBaiduQrLoginDialog,
+                      onPaste: _showPasteBaiduCookieDialog,
+                      onClear:
+                          initialized && storage.baiduCookie.trim().isNotEmpty
+                              ? _clearBaiduTemp
+                              : null,
                     ),
                   ],
                 ),
@@ -1225,12 +1214,7 @@ class _SettingsPageState extends State<SettingsPage> {
 
               const SizedBox(height: 18),
 
-              // 2.6 Danmaku Settings
-              _buildDanmakuSection(p: p, initialized: initialized, storage: storage),
-
-              const SizedBox(height: 18),
-
-              // 2.7 VOD M3U8 Ad Filter Settings
+              // 2.6 VOD M3U8 Ad Filter Settings
               _buildAdFilterSection(
                 p: p,
                 initialized: initialized,
@@ -1242,13 +1226,11 @@ class _SettingsPageState extends State<SettingsPage> {
               // 3. Metadata Scraper
               _SettingsSection(
                 title: '剧照刮削与缓存',
-                subtitle: '免 Key 豆瓣高清 16:9 横版剧照 + 可选 TMDB ClearLogo 增强',
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     _TvSwitchTile(
-                      title: '启用豆瓣免 Key 高清剧照刮削',
-                      subtitle: '自动拉取 16:9 横版剧照、评分与简介，本地磁盘缓存 30 天',
+                      title: '启用豆瓣剧照刮削',
                       value: initialized ? storage.doubanScrapeEnabled : true,
                       onChanged: (v) async {
                         await storage.setDoubanScrapeEnabled(v);
@@ -1262,8 +1244,8 @@ class _SettingsPageState extends State<SettingsPage> {
                           child: KineoTvTextField(
                             controller: _tmdbController,
                             decoration: const InputDecoration(
-                              labelText: '可选 TMDB API Key / Bearer Token',
-                              hintText: '留空则纯免 Key 走豆瓣高清剧照（按确定编辑）',
+                              labelText: 'TMDB API Key（可选）',
+                              hintText: '留空使用豆瓣剧照',
                             ),
                           ),
                         ),
@@ -1306,7 +1288,7 @@ class _SettingsPageState extends State<SettingsPage> {
                             Icons.cleaning_services_outlined,
                             size: 16,
                           ),
-                          label: const Text('一键清缓存'),
+                          label: const Text('清缓存'),
                         ),
                       ],
                     ),
@@ -1317,163 +1299,19 @@ class _SettingsPageState extends State<SettingsPage> {
               const SizedBox(height: 18),
 
               // 4. Playback & About
-              _SettingsSection(
-                title: '播放器与关于',
-                subtitle: '原生 libmpv 硬件解码引擎',
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    _TvSwitchTile(
-                      title:
-                          '启用 GPU 硬件解码 (VideoToolbox / D3D11 / MediaCodec)',
-                      value: initialized ? storage.hardwareDecode : true,
-                      onChanged: (v) async {
-                        await storage.setHardwareDecode(v);
-                        if (mounted) setState(() {});
-                      },
-                    ),
-                    const SizedBox(height: 10),
-                    Row(
-                      crossAxisAlignment: CrossAxisAlignment.center,
-                      children: [
-                        Text(
-                          '默认倍速',
-                          style: TextStyle(
-                            color: p.textPrimary,
-                            fontSize: 14,
-                          ),
-                        ),
-                        const SizedBox(width: 12),
-                        Expanded(
-                          child: Align(
-                            alignment: Alignment.centerRight,
-                            child: Wrap(
-                              spacing: 8,
-                              runSpacing: 8,
-                              alignment: WrapAlignment.end,
-                              children: [
-                                for (final rate in const [1.0, 1.25, 1.5, 2.0])
-                                  KineoFocusPill(
-                                    label: '${rate}x',
-                                    selected: initialized &&
-                                        (storage.defaultSpeed - rate).abs() <
-                                            0.01,
-                                    fontSize: 12,
-                                    borderRadius: 10,
-                                    backgroundColor: p.surfaceElevated,
-                                    padding: const EdgeInsets.symmetric(
-                                      horizontal: 12,
-                                      vertical: 6,
-                                    ),
-                                    onSelect: () async {
-                                      await storage.setDefaultSpeed(rate);
-                                      if (mounted) setState(() {});
-                                    },
-                                  ),
-                              ],
-                            ),
-                          ),
-                        ),
-                      ],
-                    ),
-                    const SizedBox(height: 12),
-                    Row(
-                      crossAxisAlignment: CrossAxisAlignment.center,
-                      children: [
-                        Text(
-                          '默认画面比例',
-                          style: TextStyle(
-                            color: p.textPrimary,
-                            fontSize: 14,
-                          ),
-                        ),
-                        const SizedBox(width: 12),
-                        Expanded(
-                          child: Align(
-                            alignment: Alignment.centerRight,
-                            child: Wrap(
-                              spacing: 8,
-                              runSpacing: 8,
-                              alignment: WrapAlignment.end,
-                              children: [
-                                for (final mode in const [
-                                  ('fit', '适应'),
-                                  ('cover', '铺满'),
-                                  ('16:9', '16:9'),
-                                  ('4:3', '4:3'),
-                                ])
-                                  KineoFocusPill(
-                                    label: mode.$2,
-                                    selected: initialized &&
-                                        storage.aspectRatioMode == mode.$1,
-                                    fontSize: 12,
-                                    borderRadius: 10,
-                                    backgroundColor: p.surfaceElevated,
-                                    padding: const EdgeInsets.symmetric(
-                                      horizontal: 12,
-                                      vertical: 6,
-                                    ),
-                                    onSelect: () async {
-                                      await storage.setAspectRatioMode(mode.$1);
-                                      if (mounted) setState(() {});
-                                    },
-                                  ),
-                              ],
-                            ),
-                          ),
-                        ),
-                      ],
-                    ),
-                    const SizedBox(height: 14),
-                    Row(
-                      children: [
-                        Expanded(
-                          child: Text(
-                            '网盘外挂字幕本地缓存（支持 ASS / SRT / VTT / SUP 自动挂载）',
-                            style: TextStyle(
-                              color: p.textSecondary,
-                              fontSize: 12.5,
-                            ),
-                          ),
-                        ),
-                        const SizedBox(width: 10),
-                        OutlinedButton.icon(
-                          key: const ValueKey('settings_clear_subtitle_cache_btn'),
-                          onPressed: () async {
-                            final removed = await storage.clearSubtitleCache(
-                              expiredOnly: false,
-                            );
-                            _toast('已清理 $removed 个本地字幕缓存文件');
-                          },
-                          icon: const Icon(
-                            Icons.subtitles_off_outlined,
-                            size: 16,
-                          ),
-                          label: const Text('清理字幕缓存'),
-                        ),
-                      ],
-                    ),
-                    Divider(height: 28, color: p.hairline),
-                    Row(
-                      children: [
-                        const KineoBrandMark(logoSize: 28, fontSize: 16),
-                        const SizedBox(width: 12),
-                        Expanded(
-                          child: Text(
-                            'Kineo v1.0.19 · 跨平台原生 4K 影院',
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            textAlign: TextAlign.end,
-                            style: TextStyle(
-                              color: p.textSecondary,
-                              fontSize: 12.5,
-                            ),
-                          ),
-                        ),
-                      ],
-                    ),
-                  ],
-                ),
+              _buildPlayerAndAboutSection(
+                p: p,
+                initialized: initialized,
+                storage: storage,
+              ),
+
+              const SizedBox(height: 18),
+
+              // 5. Configuration Backup & Restore (bottom)
+              _buildConfigBackupSection(
+                p: p,
+                initialized: initialized,
+                storage: storage,
               ),
             ],
           ),
@@ -1483,109 +1321,404 @@ class _SettingsPageState extends State<SettingsPage> {
     );
   }
 
-  Widget _buildThemeSection({
+  Widget _buildPlayerAndAboutSection({
     required KineoPalette p,
-    required KineoThemeMode currentThemeMode,
+    required bool initialized,
+    required StorageService storage,
   }) {
-    final activeSummary = switch (currentThemeMode) {
-      KineoThemeMode.dark => '当前：黑曜石深色影院主题',
-      KineoThemeMode.light => '当前：晨雾白画廊亮色主题',
-      KineoThemeMode.system =>
-        '当前：跟随系统（${p.isDark ? '深色' : '亮色'}）',
-    };
-
-    const options = [
-      (
-        mode: KineoThemeMode.dark,
-        keyName: 'settings_theme_dark',
-        label: '深色',
-        icon: Icons.dark_mode_rounded,
-      ),
-      (
-        mode: KineoThemeMode.light,
-        keyName: 'settings_theme_light',
-        label: '亮色',
-        icon: Icons.light_mode_rounded,
-      ),
-      (
-        mode: KineoThemeMode.system,
-        keyName: 'settings_theme_system',
-        label: '跟随系统',
-        icon: Icons.brightness_auto_rounded,
-      ),
+    final prefs =
+        initialized ? storage.getPlayerPreferences() : PlayerPreferences.defaults;
+    final subStyle = prefs.subtitleStyle;
+    const aspectOptions = [
+      ('fit', '适应'),
+      ('cover', '铺满'),
+      ('fill', '拉伸'),
+      ('crop21_9', '去黑边'),
+      ('16:9', '16:9'),
+      ('4:3', '4:3'),
     ];
 
-    final pills = Wrap(
-      spacing: 8,
-      runSpacing: 8,
-      children: [
-        for (final opt in options)
-          KineoFocusPill(
-            key: ValueKey(opt.keyName),
-            label: opt.label,
-            selected: currentThemeMode == opt.mode,
-            fontSize: 12.5,
-            borderRadius: 10,
-            backgroundColor: p.surfaceElevated,
-            padding: const EdgeInsets.symmetric(
-              horizontal: 12,
-              vertical: 7,
-            ),
-            leading: Icon(
-              opt.icon,
-              size: 15,
-              color: currentThemeMode == opt.mode
-                  ? Colors.white
-                  : p.textSecondary,
-            ),
-            onSelect: () => widget.sourceManager.setThemeMode(opt.mode),
-          ),
-      ],
-    );
-
     return _SettingsSection(
-      title: '外观与主题',
-      subtitle: '支持深色影院、亮色画廊与跟随系统明暗切换',
-      child: LayoutBuilder(
-        builder: (_, constraints) {
-          if (constraints.maxWidth >= 520) {
-            return Row(
-              crossAxisAlignment: CrossAxisAlignment.center,
-              children: [
-                Expanded(
-                  child: Text(
-                    activeSummary,
-                    maxLines: 2,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(
-                      color: p.textSecondary,
-                      fontSize: 13,
-                    ),
+      title: '播放器与关于',
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          _TvSwitchTile(
+            key: const ValueKey('settings_hwdec_switch'),
+            title: '启用 GPU 硬件解码',
+            value: initialized ? storage.hardwareDecode : true,
+            onChanged: (v) async {
+              await storage.setHardwareDecode(v);
+              if (mounted) setState(() {});
+            },
+          ),
+          const SizedBox(height: 8),
+          _TvSwitchTile(
+            key: const ValueKey('settings_auto_next_switch'),
+            title: '自动连播下一集',
+            value: prefs.autoNextEpisode,
+            onChanged: (v) => _updatePlayerPreferences(
+              prefs.copyWith(autoNextEpisode: v),
+            ),
+          ),
+          const SizedBox(height: 8),
+          _TvSwitchTile(
+            key: const ValueKey('settings_cellular_warning_switch'),
+            title: '移动网络 (4G/5G) 播放提醒',
+            value: prefs.cellularWarningEnabled,
+            onChanged: (v) => _updatePlayerPreferences(
+              prefs.copyWith(cellularWarningEnabled: v),
+            ),
+          ),
+          const SizedBox(height: 8),
+          _TvSwitchTile(
+            key: const ValueKey('settings_danmaku_protect_subtitle_switch'),
+            title: '弹幕防挡字幕',
+            value: prefs.danmakuProtectSubtitle,
+            onChanged: (v) => _updatePlayerPreferences(
+              prefs.copyWith(danmakuProtectSubtitle: v),
+            ),
+          ),
+          const SizedBox(height: 8),
+          _TvSwitchTile(
+            key: const ValueKey('settings_audio_passthrough_switch'),
+            title: '音频源码直通 (Dolby / DTS)',
+            value: prefs.audioPassthrough,
+            onChanged: (v) => _updatePlayerPreferences(
+              prefs.copyWith(audioPassthrough: v),
+            ),
+          ),
+          const SizedBox(height: 14),
+          Text(
+            '默认倍速',
+            style: TextStyle(
+              color: p.textPrimary,
+              fontSize: 14,
+              fontWeight: FontWeight.w600,
+            ),
+          ),
+          const SizedBox(height: 8),
+          Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            children: [
+              for (final rate in PlayerPreferences.speedOptions)
+                KineoFocusPill(
+                  key: ValueKey('settings_speed_$rate'),
+                  label: '${rate}x',
+                  selected: initialized &&
+                      (storage.defaultSpeed - rate).abs() < 0.01,
+                  fontSize: 12,
+                  borderRadius: 10,
+                  backgroundColor: p.surfaceElevated,
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 12,
+                    vertical: 6,
                   ),
+                  onSelect: () async {
+                    await storage.setDefaultSpeed(rate);
+                    if (mounted) setState(() {});
+                  },
                 ),
-                const SizedBox(width: 12),
-                pills,
-              ],
-            );
-          }
-          return Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
+            ],
+          ),
+          const SizedBox(height: 14),
+          Text(
+            '默认画面比例',
+            style: TextStyle(
+              color: p.textPrimary,
+              fontSize: 14,
+              fontWeight: FontWeight.w600,
+            ),
+          ),
+          const SizedBox(height: 8),
+          Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            children: [
+              for (final mode in aspectOptions)
+                KineoFocusPill(
+                  key: ValueKey('settings_aspect_${mode.$1}'),
+                  label: mode.$2,
+                  selected: initialized && storage.aspectRatioMode == mode.$1,
+                  fontSize: 12,
+                  borderRadius: 10,
+                  backgroundColor: p.surfaceElevated,
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 12,
+                    vertical: 6,
+                  ),
+                  onSelect: () async {
+                    await storage.setAspectRatioMode(mode.$1);
+                    if (mounted) setState(() {});
+                  },
+                ),
+            ],
+          ),
+          const SizedBox(height: 14),
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.center,
             children: [
               Text(
-                activeSummary,
+                '长按倍速默认档位',
                 style: TextStyle(
-                  color: p.textSecondary,
-                  fontSize: 13,
+                  color: p.textPrimary,
+                  fontSize: 14,
+                  fontWeight: FontWeight.w600,
                 ),
               ),
-              const SizedBox(height: 12),
-              pills,
+              const SizedBox(width: 12),
+              Expanded(
+                child: Align(
+                  alignment: Alignment.centerRight,
+                  child: Wrap(
+                    spacing: 8,
+                    runSpacing: 8,
+                    alignment: WrapAlignment.end,
+                    children: [
+                      for (final rate in PlayerPreferences.longPressSpeedOptions)
+                        KineoFocusPill(
+                          key: ValueKey('settings_long_press_speed_$rate'),
+                          label: '${rate}x',
+                          selected: (prefs.longPressSpeed - rate).abs() < 0.01,
+                          fontSize: 12,
+                          borderRadius: 10,
+                          backgroundColor: p.surfaceElevated,
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 12,
+                            vertical: 6,
+                          ),
+                          onSelect: () => _updatePlayerPreferences(
+                            prefs.copyWith(longPressSpeed: rate),
+                          ),
+                        ),
+                    ],
+                  ),
+                ),
+              ),
             ],
-          );
-        },
+          ),
+          const SizedBox(height: 14),
+          Container(
+            width: double.infinity,
+            padding: const EdgeInsets.all(14),
+            decoration: BoxDecoration(
+              color: p.surfaceElevated,
+              borderRadius: BorderRadius.circular(12),
+              border: Border.all(color: p.hairline),
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  children: [
+                    Expanded(
+                      child: Text(
+                        '默认字幕样式快捷调节',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          color: p.textPrimary,
+                          fontSize: 13.5,
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 10,
+                        vertical: 4,
+                      ),
+                      decoration: BoxDecoration(
+                        color: Colors.black.withValues(
+                          alpha: subStyle.backgroundOpacity,
+                        ),
+                        borderRadius: BorderRadius.circular(6),
+                      ),
+                      child: Text(
+                        '字幕效果预览',
+                        style: TextStyle(
+                          color: Color(subStyle.colorValue),
+                          fontSize: (subStyle.fontSize * 0.45).clamp(11.0, 17.0),
+                          fontWeight:
+                              subStyle.bold ? FontWeight.w700 : FontWeight.w500,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 10),
+                Row(
+                  children: [
+                    Text(
+                      '默认字号',
+                      style: TextStyle(color: p.textSecondary, fontSize: 12.5),
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Slider(
+                        key: const ValueKey('settings_subtitle_font_slider'),
+                        value: subStyle.fontSize.clamp(16.0, 48.0),
+                        min: 16.0,
+                        max: 48.0,
+                        divisions: 16,
+                        label: '${subStyle.fontSize.round()}',
+                        onChanged: (v) => _updatePlayerPreferences(
+                          prefs.copyWith(
+                            subtitleStyle: subStyle.copyWith(
+                              fontSize: v.roundToDouble(),
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                    SizedBox(
+                      width: 44,
+                      child: Text(
+                        '${subStyle.fontSize.round()}px',
+                        textAlign: TextAlign.end,
+                        style: TextStyle(
+                          color: p.textPrimary,
+                          fontSize: 12.5,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+                Row(
+                  children: [
+                    Text(
+                      '背景透明',
+                      style: TextStyle(color: p.textSecondary, fontSize: 12.5),
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Slider(
+                        key: const ValueKey('settings_subtitle_opacity_slider'),
+                        value: subStyle.backgroundOpacity.clamp(0.0, 1.0),
+                        min: 0.0,
+                        max: 1.0,
+                        divisions: 10,
+                        label: '${(subStyle.backgroundOpacity * 100).round()}%',
+                        onChanged: (v) => _updatePlayerPreferences(
+                          prefs.copyWith(
+                            subtitleStyle: subStyle.copyWith(
+                              backgroundOpacity: (v * 10).round() / 10.0,
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                    SizedBox(
+                      width: 44,
+                      child: Text(
+                        '${(subStyle.backgroundOpacity * 100).round()}%',
+                        textAlign: TextAlign.end,
+                        style: TextStyle(
+                          color: p.textPrimary,
+                          fontSize: 12.5,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 14),
+          Row(
+            children: [
+              Expanded(
+                child: Text(
+                  '外挂字幕缓存',
+                  style: TextStyle(
+                    color: p.textSecondary,
+                    fontSize: 13,
+                  ),
+                ),
+              ),
+              const SizedBox(width: 10),
+              OutlinedButton.icon(
+                key: const ValueKey('settings_clear_subtitle_cache_btn'),
+                onPressed: () async {
+                  final removed = await storage.clearSubtitleCache(
+                    expiredOnly: false,
+                  );
+                  _toast('已清理 $removed 个本地字幕缓存文件');
+                },
+                icon: const Icon(
+                  Icons.subtitles_off_outlined,
+                  size: 16,
+                ),
+                label: const Text('清理缓存'),
+              ),
+            ],
+          ),
+          const SizedBox(height: 10),
+          Row(
+            children: [
+              Expanded(
+                child: Text(
+                  '离线缓存空间：${DownloadManager.formatBytes(_offlineCacheBytes)}',
+                  key: const ValueKey('settings_offline_cache_size_text'),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    color: p.textSecondary,
+                    fontSize: 13,
+                  ),
+                ),
+              ),
+              const SizedBox(width: 10),
+              OutlinedButton.icon(
+                key: const ValueKey('settings_clear_offline_cache_btn'),
+                onPressed: _clearOfflineCache,
+                icon: const Icon(
+                  Icons.delete_sweep_outlined,
+                  size: 16,
+                ),
+                label: const Text('清空离线缓存'),
+              ),
+            ],
+          ),
+          Divider(height: 28, color: p.hairline),
+          Row(
+            children: [
+              const KineoBrandMark(logoSize: 28, fontSize: 16),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Text(
+                  'Kineo v1.0.20',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  textAlign: TextAlign.end,
+                  style: TextStyle(
+                    color: p.textSecondary,
+                    fontSize: 12.5,
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ],
       ),
     );
   }
+
+  static final ButtonStyle _compactActionBtnStyle = OutlinedButton.styleFrom(
+    padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 8),
+    minimumSize: const Size(0, 36),
+    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+  );
+
+  static final ButtonStyle _compactFilledBtnStyle = FilledButton.styleFrom(
+    padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 8),
+    minimumSize: const Size(0, 36),
+    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+  );
 
   Widget _buildConfigBackupSection({
     required KineoPalette p,
@@ -1594,13 +1727,12 @@ class _SettingsPageState extends State<SettingsPage> {
   }) {
     final counts = ConfigBackupService.inspectCurrentStorage(storage);
     final summaryText =
-        '当前本地：${counts.sites} 站源 · ${counts.lives} 直播 · '
-        '${counts.credentials} 项凭据/密钥 · '
+        '${counts.sites} 站源 · ${counts.lives} 直播 · '
+        '${counts.credentials} 凭据 · '
         '${counts.watchHistory} 历史 · ${counts.favorites} 收藏';
 
     return _SettingsSection(
       title: '配置备份与恢复',
-      subtitle: '默认导出全部配置为 .json 配置文件，导入时直接选择配置文件恢复',
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
@@ -1612,52 +1744,79 @@ class _SettingsPageState extends State<SettingsPage> {
             ),
           ),
           const SizedBox(height: 12),
-          Wrap(
-            spacing: 10,
-            runSpacing: 8,
-            children: [
-              FilledButton.icon(
-                key: const ValueKey('settings_config_export_file_btn'),
-                onPressed: (!initialized || _isExportingConfig)
-                    ? null
-                    : _exportConfigToFile,
-                icon: _isExportingConfig
-                    ? const SizedBox(
-                        width: 15,
-                        height: 15,
-                        child: CircularProgressIndicator(
-                          strokeWidth: 2,
-                          color: Colors.white,
-                        ),
-                      )
-                    : const Icon(Icons.file_upload_outlined, size: 18),
-                label: const Text('导出配置'),
-              ),
-              OutlinedButton.icon(
-                key: const ValueKey('settings_config_import_file_btn'),
-                onPressed: (!initialized || _isImportingConfig)
-                    ? null
-                    : _pickAndImportConfigFile,
-                icon: _isImportingConfig
-                    ? SizedBox(
-                        width: 15,
-                        height: 15,
-                        child: CircularProgressIndicator(
-                          strokeWidth: 2,
-                          color: p.red,
-                        ),
-                      )
-                    : const Icon(Icons.file_download_outlined, size: 18),
-                label: const Text('导入配置'),
-              ),
-              OutlinedButton.icon(
-                key: const ValueKey('settings_config_lan_sync_btn'),
-                onPressed: initialized
-                    ? () => _showLanPushQrDialog(initialTabHash: 'backup')
-                    : null,
-                icon: const Icon(Icons.qr_code_2_rounded, size: 18),
-                label: const Text('局域网扫码上传'),
-              ),
+          _ResponsiveThreeButtonBar(
+            flexes: const [3, 3, 4],
+            buttons: [
+              (compact) => FilledButton.icon(
+                    key: const ValueKey('settings_config_export_file_btn'),
+                    style: compact ? _compactFilledBtnStyle : null,
+                    onPressed: (!initialized || _isExportingConfig)
+                        ? null
+                        : _exportConfigToFile,
+                    icon: _isExportingConfig
+                        ? const SizedBox(
+                            width: 14,
+                            height: 14,
+                            child: CircularProgressIndicator(
+                              strokeWidth: 2,
+                              color: Colors.white,
+                            ),
+                          )
+                        : Icon(
+                            Icons.file_upload_outlined,
+                            size: compact ? 15 : 17,
+                          ),
+                    label: Text(
+                      '导出',
+                      maxLines: 1,
+                      softWrap: false,
+                      overflow: TextOverflow.ellipsis,
+                      style: compact ? const TextStyle(fontSize: 12.5) : null,
+                    ),
+                  ),
+              (compact) => OutlinedButton.icon(
+                    key: const ValueKey('settings_config_import_file_btn'),
+                    style: compact ? _compactActionBtnStyle : null,
+                    onPressed: (!initialized || _isImportingConfig)
+                        ? null
+                        : _pickAndImportConfigFile,
+                    icon: _isImportingConfig
+                        ? SizedBox(
+                            width: 14,
+                            height: 14,
+                            child: CircularProgressIndicator(
+                              strokeWidth: 2,
+                              color: p.red,
+                            ),
+                          )
+                        : Icon(
+                            Icons.file_download_outlined,
+                            size: compact ? 15 : 17,
+                          ),
+                    label: Text(
+                      '导入',
+                      maxLines: 1,
+                      softWrap: false,
+                      overflow: TextOverflow.ellipsis,
+                      style: compact ? const TextStyle(fontSize: 12.5) : null,
+                    ),
+                  ),
+              (compact) => OutlinedButton.icon(
+                    key: const ValueKey('settings_config_lan_sync_btn'),
+                    style: compact ? _compactActionBtnStyle : null,
+                    onPressed: initialized ? _showLanBackupQrDialog : null,
+                    icon: Icon(
+                      Icons.qr_code_2_rounded,
+                      size: compact ? 15 : 17,
+                    ),
+                    label: Text(
+                      '扫码上传',
+                      maxLines: 1,
+                      softWrap: false,
+                      overflow: TextOverflow.ellipsis,
+                      style: compact ? const TextStyle(fontSize: 12.5) : null,
+                    ),
+                  ),
             ],
           ),
           if (_lastExportedConfigPath != null &&
@@ -1714,13 +1873,11 @@ class _SettingsPageState extends State<SettingsPage> {
 
     return _SettingsSection(
       title: 'VOD M3U8 去广告引擎',
-      subtitle: '启发式识别异源 #EXT-X-DISCONTINUITY 插播广告块 + 关键词过滤，保留 AES-128 密钥连续性',
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           _TvSwitchTile(
             title: '启用 VOD M3U8 去广告过滤',
-            subtitle: '播放苹果 CMS 等点播 HLS 流时自动拦截插播广告分片',
             value: cfg.enabled,
             onChanged: (v) => saveConfig(cfg.copyWith(enabled: v)),
           ),
@@ -1728,7 +1885,6 @@ class _SettingsPageState extends State<SettingsPage> {
             const SizedBox(height: 6),
             _TvSwitchTile(
               title: '启发式剔除异源插播广告块',
-              subtitle: '自动识别与主片源域名/路径/前缀不一致的短时 Discontinuity 广告片段',
               value: cfg.filterDiscontinuityAds,
               onChanged: (v) =>
                   saveConfig(cfg.copyWith(filterDiscontinuityAds: v)),
@@ -1736,7 +1892,6 @@ class _SettingsPageState extends State<SettingsPage> {
             const SizedBox(height: 6),
             _TvSwitchTile(
               title: '清理 #EXT-X-DISCONTINUITY 标签',
-              subtitle: '平滑衔接正片分片，减少播放器切段卡顿',
               value: cfg.stripDiscontinuity,
               onChanged: (v) => saveConfig(cfg.copyWith(stripDiscontinuity: v)),
             ),
@@ -1757,7 +1912,7 @@ class _SettingsPageState extends State<SettingsPage> {
                   key: const ValueKey('settings_save_adfilter_btn'),
                   onPressed: () async {
                     final kws = _adFilterKeywordsController.text
-                        .split(RegExp(r'[,，\n]+'))
+                        .split(_listSplitRegExp)
                         .map((s) => s.trim())
                         .where((s) => s.isNotEmpty)
                         .toList();
@@ -1901,20 +2056,14 @@ class _SettingsPageState extends State<SettingsPage> {
     required StorageService storage,
   }) {
     final ps = initialized ? storage.getPansouSettings() : PansouSettings.defaults;
-    final enabledClouds = ps.enabledCloudTypes
-        .map(PansouCloudCatalog.normalizeCloudCode)
-        .where(PansouCloudCatalog.supportedCloudCodes.contains)
-        .toSet();
 
     return _SettingsSection(
       title: 'PanSou 盘搜配置',
-      subtitle: '接入自建或公共 PanSou 盘搜 API，自动相关性过滤 + 原生网盘测活与完整度校验',
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           _TvSwitchTile(
             title: '启用 PanSou 盘搜',
-            subtitle: '开启后可在搜索页、影片详情页和播放器内一键检索 4K 网盘资源',
             value: ps.enabled,
             onChanged: (v) async {
               await widget.sourceManager.savePansouSettings(
@@ -1931,7 +2080,7 @@ class _SettingsPageState extends State<SettingsPage> {
                   controller: _pansouApiUrlController,
                   decoration: InputDecoration(
                     labelText: 'PanSou API 地址',
-                    hintText: 'https://pansou.example.com（按确定编辑）',
+                    hintText: 'https://pansou.example.com',
                     prefixIcon: Icon(
                       Icons.cloud_outlined,
                       color: p.textSecondary,
@@ -1943,7 +2092,7 @@ class _SettingsPageState extends State<SettingsPage> {
               const SizedBox(width: 8),
               OutlinedButton(
                 onPressed: _testingPansou ? null : _testPansouConnection,
-                child: Text(_testingPansou ? '测试中...' : '测试连接'),
+                child: Text(_testingPansou ? '测试中...' : '测试'),
               ),
               const SizedBox(width: 8),
               FilledButton(
@@ -1960,7 +2109,6 @@ class _SettingsPageState extends State<SettingsPage> {
                   controller: _pansouUserController,
                   decoration: const InputDecoration(
                     labelText: '用户名（可选）',
-                    hintText: '无需认证请留空',
                   ),
                   onSubmitted: (_) => _savePansouFromInputs(),
                 ),
@@ -1971,7 +2119,6 @@ class _SettingsPageState extends State<SettingsPage> {
                   controller: _pansouPassController,
                   decoration: const InputDecoration(
                     labelText: '密码（可选）',
-                    hintText: '无需认证请留空',
                   ),
                   onSubmitted: (_) => _savePansouFromInputs(),
                 ),
@@ -1982,15 +2129,14 @@ class _SettingsPageState extends State<SettingsPage> {
           KineoTvTextField(
             controller: _pansouBlacklistController,
             decoration: const InputDecoration(
-              labelText: '关键词黑名单（逗号或换行分隔）',
-              hintText: '例如：抢先版, 枪版, 预告',
+              labelText: '关键词黑名单',
+              hintText: '逗号分隔，如：抢先版, 枪版',
             ),
             onSubmitted: (_) => _savePansouFromInputs(),
           ),
           const SizedBox(height: 10),
           _TvSwitchTile(
             title: '优先显示已绑定网盘',
-            subtitle: '将已绑定 Cookie 的夸克 / UC / 百度网盘置顶并标记 ★',
             value: ps.prioritizeConfigured,
             onChanged: (v) async {
               await widget.sourceManager.savePansouSettings(
@@ -2001,8 +2147,7 @@ class _SettingsPageState extends State<SettingsPage> {
           ),
           const SizedBox(height: 6),
           _TvSwitchTile(
-            title: '自动测活并过滤失效 / 缺集链接 (PanCheck)',
-            subtitle: '搜索后自动检测分享有效性、文件完整性及多画质分集，仅展示可用资源',
+            title: '自动测活过滤失效链接',
             value: ps.autoCheck,
             onChanged: (v) async {
               await widget.sourceManager.savePansouSettings(
@@ -2010,259 +2155,6 @@ class _SettingsPageState extends State<SettingsPage> {
               );
               if (mounted) setState(() {});
             },
-          ),
-          const SizedBox(height: 12),
-          Text(
-            '搜索网盘范围（已选 ${enabledClouds.length} 个 · 夸克 / UC / 百度支持应用内 4K 直链播放）',
-            style: TextStyle(
-              color: p.textSecondary,
-              fontSize: 12.5,
-              fontWeight: FontWeight.w600,
-            ),
-          ),
-          const SizedBox(height: 8),
-          Wrap(
-            spacing: 8,
-            runSpacing: 8,
-            children: [
-              for (final cloud in PansouCloudCatalog.selectableClouds)
-                KineoFocusPill(
-                  key: ValueKey('settings_pansou_cloud_${cloud.code}'),
-                  label: cloud.label,
-                  selected: enabledClouds.contains(cloud.code),
-                  showSelectedCheck: true,
-                  fontSize: 12,
-                  borderRadius: 10,
-                  backgroundColor: p.surfaceElevated,
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 11,
-                    vertical: 6,
-                  ),
-                  onSelect: () async {
-                    final nextSet = Set<String>.from(enabledClouds);
-                    if (nextSet.contains(cloud.code)) {
-                      nextSet.remove(cloud.code);
-                    } else {
-                      nextSet.add(cloud.code);
-                    }
-                    await widget.sourceManager.savePansouSettings(
-                      ps.copyWith(enabledCloudTypes: nextSet.toList()),
-                    );
-                    if (mounted) setState(() {});
-                  },
-                ),
-            ],
-          ),
-        ],
-      ),
-    );
-  }
-
-  Widget _buildDanmakuSection({
-    required KineoPalette p,
-    required bool initialized,
-    required StorageService storage,
-  }) {
-    final dm = initialized ? storage.getDanmakuSettings() : DanmakuSettings.defaults;
-    final filterCount = initialized ? storage.getDanmakuFilters().length : 0;
-
-    return _SettingsSection(
-      title: '弹幕设置 (DanDanPlay)',
-      subtitle: '内置与自定义弹幕源、3 级自动匹配记忆、密度热力图、繁转简、屏蔽词与本地 XML 导入',
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          _TvSwitchTile(
-            title: '启用弹幕系统',
-            subtitle: '播放点播影片时启用弹幕渲染、自动匹配及热力图（样式可在播放器内实时微调）',
-            value: dm.enabled,
-            onChanged: (v) => _saveDanmakuDraft(dm.copyWith(enabled: v)),
-          ),
-          const SizedBox(height: 10),
-          Row(
-            children: [
-              Text(
-                '弹幕源',
-                style: TextStyle(color: p.textPrimary, fontSize: 14),
-              ),
-              const SizedBox(width: 12),
-              Expanded(
-                child: Wrap(
-                  spacing: 8,
-                  runSpacing: 8,
-                  alignment: WrapAlignment.end,
-                  children: [
-                    KineoFocusPill(
-                      key: const ValueKey('settings_danmaku_builtin'),
-                      label: '内置弹幕源',
-                      selected: dm.sourceType == 'builtin',
-                      fontSize: 12,
-                      borderRadius: 10,
-                      backgroundColor: p.surfaceElevated,
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 12,
-                        vertical: 6,
-                      ),
-                      onSelect: () => _saveDanmakuDraft(
-                        dm.copyWith(sourceType: 'builtin'),
-                      ),
-                    ),
-                    KineoFocusPill(
-                      key: const ValueKey('settings_danmaku_custom'),
-                      label: '自定义弹幕源',
-                      selected: dm.sourceType == 'custom',
-                      fontSize: 12,
-                      borderRadius: 10,
-                      backgroundColor: p.surfaceElevated,
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 12,
-                        vertical: 6,
-                      ),
-                      onSelect: () => _saveDanmakuDraft(
-                        dm.copyWith(sourceType: 'custom'),
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-            ],
-          ),
-          if (dm.sourceType == 'custom') ...[
-            const SizedBox(height: 10),
-            Row(
-              children: [
-                Expanded(
-                  flex: 2,
-                  child: KineoTvTextField(
-                    controller: _danmakuApiBaseController,
-                    decoration: const InputDecoration(
-                      labelText: '自定义弹幕 API 地址',
-                      hintText: 'http://localhost:9321',
-                    ),
-                  ),
-                ),
-                const SizedBox(width: 8),
-                Expanded(
-                  child: KineoTvTextField(
-                    controller: _danmakuApiTokenController,
-                    decoration: const InputDecoration(
-                      labelText: 'API Token（可选）',
-                      hintText: '留空或填路径 Token',
-                    ),
-                  ),
-                ),
-                const SizedBox(width: 8),
-                FilledButton(
-                  onPressed: () async {
-                    await _saveDanmakuDraft(
-                      dm.copyWith(
-                        apiBase: _danmakuApiBaseController.text.trim(),
-                        apiToken: _danmakuApiTokenController.text.trim(),
-                      ),
-                    );
-                    _toast('自定义弹幕源已保存');
-                  },
-                  child: const Text('保存'),
-                ),
-              ],
-            ),
-          ],
-          const SizedBox(height: 10),
-          _TvSwitchTile(
-            title: '自动匹配弹幕',
-            subtitle: '优先复用番剧匹配记忆，再按文件名与剧名自动搜索匹配',
-            value: dm.autoMatch,
-            onChanged: (v) => _saveDanmakuDraft(dm.copyWith(autoMatch: v)),
-          ),
-          const SizedBox(height: 6),
-          _TvSwitchTile(
-            title: '开播时默认自动加载弹幕',
-            value: dm.defaultAutoLoad,
-            onChanged: (v) => _saveDanmakuDraft(dm.copyWith(defaultAutoLoad: v)),
-          ),
-          const SizedBox(height: 6),
-          _TvSwitchTile(
-            title: '启用弹幕密度热力图',
-            subtitle: '在播放器进度条上方展示高能密度曲线并支持点击跳转',
-            value: dm.heatmapEnabled,
-            onChanged: (v) => _saveDanmakuDraft(dm.copyWith(heatmapEnabled: v)),
-          ),
-          const SizedBox(height: 6),
-          _TvSwitchTile(
-            title: '弹幕繁体转简体',
-            value: dm.traditionalToSimplified,
-            onChanged: (v) =>
-                _saveDanmakuDraft(dm.copyWith(traditionalToSimplified: v)),
-          ),
-          const SizedBox(height: 6),
-          _TvSwitchTile(
-            title: '后台预加载下一集弹幕',
-            value: dm.preloadNext,
-            onChanged: (v) => _saveDanmakuDraft(dm.copyWith(preloadNext: v)),
-          ),
-          const SizedBox(height: 12),
-          Row(
-            crossAxisAlignment: CrossAxisAlignment.center,
-            children: [
-              Text(
-                '单集弹幕上限',
-                style: TextStyle(color: p.textPrimary, fontSize: 14),
-              ),
-              const SizedBox(width: 12),
-              Expanded(
-                child: Align(
-                  alignment: Alignment.centerRight,
-                  child: Wrap(
-                    spacing: 8,
-                    runSpacing: 8,
-                    alignment: WrapAlignment.end,
-                    children: [
-                      for (final cap in const [2000, 4000, 6000, 10000, 20000])
-                        KineoFocusPill(
-                          label: '$cap',
-                          selected: dm.maxCount == cap,
-                          fontSize: 12,
-                          borderRadius: 10,
-                          backgroundColor: p.surfaceElevated,
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 11,
-                            vertical: 6,
-                          ),
-                          onSelect: () =>
-                              _saveDanmakuDraft(dm.copyWith(maxCount: cap)),
-                        ),
-                    ],
-                  ),
-                ),
-              ),
-            ],
-          ),
-          const SizedBox(height: 14),
-          Wrap(
-            spacing: 10,
-            runSpacing: 8,
-            crossAxisAlignment: WrapCrossAlignment.center,
-            children: [
-              OutlinedButton.icon(
-                onPressed: _testingDanmaku ? null : _testDanmakuConnection,
-                icon: const Icon(Icons.network_check_rounded, size: 16),
-                label: Text(_testingDanmaku ? '测试中...' : '测试弹幕源'),
-              ),
-              OutlinedButton.icon(
-                onPressed: _openDanmakuFiltersModal,
-                icon: const Icon(Icons.block_rounded, size: 16),
-                label: Text('管理屏蔽规则 ($filterCount)'),
-              ),
-              OutlinedButton.icon(
-                onPressed: _clearDanmakuCache,
-                icon: const Icon(Icons.cleaning_services_outlined, size: 16),
-                label: const Text('清空弹幕缓存'),
-              ),
-              Text(
-                '本地缓存：${_danmakuCacheStats.count} 集 (${formatBytes(_danmakuCacheStats.totalBytes)})',
-                style: TextStyle(color: p.textSecondary, fontSize: 12.5),
-              ),
-            ],
           ),
         ],
       ),
@@ -2273,14 +2165,13 @@ class _SettingsPageState extends State<SettingsPage> {
 
 class _TvSwitchTile extends StatelessWidget {
   const _TvSwitchTile({
+    super.key,
     required this.title,
-    this.subtitle,
     required this.value,
     required this.onChanged,
   });
 
   final String title;
-  final String? subtitle;
   final bool value;
   final ValueChanged<bool> onChanged;
 
@@ -2305,29 +2196,13 @@ class _TvSwitchTile extends StatelessWidget {
         child: Row(
           children: [
             Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Text(
-                    title,
-                    style: TextStyle(
-                      color: focused ? p.textEmphasis : p.textPrimary,
-                      fontSize: 14,
-                      fontWeight: FontWeight.w600,
-                    ),
-                  ),
-                  if (subtitle != null && subtitle!.isNotEmpty) ...[
-                    const SizedBox(height: 3),
-                    Text(
-                      subtitle!,
-                      style: TextStyle(
-                        color: p.textSecondary,
-                        fontSize: 12,
-                      ),
-                    ),
-                  ],
-                ],
+              child: Text(
+                title,
+                style: TextStyle(
+                  color: focused ? p.textEmphasis : p.textPrimary,
+                  fontSize: 14,
+                  fontWeight: FontWeight.w600,
+                ),
               ),
             ),
             const SizedBox(width: 12),
@@ -2349,12 +2224,10 @@ class _TvSwitchTile extends StatelessWidget {
 class _SettingsSection extends StatelessWidget {
   const _SettingsSection({
     required this.title,
-    required this.subtitle,
     required this.child,
   });
 
   final String title;
-  final String subtitle;
   final Widget child;
 
   @override
@@ -2382,20 +2255,53 @@ class _SettingsSection extends StatelessWidget {
                   fontWeight: FontWeight.w700,
                 ),
               ),
-              const SizedBox(height: 4),
-              Text(
-                subtitle,
-                style: TextStyle(
-                  color: p.textSecondary,
-                  fontSize: 12.5,
-                ),
-              ),
-              const SizedBox(height: 16),
+              const SizedBox(height: 14),
               child,
             ],
           ),
         ),
       ),
+    );
+  }
+}
+
+/// Renders 3 action buttons on a single clean row on narrow mobile viewports
+/// (`< 520px`) while relaxing into a natural [Wrap] on wider desktop screens.
+class _ResponsiveThreeButtonBar extends StatelessWidget {
+  const _ResponsiveThreeButtonBar({
+    required this.buttons,
+    this.flexes = const [1, 1, 1],
+  });
+
+  final List<Widget Function(bool compact)> buttons;
+  final List<int> flexes;
+
+  @override
+  Widget build(BuildContext context) {
+    return LayoutBuilder(
+      builder: (_, constraints) {
+        final compact = constraints.maxWidth < 520;
+        if (compact) {
+          return Row(
+            children: [
+              for (var i = 0; i < buttons.length; i++) ...[
+                if (i > 0) const SizedBox(width: 8),
+                Expanded(
+                  flex: i < flexes.length ? flexes[i] : 1,
+                  child: buttons[i](true),
+                ),
+              ],
+            ],
+          );
+        }
+        return Wrap(
+          spacing: 10,
+          runSpacing: 8,
+          children: [
+            for (final builder in buttons) builder(false),
+          ],
+        );
+      },
     );
   }
 }
@@ -2406,13 +2312,23 @@ class _CloudBindCard extends StatelessWidget {
     required this.title,
     required this.statusText,
     required this.bound,
-    required this.actions,
+    required this.onQrLogin,
+    required this.onPaste,
+    required this.onClear,
+    this.qrBtnKey,
+    this.pasteBtnKey,
+    this.clearBtnKey,
   });
 
   final String title;
   final String statusText;
   final bool bound;
-  final List<Widget> actions;
+  final VoidCallback onQrLogin;
+  final VoidCallback onPaste;
+  final VoidCallback? onClear;
+  final Key? qrBtnKey;
+  final Key? pasteBtnKey;
+  final Key? clearBtnKey;
 
   @override
   Widget build(BuildContext context) {
@@ -2461,10 +2377,56 @@ class _CloudBindCard extends StatelessWidget {
             ),
           ),
           const SizedBox(height: 12),
-          Wrap(
-            spacing: 10,
-            runSpacing: 8,
-            children: actions,
+          _ResponsiveThreeButtonBar(
+            flexes: const [4, 3, 3],
+            buttons: [
+              (compact) => FilledButton.icon(
+                    key: qrBtnKey,
+                    style: compact
+                        ? _SettingsPageState._compactFilledBtnStyle
+                        : null,
+                    onPressed: onQrLogin,
+                    icon: Icon(
+                      Icons.qr_code_rounded,
+                      size: compact ? 15 : 17,
+                    ),
+                    label: Text(
+                      '扫码登录',
+                      maxLines: 1,
+                      softWrap: false,
+                      overflow: TextOverflow.ellipsis,
+                      style: compact ? const TextStyle(fontSize: 12) : null,
+                    ),
+                  ),
+              (compact) => OutlinedButton(
+                    key: pasteBtnKey,
+                    style: compact
+                        ? _SettingsPageState._compactActionBtnStyle
+                        : null,
+                    onPressed: onPaste,
+                    child: Text(
+                      '粘贴',
+                      maxLines: 1,
+                      softWrap: false,
+                      overflow: TextOverflow.ellipsis,
+                      style: compact ? const TextStyle(fontSize: 12) : null,
+                    ),
+                  ),
+              (compact) => OutlinedButton(
+                    key: clearBtnKey,
+                    style: compact
+                        ? _SettingsPageState._compactActionBtnStyle
+                        : null,
+                    onPressed: onClear,
+                    child: Text(
+                      '清理',
+                      maxLines: 1,
+                      softWrap: false,
+                      overflow: TextOverflow.ellipsis,
+                      style: compact ? const TextStyle(fontSize: 12) : null,
+                    ),
+                  ),
+            ],
           ),
         ],
       ),
@@ -2472,19 +2434,27 @@ class _CloudBindCard extends StatelessWidget {
   }
 }
 
-/// Real Quark official QR code login modal with 2-second automatic polling.
-class _QuarkQrLoginDialog extends StatefulWidget {
-  const _QuarkQrLoginDialog({required this.quarkEngine});
+/// Official CAS QR code login modal for Quark & UC Drive with 2s auto-polling.
+class _CasQrLoginDialog extends StatefulWidget {
+  const _CasQrLoginDialog({
+    required this.title,
+    required this.pendingHint,
+    required this.createSession,
+    required this.pollStatus,
+  });
 
-  final QuarkDriveEngine quarkEngine;
+  final String title;
+  final String pendingHint;
+  final Future<QuarkQrSession> Function() createSession;
+  final Future<QuarkQrPollResult> Function(String token) pollStatus;
 
   @override
-  State<_QuarkQrLoginDialog> createState() => _QuarkQrLoginDialogState();
+  State<_CasQrLoginDialog> createState() => _CasQrLoginDialogState();
 }
 
-class _QuarkQrLoginDialogState extends State<_QuarkQrLoginDialog> {
+class _CasQrLoginDialogState extends State<_CasQrLoginDialog> {
   QuarkQrSession? _session;
-  String _statusText = '正在生成夸克官方登录二维码...';
+  String _statusText = '正在生成二维码...';
   bool _loading = true;
   bool _expired = false;
   bool _isPolling = false;
@@ -2512,16 +2482,16 @@ class _QuarkQrLoginDialogState extends State<_QuarkQrLoginDialog> {
       _expired = false;
       _completed = false;
       _isPolling = false;
-      _statusText = '正在生成夸克官方登录二维码...';
+      _statusText = '正在生成二维码...';
     });
 
     try {
-      final session = await widget.quarkEngine.createQrLoginSession();
+      final session = await widget.createSession();
       if (!mounted || _completed || seq != _sessionSeq) return;
       setState(() {
         _session = session;
         _loading = false;
-        _statusText = '请使用手机夸克 App 扫描下方二维码';
+        _statusText = widget.pendingHint;
       });
       _pollTimer = Timer.periodic(
         const Duration(seconds: 2),
@@ -2543,14 +2513,14 @@ class _QuarkQrLoginDialogState extends State<_QuarkQrLoginDialog> {
     _isPolling = true;
     final seq = _sessionSeq;
     try {
-      final res = await widget.quarkEngine.pollQrLogin(session.token);
+      final res = await widget.pollStatus(session.token);
       if (!mounted || _completed || seq != _sessionSeq) return;
 
       switch (res.status) {
         case QuarkQrStatus.pending:
-          setState(() => _statusText = '请使用手机夸克 App 扫描下方二维码');
+          setState(() => _statusText = widget.pendingHint);
         case QuarkQrStatus.scanned:
-          setState(() => _statusText = '已扫码，请在手机上点击「确认登录」');
+          setState(() => _statusText = '已扫码，请在手机端确认登录');
         case QuarkQrStatus.confirmed:
           _completed = true;
           _pollTimer?.cancel();
@@ -2559,7 +2529,7 @@ class _QuarkQrLoginDialogState extends State<_QuarkQrLoginDialog> {
           _pollTimer?.cancel();
           setState(() {
             _expired = true;
-            _statusText = '二维码已过期，请点击刷新重新生成';
+            _statusText = '二维码已过期，请点击刷新';
           });
         case QuarkQrStatus.error:
           setState(() => _statusText = res.message);
@@ -2573,7 +2543,7 @@ class _QuarkQrLoginDialogState extends State<_QuarkQrLoginDialog> {
   Widget build(BuildContext context) {
     final p = context.kineo;
     return AlertDialog(
-      title: const Text('夸克网盘官方扫码登录'),
+      title: Text(widget.title),
       content: SizedBox(
         width: 300,
         child: Column(
@@ -2770,6 +2740,10 @@ class _BaiduQrLoginDialogState extends State<_BaiduQrLoginDialog> {
                             _session!.qrImageUrl,
                             width: 200,
                             height: 200,
+                            cacheWidth:
+                                (200 * MediaQuery.devicePixelRatioOf(context))
+                                    .round()
+                                    .clamp(200, 600),
                             fit: BoxFit.contain,
                             errorBuilder: (_, _, _) => Icon(
                               Icons.qr_code_2_rounded,
@@ -3084,35 +3058,33 @@ class _PasteCookieDialogState extends State<_PasteCookieDialog> {
   }
 }
 
-/// Ephemeral LAN QR push modal: starts [LanPushServer] on open and strictly
-/// stops it on close / dispose so zero ports stay open when idle.
-class _LanPushQrDialog extends StatefulWidget {
-  const _LanPushQrDialog({
+/// Ephemeral LAN QR backup upload modal: starts [LanPushServer] on open and
+/// strictly stops it on close / dispose so zero ports stay open when idle.
+class _LanBackupQrDialog extends StatefulWidget {
+  const _LanBackupQrDialog({
     required this.sourceManager,
-    required this.onPushApplied,
-    this.initialTabHash = '',
+    required this.onBackupApplied,
   });
 
   final SourceManager sourceManager;
-  final void Function(LanPushPayload payload, LanPushResult result) onPushApplied;
-  final String initialTabHash;
+  final void Function(LanPushResult result) onBackupApplied;
 
   @override
-  State<_LanPushQrDialog> createState() => _LanPushQrDialogState();
+  State<_LanBackupQrDialog> createState() => _LanBackupQrDialogState();
 }
 
-class _LanPushQrDialogState extends State<_LanPushQrDialog> {
+class _LanBackupQrDialogState extends State<_LanBackupQrDialog> {
   late final LanPushServer _server;
-  String? _pushUrl;
+  String? _uploadUrl;
   bool _starting = true;
-  bool _lastPushOk = false;
-  String _statusText = '正在启动局域网推送服务...';
+  bool _lastOk = false;
+  String _statusText = '正在启动局域网服务...';
 
   @override
   void initState() {
     super.initState();
     _server = LanPushServer(
-      onPush: _handleIncomingPush,
+      onPush: _handleIncomingBackup,
       onExportConfig: ({
         required bool includeCredentials,
         required bool includeUserData,
@@ -3142,29 +3114,25 @@ class _LanPushQrDialogState extends State<_LanPushQrDialog> {
         await _server.stop();
         return;
       }
-      final hash = widget.initialTabHash.trim();
-      final url = hash.isNotEmpty ? '$baseUrl#$hash' : baseUrl;
       setState(() {
-        _pushUrl = url;
+        _uploadUrl = baseUrl;
         _starting = false;
-        _statusText = hash == 'backup'
-            ? '手机或电脑连同一 Wi-Fi 扫码，即可上传配置文件恢复或下载全部配置'
-            : '手机连同一 Wi-Fi 扫码，即可推送订阅链接、配置文件、JSON 或网盘 Cookie';
+        _statusText = '同 Wi-Fi 扫码即可上传或下载配置文件';
       });
     } catch (e) {
       if (!mounted) return;
       setState(() {
         _starting = false;
-        _statusText = '局域网服务启动失败：$e';
+        _statusText = '服务启动失败：$e';
       });
     }
   }
 
-  Future<LanPushResult> _handleIncomingPush(LanPushPayload payload) async {
+  Future<LanPushResult> _handleIncomingBackup(LanPushPayload payload) async {
     if (mounted) {
       setState(() {
-        _lastPushOk = false;
-        _statusText = '正在接收并导入手机推送配置...';
+        _lastOk = false;
+        _statusText = '正在恢复配置...';
       });
     }
     final result = await LanPushServer.applyPayloadToSourceManager(
@@ -3173,10 +3141,10 @@ class _LanPushQrDialogState extends State<_LanPushQrDialog> {
     );
     if (mounted) {
       setState(() {
-        _lastPushOk = result.ok;
-        _statusText = result.ok ? '已接收：${result.message}' : '推送失败：${result.message}';
+        _lastOk = result.ok;
+        _statusText = result.ok ? '已恢复：${result.message}' : '恢复失败：${result.message}';
       });
-      widget.onPushApplied(payload, result);
+      widget.onBackupApplied(result);
     }
     return result;
   }
@@ -3184,7 +3152,7 @@ class _LanPushQrDialogState extends State<_LanPushQrDialog> {
   @override
   Widget build(BuildContext context) {
     final p = context.kineo;
-    final url = _pushUrl;
+    final url = _uploadUrl;
 
     return AlertDialog(
       backgroundColor: p.surface,
@@ -3192,12 +3160,10 @@ class _LanPushQrDialogState extends State<_LanPushQrDialog> {
         children: [
           Icon(Icons.qr_code_2_rounded, color: p.red, size: 22),
           const SizedBox(width: 8),
-          Expanded(
+          const Expanded(
             child: Text(
-              widget.initialTabHash.trim() == 'backup'
-                  ? '局域网扫码上传配置'
-                  : '手机扫码局域网推送',
-              style: const TextStyle(fontSize: 17, fontWeight: FontWeight.w700),
+              '扫码上传配置',
+              style: TextStyle(fontSize: 17, fontWeight: FontWeight.w700),
             ),
           ),
         ],
@@ -3264,7 +3230,7 @@ class _LanPushQrDialogState extends State<_LanPushQrDialog> {
                         onPressed: () {
                           Clipboard.setData(ClipboardData(text: url));
                           ScaffoldMessenger.of(context).showSnackBar(
-                            const SnackBar(content: Text('已复制局域网推送地址')),
+                            const SnackBar(content: Text('已复制地址')),
                           );
                         },
                         icon: Icon(
@@ -3285,12 +3251,12 @@ class _LanPushQrDialogState extends State<_LanPushQrDialog> {
                   vertical: 10,
                 ),
                 decoration: BoxDecoration(
-                  color: _lastPushOk
+                  color: _lastOk
                       ? p.success.withValues(alpha: 0.14)
                       : p.surfaceElevated,
                   borderRadius: BorderRadius.circular(10),
                   border: Border.all(
-                    color: _lastPushOk
+                    color: _lastOk
                         ? p.success.withValues(alpha: 0.45)
                         : p.hairline,
                   ),
@@ -3298,32 +3264,24 @@ class _LanPushQrDialogState extends State<_LanPushQrDialog> {
                 child: Row(
                   children: [
                     Icon(
-                      _lastPushOk
+                      _lastOk
                           ? Icons.check_circle_rounded
                           : Icons.cell_tower_rounded,
                       size: 18,
-                      color: _lastPushOk ? p.success : p.textSecondary,
+                      color: _lastOk ? p.success : p.textSecondary,
                     ),
                     const SizedBox(width: 8),
                     Expanded(
                       child: Text(
                         _statusText,
                         style: TextStyle(
-                          color: _lastPushOk ? p.success : p.textSecondary,
+                          color: _lastOk ? p.success : p.textSecondary,
                           fontSize: 12.5,
                           height: 1.4,
                         ),
                       ),
                     ),
                   ],
-                ),
-              ),
-              const SizedBox(height: 8),
-              Text(
-                '关闭此窗口将立即停止本地端口监听',
-                style: TextStyle(
-                  color: p.textMuted,
-                  fontSize: 11.5,
                 ),
               ),
             ],
@@ -3334,7 +3292,7 @@ class _LanPushQrDialogState extends State<_LanPushQrDialog> {
         FilledButton(
           autofocus: true,
           onPressed: () => Navigator.of(context).pop(),
-          child: const Text('完成并关闭服务'),
+          child: const Text('关闭'),
         ),
       ],
     );
@@ -3374,35 +3332,20 @@ class _PasteJsonImportDialogState extends State<_PasteJsonImportDialog> {
     final p = context.kineo;
     return AlertDialog(
       backgroundColor: p.surface,
-      title: const Text('粘贴 JSON 导入配置'),
+      title: const Text('粘贴 JSON 导入'),
       content: SizedBox(
         width: 520,
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Text(
-              '支持直接粘贴整份 kineo_sources.json、带注释的 TVBox JSON 或 Base64 文本。',
-              style: TextStyle(
-                color: p.textSecondary,
-                fontSize: 12.5,
-                height: 1.45,
-              ),
-            ),
-            const SizedBox(height: 12),
-            TextField(
-              controller: _ctrl,
-              maxLines: 10,
-              style: const TextStyle(fontSize: 12.5, height: 1.4),
-              decoration: InputDecoration(
-                hintText: '{\n  "sites": [ ... ],\n  "lives": [ ... ]\n}',
-                errorText: _errorText.isNotEmpty ? _errorText : null,
-              ),
-              onChanged: (_) {
-                if (_errorText.isNotEmpty) setState(() => _errorText = '');
-              },
-            ),
-          ],
+        child: TextField(
+          controller: _ctrl,
+          maxLines: 10,
+          style: const TextStyle(fontSize: 12.5, height: 1.4),
+          decoration: InputDecoration(
+            hintText: '{\n  "sites": [ ... ],\n  "lives": [ ... ]\n}',
+            errorText: _errorText.isNotEmpty ? _errorText : null,
+          ),
+          onChanged: (_) {
+            if (_errorText.isNotEmpty) setState(() => _errorText = '');
+          },
         ),
       ),
       actions: [
@@ -3413,7 +3356,7 @@ class _PasteJsonImportDialogState extends State<_PasteJsonImportDialog> {
         FilledButton.icon(
           onPressed: _submit,
           icon: const Icon(Icons.file_download_done_rounded, size: 18),
-          label: const Text('一键解析导入'),
+          label: const Text('导入'),
         ),
       ],
     );
@@ -3570,7 +3513,7 @@ class _ConfigImportConfirmDialogState
                 children: [
                   KineoFocusPill(
                     key: const ValueKey('config_import_mode_merge'),
-                    label: '合并导入（保留现有，推荐）',
+                    label: '合并导入',
                     selected: _mode == ConfigImportMode.merge,
                     showSelectedCheck: true,
                     fontSize: 12,
@@ -3585,7 +3528,7 @@ class _ConfigImportConfirmDialogState
                   ),
                   KineoFocusPill(
                     key: const ValueKey('config_import_mode_replace'),
-                    label: '覆盖导入（完全替换）',
+                    label: '覆盖导入',
                     selected: _mode == ConfigImportMode.replace,
                     showSelectedCheck: true,
                     fontSize: 12,

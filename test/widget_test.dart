@@ -158,10 +158,11 @@ void main() {
 
     expect(find.text('影院设置'), findsOneWidget);
     expect(find.text('TV / 快捷操作'), findsNothing);
+    expect(find.text('外观与主题'), findsNothing);
     expect(find.text('配置备份与恢复'), findsOneWidget);
     expect(find.text('站源与订阅'), findsOneWidget);
-    expect(find.text('网盘绑定 (夸克 / UC / 百度)'), findsOneWidget);
-    expect(find.text('Kineo v1.0.19 · 跨平台原生 4K 影院'), findsOneWidget);
+    expect(find.text('网盘绑定'), findsOneWidget);
+    expect(find.text('Kineo v1.0.20'), findsOneWidget);
   });
 
   testWidgets('KineoApp renders mobile bottom bar on narrow screen',
@@ -525,31 +526,18 @@ void main() {
 
     expect(find.byKey(const ValueKey('settings_quick_quark_qr')), findsNothing);
     expect(find.byKey(const ValueKey('settings_quick_lan_push')), findsNothing);
+    expect(find.text('外观与主题'), findsNothing);
+    expect(find.byKey(const ValueKey('settings_theme_dark')), findsNothing);
+    expect(find.byKey(const ValueKey('rail_theme_toggle')), findsOneWidget);
 
-    final darkThemeFinder = find.byKey(const ValueKey('settings_theme_dark'));
-    final lightThemeFinder = find.byKey(const ValueKey('settings_theme_light'));
-    expect(darkThemeFinder, findsOneWidget);
-    expect(lightThemeFinder, findsOneWidget);
-
-    // First focus in Settings lands on the first theme option (深色).
+    // First focus in Settings lands cleanly inside SettingsPage content while rail stays collapsed.
     final primaryCtx = FocusManager.instance.primaryFocus?.context;
     expect(primaryCtx, isNotNull);
-    final focusedInsideDark = find.descendant(
-      of: darkThemeFinder,
+    final focusedInsideSettings = find.descendant(
+      of: find.byType(SettingsPage),
       matching: find.byElementPredicate((e) => e == primaryCtx),
     );
-    expect(focusedInsideDark, findsOneWidget);
-
-    // Pressing arrowRight moves focus cleanly to the second theme option (亮色).
-    await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
-    await tester.pump(const Duration(milliseconds: 120));
-    final secondCtx = FocusManager.instance.primaryFocus?.context;
-    expect(secondCtx, isNotNull);
-    final focusedInsideLight = find.descendant(
-      of: lightThemeFinder,
-      matching: find.byElementPredicate((e) => e == secondCtx),
-    );
-    expect(focusedInsideLight, findsOneWidget);
+    expect(focusedInsideSettings, findsOneWidget);
     expect(_railWidth(tester), closeTo(72.0, 1.0));
   });
 
@@ -1787,18 +1775,18 @@ void main() {
     expect(Theme.of(lightCtx).brightness, Brightness.light);
     expect(KineoPalette.of(lightCtx).canvas, KineoPalette.light.canvas);
 
-    // Navigate to Settings and verify 3-way selector (dark / light / system).
+    // Navigate to Settings and verify 外观与主题 is removed (theme toggle lives in sidebar only).
     await tester.tap(find.text('导入订阅'));
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 260));
-    expect(find.text('外观与主题'), findsOneWidget);
-    expect(find.text('当前：晨雾白画廊亮色主题'), findsOneWidget);
+    expect(find.text('外观与主题'), findsNothing);
+    expect(find.byKey(const ValueKey('rail_theme_toggle')), findsOneWidget);
 
-    // Switch to Follow System & verify platform brightness reactivity.
+    // Verify system mode reactivity at SourceManager level & persistence of light mode.
     tester.platformDispatcher.platformBrightnessTestValue = Brightness.dark;
     addTearDown(tester.platformDispatcher.clearPlatformBrightnessTestValue);
 
-    await tester.tap(find.byKey(const ValueKey('settings_theme_system')));
+    await tester.runAsync(() => manager.setThemeMode(KineoThemeMode.system));
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 280));
     expect(manager.themeMode, KineoThemeMode.system);
@@ -1816,8 +1804,8 @@ void main() {
       Brightness.light,
     );
 
-    // Switch back to explicit dark from Settings, then verify persistence on reload.
-    await tester.tap(find.byKey(const ValueKey('settings_theme_light')));
+    // Switch to explicit light mode and verify persistence on reload.
+    await tester.runAsync(() => manager.setThemeMode(KineoThemeMode.light));
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 260));
     expect(storage.themeMode, KineoThemeMode.light);
@@ -1830,8 +1818,7 @@ void main() {
     expect(reloaded!.themeMode, KineoThemeMode.light);
 
     // Mobile narrow viewport (390x844) with a fresh cold-boot KineoApp key:
-    // verify persisted light theme restores on launch, mobile top-bar quick
-    // toggle works, and Settings theme card renders with zero overflow.
+    // verify persisted light theme restores on launch and mobile top-bar quick toggle works.
     tester.view.physicalSize = const Size(390, 844);
     await tester.pumpWidget(
       KineoApp(
@@ -1868,7 +1855,7 @@ void main() {
     await tester.tap(find.text('设置').last);
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 260));
-    expect(find.text('外观与主题'), findsOneWidget);
+    expect(find.text('外观与主题'), findsNothing);
     expect(tester.takeException(), isNull);
   });
 }

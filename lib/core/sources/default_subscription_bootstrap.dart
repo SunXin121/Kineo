@@ -51,6 +51,8 @@ class DefaultSubscriptionBootstrap {
     }
   }
 
+  static final RegExp _gistIdRegex = RegExp(r'[a-f0-9]{20,}');
+
   /// Returns true when [currentSub] is empty or belongs to any current
   /// official Kineo built-in subscription URL.
   static bool isOfficialBuiltinSubUrl(String currentSub, String targetUrl) {
@@ -60,7 +62,7 @@ class DefaultSubscriptionBootstrap {
     if (target.isNotEmpty && cur == target) return true;
     final lower = cur.toLowerCase();
     if (lower.contains('kineo_sources')) return true;
-    final gistIdMatch = RegExp(r'[a-f0-9]{20,}').firstMatch(target.toLowerCase());
+    final gistIdMatch = _gistIdRegex.firstMatch(target.toLowerCase());
     if (gistIdMatch != null && lower.contains(gistIdMatch.group(0)!)) {
       return true;
     }

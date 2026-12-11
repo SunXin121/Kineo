@@ -64,12 +64,21 @@ class BrowsePageState extends State<BrowsePage> {
   String _previewCategoryId = '';
   MediaMeta? _previewMeta;
   String _lastMetaKey = '';
+  final ValueNotifier<({VodItem? item, MediaMeta? meta})> _previewNotifier =
+      ValueNotifier<({VodItem? item, MediaMeta? meta})>(
+    (item: null, meta: null),
+  );
+  Timer? _metaDebounceTimer;
+  int _lastCategoriesLen = -1;
+  int _lastSitesLen = -1;
 
   @override
   void initState() {
     super.initState();
     _ownsScrollController = widget.scrollController == null;
     _scrollController = widget.scrollController ?? ScrollController();
+    _lastCategoriesLen = widget.sourceManager.homeData.categories.length;
+    _lastSitesLen = widget.sourceManager.sites.length;
     widget.sourceManager.addListener(_onManagerChanged);
     _scrollController.addListener(_onScroll);
     _syncFilterRowNodes(_filterGroups);
@@ -80,6 +89,8 @@ class BrowsePageState extends State<BrowsePage> {
   void dispose() {
     _settleTimer?.cancel();
     _transientWindowTimer?.cancel();
+    _metaDebounceTimer?.cancel();
+    _previewNotifier.dispose();
     widget.sourceManager.removeListener(_onManagerChanged);
     _scrollController.removeListener(_onScroll);
     if (_ownsScrollController) {
@@ -355,22 +366,31 @@ class BrowsePageState extends State<BrowsePage> {
   void _onManagerChanged() {
     if (!mounted) return;
     final activeKey = widget.sourceManager.activeSite?.key ?? '';
+    final catLen = widget.sourceManager.homeData.categories.length;
+    final sitesLen = widget.sourceManager.sites.length;
     if (activeKey != _lastSiteKey) {
+      _lastCategoriesLen = catLen;
+      _lastSitesLen = sitesLen;
       _syncSiteAndLoad();
-    } else if (_selectedTypeId.isEmpty &&
-        widget.sourceManager.homeData.categories.isNotEmpty) {
+    } else if (_selectedTypeId.isEmpty && catLen > 0) {
+      _lastCategoriesLen = catLen;
+      _lastSitesLen = sitesLen;
       _syncSiteAndLoad();
-    } else {
+    } else if (catLen != _lastCategoriesLen || sitesLen != _lastSitesLen) {
+      _lastCategoriesLen = catLen;
+      _lastSitesLen = sitesLen;
       setState(() {});
     }
   }
 
   void _syncSiteAndLoad() {
     _lastSiteKey = widget.sourceManager.activeSite?.key ?? '';
+    _metaDebounceTimer?.cancel();
     _previewItem = null;
     _previewCategoryId = '';
     _previewMeta = null;
     _lastMetaKey = '';
+    _previewNotifier.value = (item: null, meta: null);
     _settleTimer?.cancel();
     _transientWindowTimer?.cancel();
     _recentTransientSwitch = false;
@@ -391,7 +411,7 @@ class BrowsePageState extends State<BrowsePage> {
         _items
           ..clear()
           ..addAll(widget.sourceManager.homeData.items);
-        if (_items.isNotEmpty) _updatePreview(_items.first, notify: false);
+        if (_items.isNotEmpty) _updatePreview(_items.first, immediateMeta: true);
       });
     }
   }
@@ -568,7 +588,7 @@ class BrowsePageState extends State<BrowsePage> {
                   _previewItem == null ||
                   _previewCategoryId != _selectedTypeId)) {
             _previewCategoryId = _selectedTypeId;
-            _updatePreview(_items.first, notify: false);
+            _updatePreview(_items.first, immediateMeta: true);
           }
         }
       });
@@ -587,20 +607,36 @@ class BrowsePageState extends State<BrowsePage> {
     }
   }
 
-  void _updatePreview(VodItem item, {bool notify = true}) {
+  void _updatePreview(VodItem item, {bool immediateMeta = false}) {
+    final sameItem = _previewItem?.vodKey == item.vodKey;
     _previewItem = item;
     final key = '${item.title}|${item.year}';
     if (key != _lastMetaKey) {
       _lastMetaKey = key;
       _previewMeta = null;
-      widget.sourceManager.mediaMetaService
-          .fetchMeta(item.title, rawYear: item.year)
-          .then((meta) {
-        if (!mounted || _lastMetaKey != key) return;
-        setState(() => _previewMeta = meta);
-      }).catchError((_) {});
+      _previewNotifier.value = (item: item, meta: null);
+      _metaDebounceTimer?.cancel();
+      void runFetch() {
+        widget.sourceManager.mediaMetaService
+            .fetchMeta(item.title, rawYear: item.year)
+            .then((meta) {
+          if (!mounted || _lastMetaKey != key) return;
+          _previewMeta = meta;
+          _previewNotifier.value = (item: _previewItem, meta: meta);
+        }).catchError((_) {});
+      }
+
+      if (immediateMeta) {
+        runFetch();
+      } else {
+        _metaDebounceTimer = Timer(
+          const Duration(milliseconds: 85),
+          runFetch,
+        );
+      }
+    } else if (!sameItem) {
+      _previewNotifier.value = (item: item, meta: _previewMeta);
     }
-    if (notify && mounted) setState(() {});
   }
 
   String _buildFilterSummary() {
@@ -634,7 +670,8 @@ class BrowsePageState extends State<BrowsePage> {
     final leftPad = isWide ? 32.0 : 16.0;
     final rightPad = (isWide ? 32.0 : 16.0) + rightInset;
     final categories = widget.sourceManager.homeData.categories;
-    final preview = _previewItem ?? (_items.isNotEmpty ? _items.first : null);
+    final hasPreviewCandidate =
+        (_previewItem ?? (_items.isNotEmpty ? _items.first : null)) != null;
     final columns = isWide
         ? (MediaQuery.sizeOf(context).width >= 1240 ? 6 : 5)
         : 3;
@@ -651,67 +688,74 @@ class BrowsePageState extends State<BrowsePage> {
       slivers: [
         SliverToBoxAdapter(
           key: const ValueKey('browse_hero_backdrop'),
-          child: preview == null
-              ? const SizedBox.shrink()
-              : CinemaBackdrop(
-                  title: preview.title,
-                  posterUrl: preview.posterUrl,
-                  meta: _previewMeta,
-                  height: heroHeight,
-                  compact: true,
-                  overlay: Padding(
-                    padding: EdgeInsets.fromLTRB(
-                      leftPad,
-                      (_filterOpen ? 10 : 18) + topInset,
-                      rightPad,
-                      _filterOpen ? 12 : 18,
-                    ),
-                    child: Align(
-                      alignment: Alignment.bottomLeft,
-                      child: ConstrainedBox(
-                        constraints: BoxConstraints(
-                          maxWidth: isWide ? 540 : double.infinity,
-                        ),
-                        child: Column(
-                          mainAxisSize: MainAxisSize.min,
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
+          child: ValueListenableBuilder<({VodItem? item, MediaMeta? meta})>(
+            valueListenable: _previewNotifier,
+            builder: (_, state, _) {
+              final preview =
+                  state.item ?? (_items.isNotEmpty ? _items.first : null);
+              final previewMeta = state.meta;
+              if (preview == null) return const SizedBox.shrink();
+              return CinemaBackdrop(
+                title: preview.title,
+                posterUrl: preview.posterUrl,
+                meta: previewMeta,
+                height: heroHeight,
+                compact: true,
+                overlay: Padding(
+                  padding: EdgeInsets.fromLTRB(
+                    leftPad,
+                    (_filterOpen ? 10 : 18) + topInset,
+                    rightPad,
+                    _filterOpen ? 12 : 18,
+                  ),
+                  child: Align(
+                    alignment: Alignment.bottomLeft,
+                    child: ConstrainedBox(
+                      constraints: BoxConstraints(
+                        maxWidth: isWide ? 540 : double.infinity,
+                      ),
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            TitleCleaner.cleanTitle(preview.title),
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              color: p.textPrimary,
+                              fontSize: isWide ? (_filterOpen ? 20 : 24) : 18,
+                              fontWeight: FontWeight.w800,
+                            ),
+                          ),
+                          if (!_filterOpen) ...[
+                            const SizedBox(height: 6),
                             Text(
-                              TitleCleaner.cleanTitle(preview.title),
-                              maxLines: 1,
+                              (previewMeta?.overview.isNotEmpty == true)
+                                  ? previewMeta!.overview
+                                  : (TitleCleaner.cleanRemarks(preview.remarks)
+                                          .isNotEmpty
+                                      ? TitleCleaner.cleanRemarks(
+                                          preview.remarks,
+                                        )
+                                      : preview.siteName),
+                              maxLines: 2,
                               overflow: TextOverflow.ellipsis,
                               style: TextStyle(
-                                color: p.textPrimary,
-                                fontSize: isWide ? (_filterOpen ? 20 : 24) : 18,
-                                fontWeight: FontWeight.w800,
+                                color: p.textSecondary,
+                                fontSize: 13,
+                                height: 1.45,
                               ),
                             ),
-                            if (!_filterOpen) ...[
-                              const SizedBox(height: 6),
-                              Text(
-                                (_previewMeta?.overview.isNotEmpty == true)
-                                    ? _previewMeta!.overview
-                                    : (TitleCleaner.cleanRemarks(preview.remarks)
-                                            .isNotEmpty
-                                        ? TitleCleaner.cleanRemarks(
-                                            preview.remarks,
-                                          )
-                                        : preview.siteName),
-                                maxLines: 2,
-                                overflow: TextOverflow.ellipsis,
-                                style: TextStyle(
-                                  color: p.textSecondary,
-                                  fontSize: 13,
-                                  height: 1.45,
-                                ),
-                              ),
-                            ],
                           ],
-                        ),
+                        ],
                       ),
                     ),
                   ),
                 ),
+              );
+            },
+          ),
         ),
 
         // Category pills (280ms debounced focus-to-switch on TV D-Pad) + Filter toggle
@@ -719,7 +763,7 @@ class BrowsePageState extends State<BrowsePage> {
           SliverToBoxAdapter(
             key: const ValueKey('browse_category_strip'),
             child: Padding(
-              padding: EdgeInsets.only(top: preview == null ? topInset : 0),
+              padding: EdgeInsets.only(top: !hasPreviewCandidate ? topInset : 0),
               child: SizedBox(
                 height: 56,
                 child: Row(
@@ -727,6 +771,7 @@ class BrowsePageState extends State<BrowsePage> {
                     Expanded(
                       child: ListView.separated(
                         scrollDirection: Axis.horizontal,
+                        addAutomaticKeepAlives: false,
                         padding: EdgeInsets.fromLTRB(leftPad, 9, 10, 9),
                         itemCount: categories.length,
                         separatorBuilder: (_, _) => const SizedBox(width: 10),
@@ -1038,6 +1083,7 @@ class BrowsePageState extends State<BrowsePage> {
                   return card;
                 },
                 childCount: _items.length,
+                addAutomaticKeepAlives: false,
               ),
             ),
           ),

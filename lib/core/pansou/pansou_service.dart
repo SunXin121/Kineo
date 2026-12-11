@@ -27,8 +27,8 @@ class PansouException implements Exception {
 }
 
 /// Complete PanSou API client ported from `moontv-desktop/src-tauri/src/pansou.rs`:
-/// - `POST /api/auth/login` with cached Bearer token & 401 single retry
-/// - `POST /api/search` (`res: "merge"`, `cloud_types`, `refresh`)
+/// - `POST /api/auth/login` with cached Bearer token, in-flight login deduplication & 401 single retry
+/// - `POST /api/search` (`res: "merge"`, `cloud_types`, `refresh`) with in-flight deduplication & background-isolate JSON decoding
 /// - `GET /api/health` (10s timeout)
 /// - Keyword blacklist & enabled cloud-type filtering
 class PansouService {
@@ -37,16 +37,20 @@ class PansouService {
     HttpClient? httpClient,
   }) : _http = httpClient ?? HttpClient();
 
+  static final RegExp _trailingSlashRe = RegExp(r'/+$');
+
   final StorageService storage;
   final HttpClient _http;
   _CachedAuthToken? _cachedToken;
+  Future<String?>? _loginInFlight;
+  final Map<String, Future<PansouSearchResult>> _searchInFlight = {};
 
   void clearToken() {
     _cachedToken = null;
   }
 
   static String normalizeBaseUrl(String raw) {
-    var s = raw.trim().replaceAll(RegExp(r'/+$'), '');
+    var s = raw.trim().replaceAll(_trailingSlashRe, '');
     if (s.isEmpty) {
       throw const PansouException('请先在设置页配置 PanSou 盘搜 API 地址');
     }
@@ -78,57 +82,134 @@ class PansouService {
       return cached.token;
     }
 
-    final resp = await _http.postResponse(
-      '$baseUrl/api/auth/login',
-      data: {'username': user, 'password': pass},
-      receiveTimeout: const Duration(seconds: 15),
-      validateStatus: (_) => true,
-    );
+    if (!forceRefresh && _loginInFlight != null) {
+      return _loginInFlight!;
+    }
 
-    final status = resp.statusCode ?? 0;
-    final rawText = resp.data ?? '';
-    dynamic parsed;
+    final future = () async {
+      final resp = await _http.postResponse(
+        '$baseUrl/api/auth/login',
+        data: {'username': user, 'password': pass},
+        receiveTimeout: const Duration(seconds: 15),
+        validateStatus: (_) => true,
+      );
+
+      final status = resp.statusCode ?? 0;
+      final rawText = resp.data ?? '';
+      dynamic parsed;
+      try {
+        parsed = HttpClient.decodeLenientJson(rawText);
+      } catch (_) {
+        parsed = null;
+      }
+
+      if (status < 200 || status >= 300) {
+        final errMsg =
+            _extractErrorString(parsed) ?? 'PanSou 登录失败 (HTTP $status)';
+        throw PansouException(errMsg);
+      }
+
+      final map = parsed is Map
+          ? Map<String, dynamic>.from(parsed)
+          : <String, dynamic>{};
+      final inner = map['data'] is Map
+          ? Map<String, dynamic>.from(map['data'] as Map)
+          : map;
+      final token = (inner['token'] ?? '').toString().trim();
+      if (token.isEmpty) {
+        throw const PansouException('PanSou 登录未返回 token');
+      }
+      final exp = inner['expires_at'] is num
+          ? (inner['expires_at'] as num).toInt()
+          : (inner['expiresAt'] is num
+              ? (inner['expiresAt'] as num).toInt()
+              : nowSec + 3600);
+
+      _cachedToken = _CachedAuthToken(
+        apiUrl: baseUrl,
+        username: user,
+        token: token,
+        expiresAtSec: exp,
+      );
+      return token;
+    }();
+
+    _loginInFlight = future;
     try {
-      parsed = HttpClient.decodeLenientJson(rawText);
-    } catch (_) {
-      parsed = null;
+      return await future;
+    } finally {
+      if (identical(_loginInFlight, future)) {
+        _loginInFlight = null;
+      }
     }
+  }
 
-    if (status < 200 || status >= 300) {
-      final errMsg = _extractErrorString(parsed) ?? 'PanSou 登录失败 (HTTP $status)';
-      throw PansouException(errMsg);
+  /// Returns all natively supported cloud drives that currently have credentials
+  /// configured in [storage]. Falls back to all supported drives (`quark`, `uc`,
+  /// `baidu`) when no cloud account has been bound yet.
+  List<String> resolveDefaultCloudTypes() {
+    if (storage.isInitialized) {
+      final configured = <String>[
+        if (storage.quarkCookie.trim().isNotEmpty) 'quark',
+        if (storage.ucCookie.trim().isNotEmpty) 'uc',
+        if (storage.baiduCookie.trim().isNotEmpty) 'baidu',
+      ];
+      if (configured.isNotEmpty) {
+        return configured;
+      }
     }
-
-    final map = parsed is Map ? Map<String, dynamic>.from(parsed) : <String, dynamic>{};
-    final inner = map['data'] is Map
-        ? Map<String, dynamic>.from(map['data'] as Map)
-        : map;
-    final token = (inner['token'] ?? '').toString().trim();
-    if (token.isEmpty) {
-      throw const PansouException('PanSou 登录未返回 token');
-    }
-    final exp = inner['expires_at'] is num
-        ? (inner['expires_at'] as num).toInt()
-        : (inner['expiresAt'] is num
-            ? (inner['expiresAt'] as num).toInt()
-            : nowSec + 3600);
-
-    _cachedToken = _CachedAuthToken(
-      apiUrl: baseUrl,
-      username: user,
-      token: token,
-      expiresAtSec: exp,
-    );
-    return token;
+    return PansouCloudCatalog.supportedCloudCodes.toList();
   }
 
   /// Searches PanSou (`POST {baseUrl}/api/search`) and applies keyword blacklist
-  /// & enabled cloud-type filtering.
+  /// & cloud-type filtering. Defaults to all configured cloud drives when
+  /// [cloudTypes] is omitted.
   Future<PansouSearchResult> search(
     String keyword, {
     List<String>? cloudTypes,
     bool refresh = false,
     PansouSettings? settingsOverride,
+  }) {
+    return _searchInternal(
+      keyword,
+      cloudTypes: cloudTypes,
+      refresh: refresh,
+      settingsOverride: settingsOverride,
+    );
+  }
+
+  /// Cancellation-aware companion to [search] that delegates to [search] on
+  /// subclasses so test overrides remain 100% compatible.
+  Future<PansouSearchResult> searchCancelable(
+    String keyword, {
+    List<String>? cloudTypes,
+    bool refresh = false,
+    PansouSettings? settingsOverride,
+    CancelToken? cancelToken,
+  }) {
+    if (runtimeType != PansouService || cancelToken == null) {
+      return search(
+        keyword,
+        cloudTypes: cloudTypes,
+        refresh: refresh,
+        settingsOverride: settingsOverride,
+      );
+    }
+    return _searchInternal(
+      keyword,
+      cloudTypes: cloudTypes,
+      refresh: refresh,
+      settingsOverride: settingsOverride,
+      cancelToken: cancelToken,
+    );
+  }
+
+  Future<PansouSearchResult> _searchInternal(
+    String keyword, {
+    List<String>? cloudTypes,
+    bool refresh = false,
+    PansouSettings? settingsOverride,
+    CancelToken? cancelToken,
   }) async {
     final cfg = settingsOverride ?? _effectiveSettings;
     if (!cfg.enabled) {
@@ -138,25 +219,52 @@ class PansouService {
     if (kw.isEmpty) return PansouSearchResult.empty;
 
     final baseUrl = normalizeBaseUrl(cfg.apiUrl);
-    final enabledSet = cfg.enabledCloudTypes
-        .map(PansouCloudCatalog.normalizeCloudCode)
-        .where(PansouCloudCatalog.supportedCloudCodes.contains)
-        .toSet();
-    if (enabledSet.isEmpty) {
-      throw const PansouException('尚未启用任何网盘，请先在「设置 → PanSou 盘搜」中启用至少一个网盘');
-    }
-
     final effectiveClouds = (cloudTypes != null && cloudTypes.isNotEmpty)
         ? cloudTypes
             .map(PansouCloudCatalog.normalizeCloudCode)
-            .where(enabledSet.contains)
+            .where(PansouCloudCatalog.supportedCloudCodes.contains)
             .toSet()
             .toList()
-        : enabledSet.toList();
+        : resolveDefaultCloudTypes();
     if (effectiveClouds.isEmpty) {
-      throw const PansouException('所选网盘均未启用，请先在设置中启用对应网盘');
+      throw const PansouException('请选择至少一个支持的网盘进行搜索');
     }
 
+    final inflightKey =
+        '$baseUrl|$kw|${effectiveClouds.join(",")}|${cfg.keywordBlacklist.join(",")}';
+    if (!refresh && cancelToken == null) {
+      final existing = _searchInFlight[inflightKey];
+      if (existing != null) return existing;
+    }
+
+    final future = _executeSearch(
+      baseUrl: baseUrl,
+      kw: kw,
+      effectiveClouds: effectiveClouds,
+      refresh: refresh,
+      cfg: cfg,
+      cancelToken: cancelToken,
+    );
+    if (!refresh && cancelToken == null) {
+      _searchInFlight[inflightKey] = future;
+    }
+    try {
+      return await future;
+    } finally {
+      if (identical(_searchInFlight[inflightKey], future)) {
+        _searchInFlight.remove(inflightKey);
+      }
+    }
+  }
+
+  Future<PansouSearchResult> _executeSearch({
+    required String baseUrl,
+    required String kw,
+    required List<String> effectiveClouds,
+    required bool refresh,
+    required PansouSettings cfg,
+    CancelToken? cancelToken,
+  }) async {
     for (var attempt = 0; attempt < 2; attempt++) {
       final token = await _getAuthToken(
         baseUrl,
@@ -181,8 +289,10 @@ class PansouService {
           headers: headers,
           receiveTimeout: const Duration(seconds: 30),
           validateStatus: (_) => true,
+          cancelToken: cancelToken,
         );
       } on DioException catch (e) {
+        if (e.type == DioExceptionType.cancel) rethrow;
         throw PansouException(_formatDioError(e));
       }
 
@@ -195,7 +305,7 @@ class PansouService {
       final rawText = resp.data ?? '';
       dynamic decoded;
       try {
-        decoded = HttpClient.decodeLenientJson(rawText);
+        decoded = await HttpClient.decodeLenientJsonAsync(rawText);
       } catch (_) {
         decoded = null;
       }

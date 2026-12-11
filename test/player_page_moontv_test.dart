@@ -2,6 +2,7 @@ import 'dart:io';
 
 import 'package:kineo/core/metadata/media_meta_service.dart';
 import 'package:kineo/core/models/media_meta.dart';
+import 'package:kineo/core/models/playback_models.dart';
 import 'package:kineo/core/models/site_config.dart';
 import 'package:kineo/core/models/vod_item.dart';
 import 'package:kineo/core/sources/cms_source_engine.dart';
@@ -455,24 +456,65 @@ void main() {
         );
         await tester.pumpAndSettle();
 
-        // 1. Decluttered bottom OSD: essential items exist, moved items do NOT clutter bottom bar!
+        // 1. Decluttered bottom OSD: ±10s seek, danmaku switch + settings icons, speed & more;
+        //    音轨/字幕 moved into 更多; 弹幕源 / 盘搜换源 do NOT clutter bottom bar!
+        expect(find.byKey(const ValueKey('osd_play_pause_btn')), findsOneWidget);
+        expect(find.byKey(const ValueKey('osd_rewind_10_btn')), findsOneWidget);
+        expect(find.byKey(const ValueKey('osd_forward_10_btn')), findsOneWidget);
         expect(find.byKey(const ValueKey('osd_danmaku_toggle_btn')), findsOneWidget);
-        expect(find.byKey(const ValueKey('osd_tracks_btn')), findsOneWidget);
+        expect(find.byKey(const ValueKey('osd_danmaku_settings_btn')), findsOneWidget);
+        expect(find.byKey(const ValueKey('osd_tracks_btn')), findsNothing);
         expect(find.byKey(const ValueKey('osd_speed_btn')), findsOneWidget);
         expect(find.byKey(const ValueKey('osd_more_btn')), findsOneWidget);
         expect(find.text('弹幕设置'), findsNothing);
         expect(find.text('弹幕源'), findsNothing);
         expect(find.text('盘搜换源'), findsNothing);
 
+        // Embedded utility bar keeps 复制链接 / 快捷键 / 隐藏 and omits 片头片尾 & 自动连播
+        expect(find.text('复制链接'), findsOneWidget);
+        expect(find.text('快捷键'), findsOneWidget);
+        expect(find.text('隐藏'), findsOneWidget);
+        expect(
+          find.byKey(const ValueKey('player_skip_intro_outro_btn')),
+          findsNothing,
+        );
+        expect(
+          find.byKey(const ValueKey('player_auto_next_btn')),
+          findsNothing,
+        );
+        expect(find.text('片头片尾'), findsNothing);
+        expect(find.text('自动连播'), findsNothing);
+
         // 2. Right 3-tab panel (选集 | 换源 | 弹幕)
         expect(find.byKey(const ValueKey('player_tab_episodes')), findsOneWidget);
         expect(find.byKey(const ValueKey('player_tab_sources')), findsOneWidget);
         expect(find.byKey(const ValueKey('player_tab_danmaku')), findsOneWidget);
 
-        // Switch to episode 2 in 选集 tab
+        // Switch to episode 2 in 选集 tab & verify normal symmetric transport order:
+        // Prev | -10s | Play/Pause | +10s | Next
         await tester.tap(find.text('第02集'));
         await tester.pumpAndSettle();
         expect(find.textContaining('第02集'), findsAtLeastNWidgets(1));
+
+        final prevRect = tester.getRect(
+          find.byKey(const ValueKey('osd_prev_episode_btn')),
+        );
+        final rewindRect = tester.getRect(
+          find.byKey(const ValueKey('osd_rewind_10_btn')),
+        );
+        final playRect = tester.getRect(
+          find.byKey(const ValueKey('osd_play_pause_btn')),
+        );
+        final forwardRect = tester.getRect(
+          find.byKey(const ValueKey('osd_forward_10_btn')),
+        );
+        final nextRect = tester.getRect(
+          find.byKey(const ValueKey('osd_next_episode_btn')),
+        );
+        expect(prevRect.right, lessThanOrEqualTo(rewindRect.left));
+        expect(rewindRect.right, lessThanOrEqualTo(playRect.left));
+        expect(playRect.right, lessThanOrEqualTo(forwardRect.left));
+        expect(forwardRect.right, lessThanOrEqualTo(nextRect.left));
 
         // Switch to 换源 tab & verify multi-site candidate appears, then switch in-place
         await tester.tap(find.byKey(const ValueKey('player_tab_sources')));
@@ -722,5 +764,272 @@ void main() {
         expect(tester.takeException(), isNull);
       },
     );
+
+    testWidgets(
+      'mobile portrait expired cloud share error card renders above OSD, stays unclipped, and buttons are clickable',
+      (tester) async {
+        tester.view.physicalSize = const Size(390, 844);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.resetPhysicalSize);
+        addTearDown(tester.view.resetDevicePixelRatio);
+
+        final fx = await buildFixture();
+
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: KineoTheme.dark(),
+            home: PlayerPage.vod(
+              sourceManager: fx.manager,
+              vod: fx.vod,
+              debugDisableNativePlayer: true,
+              debugInitialErrorMessage: '该分享链接已失效、被取消或提取码错误',
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        final errorCard = find.byKey(const ValueKey('player_error_card'));
+        final retryBtn = find.byKey(const ValueKey('player_error_retry_btn'));
+        final switchBtn =
+            find.byKey(const ValueKey('player_error_switch_source_btn'));
+
+        expect(errorCard, findsOneWidget);
+        expect(retryBtn, findsOneWidget);
+        expect(switchBtn, findsOneWidget);
+        expect(find.text('该分享链接已失效、被取消或提取码错误'), findsOneWidget);
+
+        // Card & buttons stay strictly inside screen bounds without clipping
+        final cardRect = tester.getRect(errorCard);
+        final switchRect = tester.getRect(switchBtn);
+        expect(cardRect.left, greaterThanOrEqualTo(0));
+        expect(cardRect.right, lessThanOrEqualTo(390));
+        expect(switchRect.bottom, lessThanOrEqualTo(cardRect.bottom));
+
+        // Tapping 换源 on the error card succeeds (not blocked by OSD!) and activates 换源 tab
+        await tester.tap(switchBtn);
+        await tester.pumpAndSettle();
+        expect(find.text('多站源智能换源'), findsOneWidget);
+        expect(tester.takeException(), isNull);
+      },
+    );
+
+    testWidgets(
+      'mobile portrait player bottom OSD buttons fit cleanly without crowding or overflow and 音轨/字幕 is reachable via 更多',
+      (tester) async {
+        tester.view.physicalSize = const Size(390, 844);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.resetPhysicalSize);
+        addTearDown(tester.view.resetDevicePixelRatio);
+
+        final fx = await buildFixture();
+
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: KineoTheme.dark(),
+            home: PlayerPage.vod(
+              sourceManager: fx.manager,
+              vod: fx.vod,
+              debugDisableNativePlayer: true,
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        final rewindBtn = find.byKey(const ValueKey('osd_rewind_10_btn'));
+        final playBtn = find.byKey(const ValueKey('osd_play_pause_btn'));
+        final forwardBtn = find.byKey(const ValueKey('osd_forward_10_btn'));
+        final danmakuBtn = find.byKey(const ValueKey('osd_danmaku_toggle_btn'));
+        final danmakuSettingsBtn =
+            find.byKey(const ValueKey('osd_danmaku_settings_btn'));
+        final speedBtn = find.byKey(const ValueKey('osd_speed_btn'));
+        final moreBtn = find.byKey(const ValueKey('osd_more_btn'));
+        final fsBtn = find.byKey(const ValueKey('osd_fullscreen_btn'));
+
+        expect(rewindBtn, findsOneWidget);
+        expect(playBtn, findsOneWidget);
+        expect(forwardBtn, findsOneWidget);
+        expect(danmakuBtn, findsOneWidget);
+        expect(danmakuSettingsBtn, findsOneWidget);
+        expect(speedBtn, findsOneWidget);
+        expect(moreBtn, findsOneWidget);
+        expect(fsBtn, findsOneWidget);
+        // 音轨/字幕 always lives inside 更多 sheet
+        expect(find.byKey(const ValueKey('osd_tracks_btn')), findsNothing);
+
+        final rewindRect = tester.getRect(rewindBtn);
+        final playRect = tester.getRect(playBtn);
+        final forwardRect = tester.getRect(forwardBtn);
+        final danmakuRect = tester.getRect(danmakuBtn);
+        final danmakuSettingsRect = tester.getRect(danmakuSettingsBtn);
+        final speedRect = tester.getRect(speedBtn);
+        final moreRect = tester.getRect(moreBtn);
+        final fsRect = tester.getRect(fsBtn);
+
+        expect(rewindRect.right, lessThanOrEqualTo(playRect.left));
+        expect(playRect.right, lessThanOrEqualTo(forwardRect.left));
+        expect(danmakuRect.right, lessThanOrEqualTo(danmakuSettingsRect.left));
+        expect(danmakuSettingsRect.right, lessThanOrEqualTo(speedRect.left));
+        expect(speedRect.right, lessThanOrEqualTo(moreRect.left));
+        expect(moreRect.right, lessThanOrEqualTo(fsRect.left));
+        expect(fsRect.right, lessThanOrEqualTo(390.0));
+
+        // Tapping 弹幕设置 icon opens DanmakuStyleSheet directly
+        await tester.tap(danmakuSettingsBtn);
+        await tester.pumpAndSettle();
+        expect(find.text('弹幕设置'), findsOneWidget);
+        Navigator.of(tester.element(find.text('弹幕设置'))).pop();
+        await tester.pumpAndSettle();
+
+        // Opening 更多 reveals 播放设置 (自动连播 + 跳过片头片尾) & 音轨与字幕,
+        // without 快捷操作 or unnecessary helper subtitles
+        await tester.tap(moreBtn);
+        await tester.pumpAndSettle();
+        expect(find.text('播放设置'), findsOneWidget);
+        expect(find.text('自动连播'), findsOneWidget);
+        expect(
+          find.byKey(const ValueKey('more_sheet_auto_next_switch')),
+          findsOneWidget,
+        );
+        expect(find.text('跳过片头片尾'), findsOneWidget);
+        expect(find.byKey(const ValueKey('more_sheet_tracks_btn')), findsOneWidget);
+        expect(find.byKey(const ValueKey('more_sheet_quality_btn')), findsNothing);
+        expect(find.text('快捷操作'), findsNothing);
+        expect(find.text('播放上一集'), findsNothing);
+        expect(
+          find.text('按当前剧集自动记忆，下次播放或切集时自动跳过'),
+          findsNothing,
+        );
+        expect(find.text('切换多语言音轨 / 内封及外挂字幕'), findsNothing);
+        expect(find.text('点击切换自动探测 / 校色模式'), findsNothing);
+        expect(tester.takeException(), isNull);
+      },
+    );
+
+    testWidgets(
+      'rewind/forward 10s buttons seek accurately and skip intro/outro sets, persists, and auto-skips on next episode',
+      (tester) async {
+        tester.view.physicalSize = const Size(1280, 860);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.resetPhysicalSize);
+        addTearDown(tester.view.resetDevicePixelRatio);
+
+        final fx = await buildFixture();
+
+        // Start at 01:30 (90s) of a 45-minute (2700s) episode
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: KineoTheme.dark(),
+            home: PlayerPage.vod(
+              sourceManager: fx.manager,
+              vod: fx.vod,
+              initialPositionMs: 90 * 1000,
+              debugDisableNativePlayer: true,
+              debugInitialDurationMs: 2700 * 1000,
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+        expect(find.text('01:30'), findsOneWidget);
+
+        // Forward 10s -> 01:40
+        await tester.tap(find.byKey(const ValueKey('osd_forward_10_btn')));
+        await tester.pumpAndSettle();
+        expect(find.text('01:40'), findsOneWidget);
+
+        // Rewind 10s -> 01:30
+        await tester.tap(find.byKey(const ValueKey('osd_rewind_10_btn')));
+        await tester.pumpAndSettle();
+        expect(find.text('01:30'), findsOneWidget);
+
+        // Open 更多 and set current position (01:30) as intro time
+        await tester.tap(find.byKey(const ValueKey('osd_more_btn')));
+        await tester.pumpAndSettle();
+        expect(find.byKey(const ValueKey('more_sheet_set_intro_btn')), findsOneWidget);
+        await tester.tap(find.byKey(const ValueKey('more_sheet_set_intro_btn')));
+        await tester.pumpAndSettle();
+        expect(find.text('前 01:30 自动跳过'), findsOneWidget);
+
+        // Close sheet, switch to Episode 2 -> should automatically skip intro to 01:30!
+        Navigator.of(tester.element(find.text('更多设置'))).pop();
+        await tester.pumpAndSettle();
+
+        await tester.tap(find.text('第02集'));
+        await tester.pumpAndSettle();
+        expect(find.text('01:30'), findsOneWidget);
+
+        // Verify persisted in storage across sessions
+        final allSaved = fx.manager.storage.getAllSkipIntroOutroConfigs();
+        expect(allSaved.values.any((c) => c.introMs == 90 * 1000 && c.enabled), isTrue);
+
+        // Jump near end (43:00 -> outro = 02:00) using a fresh player at 43:00 to set outro
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: KineoTheme.dark(),
+            home: PlayerPage.vod(
+              key: const ValueKey('player_outro_instance'),
+              sourceManager: fx.manager,
+              vod: fx.vod,
+              initialPositionMs: 2580 * 1000,
+              debugDisableNativePlayer: true,
+              debugInitialDurationMs: 2700 * 1000,
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(const ValueKey('osd_more_btn')));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(const ValueKey('more_sheet_set_outro_btn')));
+        await tester.pumpAndSettle();
+        expect(find.text('结尾前 02:00（43:00跳过）'), findsOneWidget);
+
+        // Verify both intro & outro persisted in storage
+        final updatedSaved = fx.manager.storage.getAllSkipIntroOutroConfigs();
+        expect(
+          updatedSaved.values.any(
+            (c) => c.introMs == 90 * 1000 && c.outroMs == 120 * 1000 && c.enabled,
+          ),
+          isTrue,
+        );
+
+        // Clearing intro removes intro while preserving outro
+        await tester.tap(find.byKey(const ValueKey('more_sheet_clear_intro_btn')));
+        await tester.pumpAndSettle();
+        expect(find.text('前 01:30 自动跳过'), findsNothing);
+        expect(find.text('结尾前 02:00（43:00跳过）'), findsOneWidget);
+        expect(tester.takeException(), isNull);
+      },
+    );
+
+    test('SkipIntroOutroConfig model and StorageService persistence round-trip cleanly', () async {
+      final fx = await buildFixture();
+      const cfg = SkipIntroOutroConfig(
+        enabled: true,
+        introMs: 85 * 1000,
+        outroMs: 115 * 1000,
+      );
+      expect(cfg.hasIntro, isTrue);
+      expect(cfg.hasOutro, isTrue);
+      expect(cfg.isActive, isTrue);
+      // For a 45m episode (2700s), outro triggers at 2585s
+      expect(cfg.outroTriggerMs(2700 * 1000), 2585 * 1000);
+      // For a too-short clip (150s), outro cannot safely apply because 150-115=35s <= intro+5s
+      expect(cfg.outroTriggerMs(150 * 1000), isNull);
+
+      await fx.manager.storage.saveSkipIntroOutro('title:三体:2023', cfg);
+      final loaded = fx.manager.storage.getSkipIntroOutro('title:三体:2023');
+      expect(loaded.enabled, isTrue);
+      expect(loaded.introMs, 85 * 1000);
+      expect(loaded.outroMs, 115 * 1000);
+
+      // Clearing both times removes the stored entry cleanly
+      await fx.manager.storage.saveSkipIntroOutro(
+        'title:三体:2023',
+        loaded.copyWith(introMs: 0, outroMs: 0),
+      );
+      expect(
+        fx.manager.storage.getSkipIntroOutro('title:三体:2023').hasAnyTime,
+        isFalse,
+      );
+    });
   });
 }

@@ -83,6 +83,33 @@ abstract final class ShareCompletenessAnalyzer {
     r'(?:^|[\s.\-_\[【（(/\\]|[\u4e00-\u9fff])(?:S|Season[\s._\-]*)(\d{1,2})(?:$|[\s.\-_\]】）)/\\]|[\u4e00-\u9fff])|第\s*(\d{1,2}|[一二三四五六七八九十两兩]{1,3})\s*季',
     caseSensitive: false,
   );
+  static final RegExp _quality4kRe =
+      RegExp(r'(?:^|[^A-Z0-9])4K(?:$|[^A-Z0-9])');
+  static final RegExp _quality2kRe =
+      RegExp(r'(?:^|[^A-Z0-9])2K(?:$|[^A-Z0-9])');
+  static final RegExp _dvBracketQualityRe = RegExp(r'[\s.\[\(（【]DV[\s.\]\)）】]');
+  static final RegExp _hdrQualityRe =
+      RegExp(r'(?:^|[^A-Z0-9])HDR(?:10)?(?:$|[^A-Z0-9])');
+  static final RegExp _sdrQualityRe = RegExp(r'(?:^|[^A-Z0-9])SDR(?:$|[^A-Z0-9])');
+  static final RegExp _sxxExxRangeRe = RegExp(
+    r'S(\d{1,2})\s*[.\-_ ]?\s*E(?:P)?(\d{1,4})(?:\s*[-~]\s*(?:E(?:P)?)?(\d{1,4})|E(?:P)?(\d{1,4}))?',
+    caseSensitive: false,
+  );
+  static final RegExp _cnEpRangeRe =
+      RegExp(r'第\s*(\d{1,4})(?:\s*[-~至到]\s*第?\s*(\d{1,4}))?\s*[集话話期回]');
+  static final RegExp _epWordRangeRe = RegExp(
+    r'(?:^|[\s.\-_\[【（(])Episode[\s._\-]*(\d{1,4})(?:\s*[-~]\s*(\d{1,4}))?(?:$|[\s.\-_\]】）)vV])',
+    caseSensitive: false,
+  );
+  static final RegExp _epPrefixRangeRe = RegExp(
+    r'(?:^|[\s.\-_\[【（(]|[\u4e00-\u9fff])(?:EP?|#)(\d{1,4})(?:\s*[-~]\s*(?:EP?)?(\d{1,4}))?(?:$|[\s.\-_\]】）)vV]|[\u4e00-\u9fff])',
+    caseSensitive: false,
+  );
+  static final RegExp _dashEpRe =
+      RegExp(r'\s-\s(\d{1,4})(?:v\d)?(?:\s|\[|\(|$)');
+  static final RegExp _bracketEpRe =
+      RegExp(r'[\[\(【（]\s*(\d{1,4})(?:v\d)?\s*[\]\)】）]');
+  static final RegExp _pureEpRe = RegExp(r'^\s*(\d{1,3})\s*$');
 
   static bool isVideoFile(String name) {
     final lower = name.trim().toLowerCase();
@@ -174,11 +201,9 @@ abstract final class ShareCompletenessAnalyzer {
     final parts = <String>[];
     if (upper.contains('REMUX') || upper.contains('原盘') || upper.contains('BDMV')) {
       parts.add('Remux');
-    } else if (upper.contains('2160P') ||
-        RegExp(r'(?:^|[^A-Z0-9])4K(?:$|[^A-Z0-9])').hasMatch(upper)) {
+    } else if (upper.contains('2160P') || _quality4kRe.hasMatch(upper)) {
       parts.add('4K');
-    } else if (upper.contains('1440P') ||
-        RegExp(r'(?:^|[^A-Z0-9])2K(?:$|[^A-Z0-9])').hasMatch(upper)) {
+    } else if (upper.contains('1440P') || _quality2kRe.hasMatch(upper)) {
       parts.add('2K');
     } else if (upper.contains('1080P') || upper.contains('1080I')) {
       parts.add('1080P');
@@ -189,14 +214,14 @@ abstract final class ShareCompletenessAnalyzer {
     if (upper.contains('DOVI') ||
         upper.contains('DOLBY VISION') ||
         upper.contains('杜比视界') ||
-        RegExp(r'[\s.\[\(（【]DV[\s.\]\)）】]').hasMatch(upper)) {
+        _dvBracketQualityRe.hasMatch(upper)) {
       parts.add('DV');
     }
     if (upper.contains('HDR10+')) {
       parts.add('HDR10+');
-    } else if (RegExp(r'(?:^|[^A-Z0-9])HDR(?:10)?(?:$|[^A-Z0-9])').hasMatch(upper)) {
+    } else if (_hdrQualityRe.hasMatch(upper)) {
       parts.add('HDR');
-    } else if (RegExp(r'(?:^|[^A-Z0-9])SDR(?:$|[^A-Z0-9])').hasMatch(upper)) {
+    } else if (_sdrQualityRe.hasMatch(upper)) {
       parts.add('SDR');
     }
     if (upper.contains('60FPS') || upper.contains('60帧') || upper.contains('高帧率')) {
@@ -216,10 +241,7 @@ abstract final class ShareCompletenessAnalyzer {
     int? episode;
     int? episodeEnd;
 
-    final sxxexx = RegExp(
-      r'S(\d{1,2})\s*[.\-_ ]?\s*E(?:P)?(\d{1,4})(?:\s*[-~]\s*(?:E(?:P)?)?(\d{1,4})|E(?:P)?(\d{1,4}))?',
-      caseSensitive: false,
-    ).firstMatch(stem);
+    final sxxexx = _sxxExxRangeRe.firstMatch(stem);
     if (sxxexx != null) {
       season = int.tryParse(sxxexx.group(1) ?? '');
       final ep = int.tryParse(sxxexx.group(2) ?? '');
@@ -230,8 +252,7 @@ abstract final class ShareCompletenessAnalyzer {
     }
 
     if (episode == null) {
-      final cn = RegExp(r'第\s*(\d{1,4})(?:\s*[-~至到]\s*第?\s*(\d{1,4}))?\s*[集话話期回]')
-          .firstMatch(stem);
+      final cn = _cnEpRangeRe.firstMatch(stem);
       if (cn != null) {
         final ep = int.tryParse(cn.group(1) ?? '');
         if (ep != null && ep < 5000) {
@@ -242,10 +263,7 @@ abstract final class ShareCompletenessAnalyzer {
     }
 
     if (episode == null) {
-      final epWord = RegExp(
-        r'(?:^|[\s.\-_\[【（(])Episode[\s._\-]*(\d{1,4})(?:\s*[-~]\s*(\d{1,4}))?(?:$|[\s.\-_\]】）)vV])',
-        caseSensitive: false,
-      ).firstMatch(stem);
+      final epWord = _epWordRangeRe.firstMatch(stem);
       if (epWord != null) {
         final ep = int.tryParse(epWord.group(1) ?? '');
         if (ep != null && ep < 5000) {
@@ -256,10 +274,7 @@ abstract final class ShareCompletenessAnalyzer {
     }
 
     if (episode == null) {
-      final epPrefix = RegExp(
-        r'(?:^|[\s.\-_\[【（(]|[\u4e00-\u9fff])(?:EP?|#)(\d{1,4})(?:\s*[-~]\s*(?:EP?)?(\d{1,4}))?(?:$|[\s.\-_\]】）)vV]|[\u4e00-\u9fff])',
-        caseSensitive: false,
-      ).firstMatch(stem);
+      final epPrefix = _epPrefixRangeRe.firstMatch(stem);
       if (epPrefix != null) {
         final ep = int.tryParse(epPrefix.group(1) ?? '');
         if (ep != null && ep < 5000) {
@@ -270,8 +285,7 @@ abstract final class ShareCompletenessAnalyzer {
     }
 
     if (episode == null) {
-      final dash = RegExp(r'\s-\s(\d{1,4})(?:v\d)?(?:\s|\[|\(|$)')
-          .firstMatch(stem);
+      final dash = _dashEpRe.firstMatch(stem);
       final n = dash != null ? int.tryParse(dash.group(1) ?? '') : null;
       if (n != null && _isPlausibleEpisode(n)) {
         episode = n;
@@ -279,8 +293,7 @@ abstract final class ShareCompletenessAnalyzer {
     }
 
     if (episode == null) {
-      for (final m in RegExp(r'[\[\(【（]\s*(\d{1,4})(?:v\d)?\s*[\]\)】）]')
-          .allMatches(stem)) {
+      for (final m in _bracketEpRe.allMatches(stem)) {
         final n = int.tryParse(m.group(1) ?? '');
         if (n != null && _isPlausibleEpisode(n)) {
           episode = n;
@@ -290,7 +303,7 @@ abstract final class ShareCompletenessAnalyzer {
     }
 
     if (episode == null) {
-      final pure = RegExp(r'^\s*(\d{1,3})\s*$').firstMatch(stem);
+      final pure = _pureEpRe.firstMatch(stem);
       final n = pure != null ? int.tryParse(pure.group(1) ?? '') : null;
       if (n != null && _isPlausibleEpisode(n)) {
         episode = n;
@@ -563,9 +576,16 @@ class PancheckService {
   static const Duration _listingBudget = Duration(seconds: 15);
   static const int _batchConcurrency = 5;
 
+  static final RegExp _ucInvalidHtmlRe =
+      RegExp(r'失效|不存在|违规|删除|已过期|被取消');
+  static final RegExp _slashShareKeyRe = RegExp(r'/s/([A-Za-z0-9_-]+)');
+  static final RegExp _tianyiShareCodeRe =
+      RegExp(r'(?:code=|/t/)([A-Za-z0-9_-]+)');
+
   final StorageService storage;
   final HttpClient _http;
   final LinkedHashMap<String, PancheckLinkResult> _cache = LinkedHashMap();
+  final Map<String, Future<PancheckLinkResult>> _inFlightChecks = {};
 
   void clearCache() {
     _cache.clear();
@@ -719,8 +739,9 @@ class PancheckService {
     final nowSec = DateTime.now().millisecondsSinceEpoch ~/ 1000;
 
     if (!force) {
-      final cached = _cache[cacheKey];
+      final cached = _cache.remove(cacheKey);
       if (cached != null && nowSec - cached.checkedAt < _cacheTtlSec) {
+        _cache[cacheKey] = cached;
         return PancheckLinkResult(
           url: cached.url,
           cloudType: cached.cloudType,
@@ -739,38 +760,55 @@ class PancheckService {
           truncated: cached.truncated,
         );
       }
-    }
-
-    PancheckLinkResult res;
-    try {
-      res = await switch (kind) {
-        'quark' => _checkQuark(cleanUrl, cleanPwd, effExpected, cancelToken),
-        'uc' => _checkUc(cleanUrl, cleanPwd, effExpected, cancelToken),
-        'baidu' => _checkBaidu(cleanUrl, cleanPwd, effExpected, cancelToken),
-        'aliyun' => _checkAliyun(cleanUrl, cleanPwd, effExpected, cancelToken),
-        'tianyi' => _checkTianyi(cleanUrl, cleanPwd, effExpected, cancelToken),
-        'pan115' => _check115(cleanUrl, cleanPwd, effExpected, cancelToken),
-        'pan123' => _check123(cleanUrl, cleanPwd, effExpected, cancelToken),
-        _ => _checkHttpFallback(cleanUrl, kind),
-      };
-    } catch (_) {
-      res = PancheckLinkResult(
-        url: cleanUrl,
-        cloudType: kind,
-        valid: false,
-        reason: '检测请求失败',
-        checkedAt: nowSec,
-      );
-    }
-
-    if (!res.rateLimited) {
-      _cache.remove(cacheKey);
-      _cache[cacheKey] = res;
-      while (_cache.length > _maxCacheEntries) {
-        _cache.remove(_cache.keys.first);
+      final inflight = _inFlightChecks[cacheKey];
+      if (inflight != null) {
+        return inflight;
       }
     }
-    return res;
+
+    final future = () async {
+      PancheckLinkResult res;
+      try {
+        res = await switch (kind) {
+          'quark' => _checkQuark(cleanUrl, cleanPwd, effExpected, cancelToken),
+          'uc' => _checkUc(cleanUrl, cleanPwd, effExpected, cancelToken),
+          'baidu' => _checkBaidu(cleanUrl, cleanPwd, effExpected, cancelToken),
+          'aliyun' => _checkAliyun(cleanUrl, cleanPwd, effExpected, cancelToken),
+          'tianyi' => _checkTianyi(cleanUrl, cleanPwd, effExpected, cancelToken),
+          'pan115' => _check115(cleanUrl, cleanPwd, effExpected, cancelToken),
+          'pan123' => _check123(cleanUrl, cleanPwd, effExpected, cancelToken),
+          _ => _checkHttpFallback(cleanUrl, kind),
+        };
+      } catch (_) {
+        res = PancheckLinkResult(
+          url: cleanUrl,
+          cloudType: kind,
+          valid: false,
+          reason: '检测请求失败',
+          checkedAt: nowSec,
+        );
+      }
+
+      if (!res.rateLimited) {
+        _cache.remove(cacheKey);
+        _cache[cacheKey] = res;
+        while (_cache.length > _maxCacheEntries) {
+          _cache.remove(_cache.keys.first);
+        }
+      }
+      return res;
+    }();
+
+    if (!force) {
+      _inFlightChecks[cacheKey] = future;
+    }
+    try {
+      return await future;
+    } finally {
+      if (identical(_inFlightChecks[cacheKey], future)) {
+        _inFlightChecks.remove(cacheKey);
+      }
+    }
   }
 
   PancheckLinkResult _buildFromVideos({
@@ -1149,7 +1187,7 @@ class PancheckService {
       validateStatus: (_) => true,
     );
     final html = htmlResp.data ?? '';
-    if (RegExp(r'失效|不存在|违规|删除|已过期|被取消').hasMatch(html)) {
+    if (_ucInvalidHtmlRe.hasMatch(html)) {
       return PancheckLinkResult(
         url: url,
         cloudType: 'uc',
@@ -1341,7 +1379,7 @@ class PancheckService {
     PancheckCancellationToken? cancel,
   ) async {
     final nowSec = DateTime.now().millisecondsSinceEpoch ~/ 1000;
-    final m = RegExp(r'/s/([A-Za-z0-9_-]+)').firstMatch(url);
+    final m = _slashShareKeyRe.firstMatch(url);
     final shareId = m?.group(1) ?? '';
     if (shareId.isEmpty) {
       return PancheckLinkResult(
@@ -1507,7 +1545,7 @@ class PancheckService {
     PancheckCancellationToken? cancel,
   ) async {
     final nowSec = DateTime.now().millisecondsSinceEpoch ~/ 1000;
-    final m = RegExp(r'(?:code=|/t/)([A-Za-z0-9_-]+)').firstMatch(url);
+    final m = _tianyiShareCodeRe.firstMatch(url);
     final shareCode = m?.group(1) ?? '';
     if (shareCode.isEmpty) {
       return PancheckLinkResult(
@@ -1563,7 +1601,7 @@ class PancheckService {
     PancheckCancellationToken? cancel,
   ) async {
     final nowSec = DateTime.now().millisecondsSinceEpoch ~/ 1000;
-    final m = RegExp(r'/s/([A-Za-z0-9_-]+)').firstMatch(url);
+    final m = _slashShareKeyRe.firstMatch(url);
     final shareCode = m?.group(1) ?? '';
     if (shareCode.isEmpty) {
       return PancheckLinkResult(
@@ -1651,7 +1689,7 @@ class PancheckService {
     PancheckCancellationToken? cancel,
   ) async {
     final nowSec = DateTime.now().millisecondsSinceEpoch ~/ 1000;
-    final m = RegExp(r'/s/([A-Za-z0-9_-]+)').firstMatch(url);
+    final m = _slashShareKeyRe.firstMatch(url);
     final shareKey = m?.group(1) ?? '';
     if (shareKey.isEmpty) {
       return PancheckLinkResult(

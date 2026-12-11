@@ -399,9 +399,12 @@ class BrowseFilterSelection {
       area.isEmpty &&
       year.isEmpty;
 
-  int get activeCount => [channel, sortBy, genreClass, area, year]
-      .where((e) => e.isNotEmpty)
-      .length;
+  int get activeCount =>
+      (channel.isNotEmpty ? 1 : 0) +
+      (sortBy.isNotEmpty ? 1 : 0) +
+      (genreClass.isNotEmpty ? 1 : 0) +
+      (area.isNotEmpty ? 1 : 0) +
+      (year.isNotEmpty ? 1 : 0);
 
   String valueForKey(String key) => switch (key) {
         'channel' => channel,
@@ -448,26 +451,44 @@ class BrowseFilterSelection {
     };
   }
 
+  static bool _containsIgnoreCase(String haystack, String lowerNeedle) {
+    if (haystack.isEmpty) return false;
+    if (haystack.contains(lowerNeedle)) return true;
+    return haystack.toLowerCase().contains(lowerNeedle);
+  }
+
   bool matchesVod(VodItem item) {
     if (year.isNotEmpty) {
       final target = year.trim();
-      final hay = '${item.year} ${item.remarks} ${item.title}';
-      if (!hay.contains(target)) return false;
+      if (target.isNotEmpty &&
+          !item.year.contains(target) &&
+          !item.remarks.contains(target) &&
+          !item.title.contains(target)) {
+        return false;
+      }
     }
     if (area.isNotEmpty) {
       final target = _normalizeToken(area);
-      final rawArea = _normalizeToken(item.area);
-      final hay = '${item.area} ${item.remarks} ${item.typeName} ${item.content}';
-      if (!rawArea.contains(target) && !hay.toLowerCase().contains(target)) {
-        return false;
+      if (target.isNotEmpty) {
+        final rawArea = _normalizeToken(item.area);
+        if (!rawArea.contains(target) &&
+            !_containsIgnoreCase(item.area, target) &&
+            !_containsIgnoreCase(item.remarks, target) &&
+            !_containsIgnoreCase(item.typeName, target) &&
+            !_containsIgnoreCase(item.content, target)) {
+          return false;
+        }
       }
     }
     if (genreClass.isNotEmpty) {
       final target = genreClass.trim().toLowerCase();
-      final hay =
-          '${item.typeName} ${item.remarks} ${item.content} ${item.title}'
-              .toLowerCase();
-      if (!hay.contains(target)) return false;
+      if (target.isNotEmpty &&
+          !_containsIgnoreCase(item.typeName, target) &&
+          !_containsIgnoreCase(item.remarks, target) &&
+          !_containsIgnoreCase(item.content, target) &&
+          !_containsIgnoreCase(item.title, target)) {
+        return false;
+      }
     }
     return true;
   }

@@ -1,16 +1,98 @@
-/// Built-in DanDanPlay v2-compatible API constants ported from `moontv-desktop`.
-const String builtinDanmakuApiBase =
-    'https://mtvpls-danmu.netlify.app/87654321';
-const String builtinDanmakuApiToken = '87654321';
+/// Metadata describing a built-in native Danmaku source integrated directly
+/// inside Kineo (no external danmu_api server required).
+class BuiltInDanmakuSourceInfo {
+  const BuiltInDanmakuSourceInfo({
+    required this.key,
+    required this.name,
+    required this.category,
+    this.isAggregator = false,
+  });
 
-/// Complete 23-field Danmaku configuration matching `moontv-desktop`'s
-/// `DanmakuSettings` 1:1.
+  final String key;
+  final String name;
+
+  /// `'aggregator'` | `'domestic'` | `'overseas'` | `'anime'`
+  final String category;
+  final bool isAggregator;
+}
+
+/// Default built-in source priority matching `danmu_api`'s recommended
+/// `SOURCE_ORDER`.
+const List<String> defaultDanmakuSourceOrder = [
+  'douban',
+  '360',
+  'renren',
+  'hanjutv',
+];
+
+/// Complete catalog of all built-in Danmaku sources ported from `danmu_api`.
+const List<BuiltInDanmakuSourceInfo> allBuiltInDanmakuSources = [
+  // Aggregators (discover official links across platforms)
+  BuiltInDanmakuSourceInfo(
+    key: 'douban',
+    name: '豆瓣',
+    category: 'aggregator',
+    isAggregator: true,
+  ),
+  BuiltInDanmakuSourceInfo(
+    key: '360',
+    name: '360 影视',
+    category: 'aggregator',
+    isAggregator: true,
+  ),
+  BuiltInDanmakuSourceInfo(
+    key: 'tmdb',
+    name: 'TMDB',
+    category: 'aggregator',
+    isAggregator: true,
+  ),
+  BuiltInDanmakuSourceInfo(
+    key: 'vod',
+    name: '已配资源站',
+    category: 'aggregator',
+    isAggregator: true,
+  ),
+
+  // Domestic Official Platforms
+  BuiltInDanmakuSourceInfo(key: 'tencent', name: '腾讯视频', category: 'domestic'),
+  BuiltInDanmakuSourceInfo(key: 'iqiyi', name: '爱奇艺', category: 'domestic'),
+  BuiltInDanmakuSourceInfo(key: 'youku', name: '优酷', category: 'domestic'),
+  BuiltInDanmakuSourceInfo(key: 'imgo', name: '芒果 TV', category: 'domestic'),
+  BuiltInDanmakuSourceInfo(key: 'bilibili', name: '哔哩哔哩', category: 'domestic'),
+  BuiltInDanmakuSourceInfo(key: 'migu', name: '咪咕视频', category: 'domestic'),
+  BuiltInDanmakuSourceInfo(key: 'sohu', name: '搜狐视频', category: 'domestic'),
+  BuiltInDanmakuSourceInfo(key: 'leshi', name: '乐视视频', category: 'domestic'),
+  BuiltInDanmakuSourceInfo(key: 'xigua', name: '西瓜视频', category: 'domestic'),
+  BuiltInDanmakuSourceInfo(key: 'hongguo', name: '红果短剧', category: 'domestic'),
+
+  // Overseas / Drama Platforms
+  BuiltInDanmakuSourceInfo(key: 'renren', name: '人人视频', category: 'overseas'),
+  BuiltInDanmakuSourceInfo(key: 'hanjutv', name: '韩剧 TV', category: 'overseas'),
+  BuiltInDanmakuSourceInfo(key: 'maiduidui', name: '埋堆堆', category: 'overseas'),
+  BuiltInDanmakuSourceInfo(key: 'aiyifan', name: '爱壹帆', category: 'overseas'),
+
+  // Anime Platforms
+  BuiltInDanmakuSourceInfo(key: 'dandan', name: '弹弹play', category: 'anime'),
+  BuiltInDanmakuSourceInfo(key: 'bahamut', name: '巴哈姆特', category: 'anime'),
+  BuiltInDanmakuSourceInfo(key: 'animeko', name: 'Animeko', category: 'anime'),
+  BuiltInDanmakuSourceInfo(key: 'lanerc', name: 'Lanerc', category: 'anime'),
+  BuiltInDanmakuSourceInfo(key: '5dm', name: '5dm', category: 'anime'),
+];
+
+final Set<String> allBuiltInDanmakuSourceKeys =
+    allBuiltInDanmakuSources.map((e) => e.key).toSet();
+
+/// Complete Danmaku configuration (built-in native engine + playback style,
+/// offset, filters, and cache preferences; no external server required).
 class DanmakuSettings {
   const DanmakuSettings({
     this.enabled = true,
-    this.sourceType = 'builtin',
-    this.apiBase = 'http://localhost:9321',
-    this.apiToken = builtinDanmakuApiToken,
+    this.sourceOrder = defaultDanmakuSourceOrder,
+    this.bilibiliCookie = '',
+    this.doubanCookie = '',
+    this.dandanplayAccount = '',
+    this.dandanplayPassword = '',
+    this.enableThirdPartyFallback = true,
     this.autoMatch = true,
     this.defaultAutoLoad = true,
     this.maxCount = 6000,
@@ -35,9 +117,24 @@ class DanmakuSettings {
   static const DanmakuSettings defaults = DanmakuSettings();
 
   final bool enabled;
-  final String sourceType; // 'builtin' | 'custom'
-  final String apiBase;
-  final String apiToken;
+
+  /// Ordered list of enabled built-in Danmaku sources.
+  final List<String> sourceOrder;
+
+  /// Optional Bilibili Cookie (`SESSDATA=...`) for complete Bilibili danmaku.
+  final String bilibiliCookie;
+
+  /// Optional Douban Cookie to improve Douban search/detail stability.
+  final String doubanCookie;
+
+  /// Optional DanDanPlay account credentials for NipaPlay gateway.
+  final String dandanplayAccount;
+  final String dandanplayPassword;
+
+  /// Whether to fall back to public URL-based danmaku resolvers (`api.danmu.icu`)
+  /// when direct scraping of a platform URL returns empty.
+  final bool enableThirdPartyFallback;
+
   final bool autoMatch;
   final bool defaultAutoLoad;
   final int maxCount;
@@ -58,8 +155,13 @@ class DanmakuSettings {
   final bool blockScroll;
   final bool blockColor;
 
+  bool get hasCredentials =>
+      bilibiliCookie.trim().isNotEmpty ||
+      doubanCookie.trim().isNotEmpty ||
+      (dandanplayAccount.trim().isNotEmpty && dandanplayPassword.isNotEmpty);
+
   /// Resets the 13 style/offset/filter playback controls to defaults while
-  /// keeping global source/API/feature settings intact.
+  /// keeping global source/feature settings intact.
   DanmakuSettings resetPlaybackStyle() => copyWith(
         opacity: defaults.opacity,
         fontSize: defaults.fontSize,
@@ -78,9 +180,12 @@ class DanmakuSettings {
 
   DanmakuSettings copyWith({
     bool? enabled,
-    String? sourceType,
-    String? apiBase,
-    String? apiToken,
+    List<String>? sourceOrder,
+    String? bilibiliCookie,
+    String? doubanCookie,
+    String? dandanplayAccount,
+    String? dandanplayPassword,
+    bool? enableThirdPartyFallback,
     bool? autoMatch,
     bool? defaultAutoLoad,
     int? maxCount,
@@ -103,9 +208,13 @@ class DanmakuSettings {
   }) {
     return DanmakuSettings(
       enabled: enabled ?? this.enabled,
-      sourceType: sourceType ?? this.sourceType,
-      apiBase: apiBase ?? this.apiBase,
-      apiToken: apiToken ?? this.apiToken,
+      sourceOrder: sourceOrder ?? this.sourceOrder,
+      bilibiliCookie: bilibiliCookie ?? this.bilibiliCookie,
+      doubanCookie: doubanCookie ?? this.doubanCookie,
+      dandanplayAccount: dandanplayAccount ?? this.dandanplayAccount,
+      dandanplayPassword: dandanplayPassword ?? this.dandanplayPassword,
+      enableThirdPartyFallback:
+          enableThirdPartyFallback ?? this.enableThirdPartyFallback,
       autoMatch: autoMatch ?? this.autoMatch,
       defaultAutoLoad: defaultAutoLoad ?? this.defaultAutoLoad,
       maxCount: maxCount ?? this.maxCount,
@@ -131,9 +240,12 @@ class DanmakuSettings {
 
   Map<String, dynamic> toJson() => {
         'enabled': enabled,
-        'sourceType': sourceType,
-        'apiBase': apiBase,
-        'apiToken': apiToken,
+        'sourceOrder': sourceOrder,
+        'bilibiliCookie': bilibiliCookie,
+        'doubanCookie': doubanCookie,
+        'dandanplayAccount': dandanplayAccount,
+        'dandanplayPassword': dandanplayPassword,
+        'enableThirdPartyFallback': enableThirdPartyFallback,
         'autoMatch': autoMatch,
         'defaultAutoLoad': defaultAutoLoad,
         'maxCount': maxCount,
@@ -165,13 +277,41 @@ class DanmakuSettings {
     String readStr(String key, String fallback) =>
         json[key] != null ? json[key].toString() : fallback;
 
+    List<String> readSourceOrder() {
+      final raw = json['sourceOrder'];
+      final parsed = <String>[];
+      final seen = <String>{};
+      if (raw is List) {
+        for (final item in raw) {
+          final k = item.toString().trim().toLowerCase();
+          if (allBuiltInDanmakuSourceKeys.contains(k) && seen.add(k)) {
+            parsed.add(k);
+          }
+        }
+      } else if (raw is String && raw.trim().isNotEmpty) {
+        for (final part in raw.split(',')) {
+          final k = part.trim().toLowerCase();
+          if (allBuiltInDanmakuSourceKeys.contains(k) && seen.add(k)) {
+            parsed.add(k);
+          }
+        }
+      }
+      return parsed.isNotEmpty ? parsed : defaultDanmakuSourceOrder;
+    }
+
     return DanmakuSettings(
       enabled: readBool('enabled', defaults.enabled),
-      sourceType: readStr('sourceType', defaults.sourceType) == 'custom'
-          ? 'custom'
-          : 'builtin',
-      apiBase: readStr('apiBase', defaults.apiBase),
-      apiToken: readStr('apiToken', defaults.apiToken),
+      sourceOrder: readSourceOrder(),
+      bilibiliCookie: readStr('bilibiliCookie', defaults.bilibiliCookie),
+      doubanCookie: readStr('doubanCookie', defaults.doubanCookie),
+      dandanplayAccount:
+          readStr('dandanplayAccount', defaults.dandanplayAccount),
+      dandanplayPassword:
+          readStr('dandanplayPassword', defaults.dandanplayPassword),
+      enableThirdPartyFallback: readBool(
+        'enableThirdPartyFallback',
+        defaults.enableThirdPartyFallback,
+      ),
       autoMatch: readBool('autoMatch', defaults.autoMatch),
       defaultAutoLoad: readBool('defaultAutoLoad', defaults.defaultAutoLoad),
       maxCount: readInt('maxCount', defaults.maxCount).clamp(100, 30000),
@@ -227,22 +367,29 @@ class DanmakuComment {
 }
 
 /// Compact pre-parsed comment delivered to `DanmakuCanvas`.
+///
+/// Packs 8-bit `mode` and 24-bit `colorRgb` into a single 64-bit unboxed word
+/// alongside `t` and `s`, trimming per-item heap footprint across 30k+ items.
 class DanmakuRenderItem {
   const DanmakuRenderItem({
     required this.t,
-    required this.m,
-    required this.c,
+    required int m,
+    required int c,
     required this.s,
-  });
+  }) : _packedModeColor = (m << 24) | (c & 0xFFFFFF);
 
   /// Timestamp in seconds (unshifted; live timeShiftSec applied in Canvas).
   final double t;
 
+  final int _packedModeColor;
+
   /// Mode: 1..3 scroll, 4 bottom fixed, 5 top fixed.
-  final int m;
+  @pragma('vm:prefer-inline')
+  int get m => _packedModeColor >> 24;
 
   /// 24-bit RGB color (`0xRRGGBB`).
-  final int c;
+  @pragma('vm:prefer-inline')
+  int get c => _packedModeColor & 0xFFFFFF;
 
   /// Sanitized comment text.
   final String s;
@@ -385,18 +532,24 @@ class DanmakuMemoryRecord {
     required this.animeId,
     required this.animeTitle,
     required this.updatedAt,
+    this.source = '',
+    this.bangumiId = '',
   });
 
   final String mediaKey;
   final int animeId;
   final String animeTitle;
   final int updatedAt;
+  final String source;
+  final String bangumiId;
 
   Map<String, dynamic> toJson() => {
         'mediaKey': mediaKey,
         'animeId': animeId,
         'animeTitle': animeTitle,
         'updatedAt': updatedAt,
+        if (source.isNotEmpty) 'source': source,
+        if (bangumiId.isNotEmpty) 'bangumiId': bangumiId,
       };
 
   factory DanmakuMemoryRecord.fromJson(Map<String, dynamic> json) {
@@ -406,6 +559,8 @@ class DanmakuMemoryRecord {
       animeTitle: (json['animeTitle'] ?? '').toString(),
       updatedAt:
           json['updatedAt'] is num ? (json['updatedAt'] as num).toInt() : 0,
+      source: (json['source'] ?? '').toString(),
+      bangumiId: (json['bangumiId'] ?? '').toString(),
     );
   }
 }
@@ -471,6 +626,13 @@ class DanmakuHeatmapData {
     required this.maxCount,
     required this.durationSec,
   });
+
+  static const DanmakuHeatmapData empty = DanmakuHeatmapData(
+    buckets: [],
+    rawCounts: [],
+    maxCount: 0,
+    durationSec: 1.0,
+  );
 
   final List<double> buckets;
   final List<int> rawCounts;

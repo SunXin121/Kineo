@@ -52,7 +52,9 @@ class _PansouPanelState extends State<PansouPanel> {
   bool _searching = false;
   bool _hasSearched = false;
   String _errorMessage = '';
-  String _selectedCloud = '';
+  Set<String> _selectedFilterClouds = {};
+  bool _hasCustomCloudFilter = false;
+  Set<String> _searchedClouds = const {};
   String _qualityFilter = '全部';
 
   Map<String, List<PansouLink>> _rawByCloud = const {};
@@ -69,6 +71,9 @@ class _PansouPanelState extends State<PansouPanel> {
   // Per-card loading states
   String? _playingUrl;
   String? _transferringUrl;
+  static const int _pageStep = 30;
+  int _displayLimit = _pageStep;
+  String _lastManagerSig = '';
 
   PansouSettings get _settings => widget.sourceManager.storage.isInitialized
       ? widget.sourceManager.storage.getPansouSettings()
@@ -77,6 +82,7 @@ class _PansouPanelState extends State<PansouPanel> {
   @override
   void initState() {
     super.initState();
+    _lastManagerSig = _computeManagerSig();
     widget.sourceManager.addListener(_onManagerChanged);
     _maybeAutoSearch();
   }
@@ -86,6 +92,8 @@ class _PansouPanelState extends State<PansouPanel> {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.keyword != widget.keyword) {
       _qualityFilter = '全部';
+      _displayLimit = _pageStep;
+      _searchedClouds = const {};
       _maybeAutoSearch();
     }
   }
@@ -97,10 +105,20 @@ class _PansouPanelState extends State<PansouPanel> {
     super.dispose();
   }
 
+  String _computeManagerSig() {
+    final cfg = _settings;
+    final clouds = widget.sourceManager.configuredPanCloudCodes.toList()..sort();
+    return '${cfg.enabled}|${cfg.apiUrl}|${cfg.autoCheck}|${cfg.prioritizeConfigured}|${clouds.join(',')}';
+  }
+
   void _onManagerChanged() {
     if (!mounted) return;
-    setState(() {});
-    _maybeAutoSearch();
+    final nextSig = _computeManagerSig();
+    if (nextSig != _lastManagerSig) {
+      _lastManagerSig = nextSig;
+      setState(() {});
+      _maybeAutoSearch();
+    }
   }
 
   void _cancelActiveCheck() {
@@ -110,14 +128,94 @@ class _PansouPanelState extends State<PansouPanel> {
     _checkSub = null;
   }
 
+  Set<String> _defaultFilterClouds() {
+    final configured = widget.sourceManager.configuredPanCloudCodes;
+    if (configured.isNotEmpty) {
+      return Set<String>.from(configured);
+    }
+    return Set<String>.from(PansouCloudCatalog.supportedCloudCodes);
+  }
+
+  Set<String> get _activeFilterClouds {
+    if (_hasCustomCloudFilter && _selectedFilterClouds.isNotEmpty) {
+      return _selectedFilterClouds;
+    }
+    return _defaultFilterClouds();
+  }
+
+  List<String> _orderedCatalogClouds(Set<String> codes) {
+    final configured = widget.sourceManager.configuredPanCloudCodes;
+    final list = PansouCloudCatalog.selectableClouds
+        .map((c) => c.code)
+        .where(codes.contains)
+        .toList();
+    if (_settings.prioritizeConfigured) {
+      list.sort((a, b) {
+        final ca = configured.contains(a) ? 0 : 1;
+        final cb = configured.contains(b) ? 0 : 1;
+        return ca.compareTo(cb);
+      });
+    }
+    return list;
+  }
+
+  void _toggleCloudFilter(String code) {
+    final next = Set<String>.from(_activeFilterClouds);
+    if (next.contains(code)) {
+      if (next.length <= 1) {
+        final defaults = _defaultFilterClouds();
+        if (defaults.length > 1 || !defaults.contains(code)) {
+          next
+            ..clear()
+            ..addAll(defaults);
+        } else {
+          return;
+        }
+      } else {
+        next.remove(code);
+      }
+    } else {
+      next.add(code);
+    }
+
+    setState(() {
+      _hasCustomCloudFilter = true;
+      _selectedFilterClouds = next;
+    });
+
+    final kw = widget.keyword.trim();
+    if (_hasSearched && kw.isNotEmpty) {
+      final needsFetch = next.any((c) => !_searchedClouds.contains(c));
+      if (needsFetch) {
+        unawaited(_runSearch(forceRefresh: false));
+      }
+    }
+  }
+
+  void _selectAllCloudsFilter() {
+    final all = Set<String>.from(PansouCloudCatalog.supportedCloudCodes);
+    setState(() {
+      _hasCustomCloudFilter = true;
+      _selectedFilterClouds = all;
+    });
+    final kw = widget.keyword.trim();
+    if (_hasSearched && kw.isNotEmpty) {
+      final needsFetch = all.any((c) => !_searchedClouds.contains(c));
+      if (needsFetch) {
+        unawaited(_runSearch(forceRefresh: false));
+      }
+    }
+  }
+
   void _maybeAutoSearch() {
     if (!widget.autoSearch) return;
     final cfg = _settings;
     final kw = widget.keyword.trim();
-    if (!cfg.isConfigured || cfg.enabledCloudTypes.isEmpty || kw.isEmpty) {
+    if (!cfg.isConfigured || kw.isEmpty) {
       return;
     }
-    final sig = '${kw.toLowerCase()}|${cfg.enabledCloudTypes.join(',')}|${cfg.apiUrl.trim()}';
+    final activeSorted = _activeFilterClouds.toList()..sort();
+    final sig = '${kw.toLowerCase()}|${activeSorted.join(',')}|${cfg.apiUrl.trim()}';
     if (sig == _lastAutoSearchKey) return;
     _lastAutoSearchKey = sig;
     WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -149,13 +247,16 @@ class _PansouPanelState extends State<PansouPanel> {
     final kw = widget.keyword.trim();
     if (kw.isEmpty) return;
 
+    final targetClouds = _orderedCatalogClouds(_activeFilterClouds);
     _cancelActiveCheck();
     final seq = ++_searchSeq;
     setState(() {
       _searching = true;
       _hasSearched = true;
+      _displayLimit = _pageStep;
       _errorMessage = '';
       _rawByCloud = const {};
+      _searchedClouds = targetClouds.toSet();
       _filteredIrrelevantCount = 0;
       _checkResults = const {};
       _checking = false;
@@ -166,6 +267,7 @@ class _PansouPanelState extends State<PansouPanel> {
     try {
       final res = await widget.sourceManager.pansouService.search(
         kw,
+        cloudTypes: targetClouds,
         refresh: forceRefresh,
       );
       if (!mounted || seq != _searchSeq) return;
@@ -180,7 +282,6 @@ class _PansouPanelState extends State<PansouPanel> {
         _searching = false;
         _rawByCloud = rel.filteredByType;
         _filteredIrrelevantCount = rel.filteredIrrelevantCount;
-        _selectedCloud = orderedClouds.isNotEmpty ? orderedClouds.first : '';
       });
 
       if (_settings.autoCheck && orderedClouds.isNotEmpty) {
@@ -231,7 +332,6 @@ class _PansouPanelState extends State<PansouPanel> {
           _checkCompleted = progress.completed;
           _checkResults = progress.resultsByUrl;
           _checking = !progress.done;
-          _ensureValidSelectedCloud();
         });
       },
       onError: (_) {
@@ -243,7 +343,6 @@ class _PansouPanelState extends State<PansouPanel> {
         if (mounted && seq == _searchSeq) {
           setState(() {
             _checking = false;
-            _ensureValidSelectedCloud();
           });
         }
       },
@@ -269,8 +368,10 @@ class _PansouPanelState extends State<PansouPanel> {
   }
 
   Map<String, List<PansouLink>> get _healthyByCloud {
+    final activeSet = _activeFilterClouds;
     final out = <String, List<PansouLink>>{};
     for (final cloud in _orderedCloudKeys(_rawByCloud)) {
+      if (!activeSet.contains(cloud)) continue;
       final list = _visibleLinksForCloud(cloud);
       if (list.isNotEmpty) {
         out[cloud] = list;
@@ -279,13 +380,7 @@ class _PansouPanelState extends State<PansouPanel> {
     return out;
   }
 
-  void _ensureValidSelectedCloud() {
-    final healthy = _healthyByCloud;
-    if (healthy.isEmpty) return;
-    if (!healthy.containsKey(_selectedCloud)) {
-      _selectedCloud = healthy.keys.first;
-    }
-  }
+  int _healthyCountForCloud(String cloud) => _visibleLinksForCloud(cloud).length;
 
   int get _unhealthyFilteredCount {
     if (!_settings.autoCheck) return 0;
@@ -379,6 +474,8 @@ class _PansouPanelState extends State<PansouPanel> {
   }
 
   void _showImageLightbox(List<String> images, int initialIndex) {
+    final lightboxCacheWidth =
+        (720 * MediaQuery.devicePixelRatioOf(context)).round().clamp(720, 1600);
     showDialog<void>(
       context: context,
       builder: (ctx) => Dialog(
@@ -394,6 +491,8 @@ class _PansouPanelState extends State<PansouPanel> {
                   child: Center(
                     child: CachedNetworkImage(
                       imageUrl: images[idx],
+                      memCacheWidth: lightboxCacheWidth,
+                      maxWidthDiskCache: 1600,
                       fit: BoxFit.contain,
                       errorWidget: (_, _, _) => const Icon(
                         Icons.broken_image_outlined,
@@ -465,47 +564,35 @@ class _PansouPanelState extends State<PansouPanel> {
     final p = context.kineo;
     final cfg = _settings;
 
-    // Guarded empty state 1: PanSou not configured
+    // Guarded empty state: PanSou not configured
     if (!cfg.isConfigured) {
       return _buildGuardedCard(
         p: p,
         icon: Icons.cloud_off_rounded,
-        title: !cfg.enabled ? 'PanSou 盘搜已关闭' : '尚未配置 PanSou 网盘搜索服务',
-        subtitle: '配置 PanSou API 地址后，可自动检索夸克 / UC / 百度等高码 4K 原画网盘资源并自动测活。',
+        title: !cfg.enabled ? 'PanSou 盘搜已关闭' : '未配置 PanSou API',
         ctaLabel: '前往设置',
         onCta: widget.onOpenSettings,
       );
     }
 
-    // Guarded empty state 2: No cloud types enabled
-    if (cfg.enabledCloudTypes.isEmpty) {
-      return _buildGuardedCard(
-        p: p,
-        icon: Icons.storage_rounded,
-        title: '尚未启用任何搜索网盘',
-        subtitle: '请在「设置 → PanSou 盘搜配置」中至少勾选一个网盘类型。',
-        ctaLabel: '前往配置',
-        onCta: widget.onOpenSettings,
-      );
-    }
-
+    final activeFilterClouds = _activeFilterClouds;
     final healthyByCloud = _healthyByCloud;
-    final orderedHealthyClouds = healthyByCloud.keys.toList();
-    final activeCloud = healthyByCloud.containsKey(_selectedCloud)
-        ? _selectedCloud
-        : (orderedHealthyClouds.isNotEmpty ? orderedHealthyClouds.first : '');
+    final visibleEntries = <({String cloud, PansouLink link})>[];
+    for (final entry in healthyByCloud.entries) {
+      for (final link in entry.value) {
+        if (PansouRelevance.matchesQualityFilter(link, _qualityFilter)) {
+          visibleEntries.add((cloud: entry.key, link: link));
+        }
+      }
+    }
     final totalRemaining = healthyByCloud.values.fold<int>(
       0,
       (sum, list) => sum + list.length,
     );
-    final activeLinks = activeCloud.isNotEmpty
-        ? (healthyByCloud[activeCloud] ?? const <PansouLink>[])
-        : const <PansouLink>[];
-    final qualityFilteredLinks = activeLinks
-        .where((l) => PansouRelevance.matchesQualityFilter(l, _qualityFilter))
-        .toList();
     final totalFilteredOut = _filteredIrrelevantCount + _unhealthyFilteredCount;
     final configuredClouds = widget.sourceManager.configuredPanCloudCodes;
+    final allCloudsSelected =
+        activeFilterClouds.length == PansouCloudCatalog.selectableClouds.length;
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
@@ -540,7 +627,7 @@ class _PansouPanelState extends State<PansouPanel> {
               ),
             if (_checking)
               _InfoPill(
-                text: '自动测活中 $_checkCompleted/$_checkTotal',
+                text: '测活 $_checkCompleted/$_checkTotal',
                 color: p.gold,
                 bg: p.gold.withValues(alpha: 0.14),
                 showSpinner: true,
@@ -555,12 +642,6 @@ class _PansouPanelState extends State<PansouPanel> {
                   bg: p.surfaceElevated,
                 ),
               ),
-            if (cfg.keywordBlacklist.isNotEmpty)
-              _InfoPill(
-                text: '黑名单 ${cfg.keywordBlacklist.length} 词',
-                color: p.textMuted,
-                bg: p.surfaceElevated,
-              ),
             OutlinedButton.icon(
               onPressed: (_searching || widget.keyword.trim().isEmpty)
                   ? null
@@ -574,7 +655,7 @@ class _PansouPanelState extends State<PansouPanel> {
                 size: 15,
               ),
               label: Text(
-                _hasSearched ? '刷新' : '开始搜盘',
+                _hasSearched ? '刷新' : '搜索',
                 style: const TextStyle(fontSize: 12),
               ),
             ),
@@ -582,36 +663,57 @@ class _PansouPanelState extends State<PansouPanel> {
         ),
         const SizedBox(height: 10),
 
-        // Cloud tabs + Quality filter bar
-        if (orderedHealthyClouds.isNotEmpty) ...[
-          SingleChildScrollView(
-            scrollDirection: Axis.horizontal,
-            padding: const EdgeInsets.symmetric(vertical: 2),
-            child: Row(
-              children: [
-                for (var i = 0; i < orderedHealthyClouds.length; i++) ...[
-                  if (i > 0) const SizedBox(width: 8),
-                  Builder(
-                    builder: (_) {
-                      final code = orderedHealthyClouds[i];
-                      final count = healthyByCloud[code]?.length ?? 0;
-                      final starred = configuredClouds.contains(code) ? '★ ' : '';
-                      return KineoFocusPill(
-                        label: '$starred${PansouCloudCatalog.labelFor(code)} ($count)',
-                        selected: code == activeCloud,
-                        fontSize: 12,
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 11,
-                          vertical: 6,
-                        ),
-                        onSelect: () => setState(() => _selectedCloud = code),
-                      );
-                    },
-                  ),
-                ],
+        // Always-available Cloud Drive Filter bar (defaults to all configured drives)
+        SingleChildScrollView(
+          scrollDirection: Axis.horizontal,
+          padding: const EdgeInsets.symmetric(vertical: 2),
+          child: Row(
+            children: [
+              KineoFocusPill(
+                key: const ValueKey('pansou_filter_all'),
+                label: '全部',
+                selected: allCloudsSelected,
+                fontSize: 12,
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 10,
+                  vertical: 6,
+                ),
+                onSelect: _selectAllCloudsFilter,
+              ),
+              for (final cloud in PansouCloudCatalog.selectableClouds) ...[
+                const SizedBox(width: 6),
+                Builder(
+                  builder: (_) {
+                    final code = cloud.code;
+                    final selected = activeFilterClouds.contains(code);
+                    final starred = configuredClouds.contains(code) ? '★' : '';
+                    final shortName = cloud.label.replaceAll('网盘', '');
+                    final count = _healthyCountForCloud(code);
+                    final showCount = _hasSearched &&
+                        !_searching &&
+                        _searchedClouds.contains(code);
+                    final countSuffix = showCount ? '($count)' : '';
+                    return KineoFocusPill(
+                      key: ValueKey('pansou_filter_$code'),
+                      label: '$starred$shortName$countSuffix',
+                      selected: selected,
+                      showSelectedCheck: true,
+                      fontSize: 12,
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 10,
+                        vertical: 6,
+                      ),
+                      onSelect: () => _toggleCloudFilter(code),
+                    );
+                  },
+                ),
               ],
-            ),
+            ],
           ),
+        ),
+
+        // Quality filter bar
+        if (totalRemaining > 0) ...[
           const SizedBox(height: 8),
           SingleChildScrollView(
             scrollDirection: Axis.horizontal,
@@ -634,7 +736,10 @@ class _PansouPanelState extends State<PansouPanel> {
                           horizontal: 10,
                           vertical: 5,
                         ),
-                        onSelect: () => setState(() => _qualityFilter = q),
+                        onSelect: () => setState(() {
+                          _qualityFilter = q;
+                          _displayLimit = _pageStep;
+                        }),
                       );
                     },
                   ),
@@ -642,8 +747,8 @@ class _PansouPanelState extends State<PansouPanel> {
               ],
             ),
           ),
-          const SizedBox(height: 12),
         ],
+        const SizedBox(height: 12),
 
         // Feedback / Result states
         if (_searching)
@@ -662,7 +767,7 @@ class _PansouPanelState extends State<PansouPanel> {
                 ),
                 const SizedBox(width: 10),
                 Text(
-                  '正在搜索「${widget.keyword.trim()}」的网盘资源...',
+                  '正在搜索「${widget.keyword.trim()}」...',
                   style: TextStyle(color: p.textSecondary, fontSize: 13),
                 ),
               ],
@@ -706,7 +811,7 @@ class _PansouPanelState extends State<PansouPanel> {
                 ),
                 const SizedBox(width: 10),
                 Text(
-                  '正在自动测活网盘资源 ($_checkCompleted/$_checkTotal)，仅展示可用完整选项...',
+                  '正在测活 ($_checkCompleted/$_checkTotal)...',
                   style: TextStyle(color: p.textSecondary, fontSize: 13),
                 ),
               ],
@@ -717,7 +822,7 @@ class _PansouPanelState extends State<PansouPanel> {
             padding: const EdgeInsets.symmetric(vertical: 24),
             child: Center(
               child: Text(
-                '输入影片关键词开始盘搜 4K 网盘资源',
+                '输入关键词搜索网盘资源',
                 style: TextStyle(color: p.textSecondary, fontSize: 13),
               ),
             ),
@@ -729,7 +834,7 @@ class _PansouPanelState extends State<PansouPanel> {
               child: FilledButton.icon(
                 onPressed: () => _runSearch(forceRefresh: false),
                 icon: const Icon(Icons.search_rounded, size: 18),
-                label: Text('搜索「${widget.keyword.trim()}」网盘资源'),
+                label: Text('搜索「${widget.keyword.trim()}」'),
               ),
             ),
           )
@@ -743,15 +848,11 @@ class _PansouPanelState extends State<PansouPanel> {
               border: Border.all(color: p.hairline),
             ),
             child: Text(
-              _unhealthyFilteredCount > 0
-                  ? '本次检索到的 $_unhealthyFilteredCount 条链接经自动测活均已失效、限流或存在缺集，可点击「刷新」重试或更换关键词。'
-                  : (_filteredIrrelevantCount > 0
-                      ? '未找到与「${widget.keyword.trim()}」相关的有效网盘资源（已过滤 $_filteredIrrelevantCount 条无关结果）。'
-                      : '未找到「${widget.keyword.trim()}」的网盘资源，请尝试更简短的关键词。'),
+              '未找到有效网盘资源',
               style: TextStyle(color: p.textSecondary, fontSize: 13),
             ),
           )
-        else if (qualityFilteredLinks.isEmpty)
+        else if (visibleEntries.isEmpty)
           Container(
             width: double.infinity,
             padding: const EdgeInsets.all(16),
@@ -761,23 +862,40 @@ class _PansouPanelState extends State<PansouPanel> {
               border: Border.all(color: p.hairline),
             ),
             child: Text(
-              '当前画质筛选「$_qualityFilter」下暂无匹配项，请切换为「全部」。',
+              '当前筛选下暂无匹配项',
               style: TextStyle(color: p.textSecondary, fontSize: 13),
             ),
           )
-        else
+        else ...[
           ListView.separated(
             shrinkWrap: true,
             physics: const NeverScrollableScrollPhysics(),
-            itemCount: qualityFilteredLinks.length,
+            addAutomaticKeepAlives: false,
+            itemCount: visibleEntries.length.clamp(0, _displayLimit),
             separatorBuilder: (_, _) => const SizedBox(height: 10),
             itemBuilder: (_, idx) => _buildLinkCard(
+              context: context,
               p: p,
-              cloud: activeCloud,
-              link: qualityFilteredLinks[idx],
+              cloud: visibleEntries[idx].cloud,
+              link: visibleEntries[idx].link,
               configuredClouds: configuredClouds,
             ),
           ),
+          if (visibleEntries.length > _displayLimit) ...[
+            const SizedBox(height: 10),
+            Center(
+              child: OutlinedButton.icon(
+                onPressed: () =>
+                    setState(() => _displayLimit += _pageStep),
+                icon: const Icon(Icons.expand_more_rounded, size: 17),
+                label: Text(
+                  '展开更多网盘资源（剩余 ${visibleEntries.length - _displayLimit} 条）',
+                  style: const TextStyle(fontSize: 12.5),
+                ),
+              ),
+            ),
+          ],
+        ],
       ],
     );
   }
@@ -786,7 +904,6 @@ class _PansouPanelState extends State<PansouPanel> {
     required KineoPalette p,
     required IconData icon,
     required String title,
-    required String subtitle,
     required String ctaLabel,
     VoidCallback? onCta,
   }) {
@@ -811,16 +928,6 @@ class _PansouPanelState extends State<PansouPanel> {
               fontWeight: FontWeight.w700,
             ),
           ),
-          const SizedBox(height: 6),
-          Text(
-            subtitle,
-            textAlign: TextAlign.center,
-            style: TextStyle(
-              color: p.textSecondary,
-              fontSize: 12.5,
-              height: 1.5,
-            ),
-          ),
           if (onCta != null) ...[
             const SizedBox(height: 14),
             FilledButton.icon(
@@ -835,6 +942,7 @@ class _PansouPanelState extends State<PansouPanel> {
   }
 
   Widget _buildLinkCard({
+    required BuildContext context,
     required KineoPalette p,
     required String cloud,
     required PansouLink link,
@@ -956,6 +1064,11 @@ class _PansouPanelState extends State<PansouPanel> {
                           imageUrl: link.images[i],
                           width: 46,
                           height: 46,
+                          memCacheWidth:
+                              (46 * MediaQuery.devicePixelRatioOf(context))
+                                  .round()
+                                  .clamp(64, 160),
+                          maxWidthDiskCache: 320,
                           fit: BoxFit.cover,
                           errorWidget: (_, _, _) => Container(
                             width: 46,

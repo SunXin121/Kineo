@@ -24,6 +24,8 @@ static void texture_sw_init(TextureSW* self) {
 }
 
 static void texture_sw_dispose(GObject* object) {
+  TextureSW* self = TEXTURE_SW(object);
+  self->video_output = nullptr;
   G_OBJECT_CLASS(texture_sw_parent_class)->dispose(object);
 }
 

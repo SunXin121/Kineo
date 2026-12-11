@@ -1,7 +1,11 @@
+import 'dart:collection';
+
 /// Sanitizes poster URLs extracted from MacCMS HTML, CMS JSON/XML feeds, and
 /// metadata scrapers so lazy-load placeholders (1x1 transparent GIFs, `lazy.svg`,
 /// `loading.png`, `nopic.jpg`, bare `/`, etc.) are rejected cleanly as `""`.
 abstract final class PosterUrlSanitizer {
+  static const int _maxCacheEntries = 4096;
+
   /// TVBox-style inline request header suffixes sometimes appended to poster URLs
   /// (e.g. `?@Referer=https://... @User-Agent=Mozilla/5.0 ...`).
   static final RegExp _tvboxHeaderSuffixRegex = RegExp(
@@ -40,11 +44,30 @@ abstract final class PosterUrlSanitizer {
     'cos.ffnews.cn/feedback/',
   ];
 
+  static final LinkedHashMap<String, bool> _placeholderCache = LinkedHashMap();
+  static final LinkedHashMap<String, String> _sanitizeCache = LinkedHashMap();
+
   /// Returns `true` when [rawUrl] is empty, a `data:` URI, a bare root path, or
   /// matches a known MacCMS / theme lazy-load placeholder pattern.
   static bool isPlaceholderUrl(String rawUrl) {
     final s = rawUrl.trim();
     if (s.isEmpty) return true;
+
+    final cached = _placeholderCache.remove(s);
+    if (cached != null) {
+      _placeholderCache[s] = cached;
+      return cached;
+    }
+
+    final result = _computeIsPlaceholderUrl(s);
+    _placeholderCache[s] = result;
+    if (_placeholderCache.length > _maxCacheEntries) {
+      _placeholderCache.remove(_placeholderCache.keys.first);
+    }
+    return result;
+  }
+
+  static bool _computeIsPlaceholderUrl(String s) {
     final lower = s.toLowerCase();
 
     if (lower.startsWith('data:') ||
@@ -81,8 +104,28 @@ abstract final class PosterUrlSanitizer {
   /// proxies, stripping TVBox `@Referer`/`@User-Agent` suffixes, resolving
   /// relative paths against [baseUrl], and returning `""` for placeholders.
   static String sanitize(String rawUrl, {String baseUrl = ''}) {
-    var s = rawUrl.trim();
-    if (s.isEmpty) return '';
+    final trimmedRaw = rawUrl.trim();
+    if (trimmedRaw.isEmpty) return '';
+    final trimmedBase = baseUrl.trim();
+    final cacheKey =
+        trimmedBase.isEmpty ? trimmedRaw : '$trimmedBase\x00$trimmedRaw';
+
+    final cached = _sanitizeCache.remove(cacheKey);
+    if (cached != null) {
+      _sanitizeCache[cacheKey] = cached;
+      return cached;
+    }
+
+    final result = _computeSanitize(trimmedRaw, trimmedBase);
+    _sanitizeCache[cacheKey] = result;
+    if (_sanitizeCache.length > _maxCacheEntries) {
+      _sanitizeCache.remove(_sanitizeCache.keys.first);
+    }
+    return result;
+  }
+
+  static String _computeSanitize(String trimmedRaw, String trimmedBase) {
+    var s = trimmedRaw;
     if (s.contains('&amp;')) {
       s = s.replaceAll('&amp;', '&').trim();
     }
@@ -108,7 +151,9 @@ abstract final class PosterUrlSanitizer {
 
     // Strip TVBox inline header syntax (`?@Referer=... @User-Agent=...`) which
     // contains unescaped spaces and breaks standard HTTP image loaders.
-    s = s.replaceFirst(_tvboxHeaderSuffixRegex, '').trim();
+    if (s.contains('@')) {
+      s = s.replaceFirst(_tvboxHeaderSuffixRegex, '').trim();
+    }
     while (s.endsWith('?') || s.endsWith('&') || s.endsWith('#')) {
       s = s.substring(0, s.length - 1).trim();
     }
@@ -119,9 +164,9 @@ abstract final class PosterUrlSanitizer {
       resolved = s;
     } else if (s.startsWith('//')) {
       resolved = 'https:$s';
-    } else if (baseUrl.trim().isNotEmpty) {
+    } else if (trimmedBase.isNotEmpty) {
       try {
-        resolved = Uri.parse(baseUrl.trim()).resolve(s).toString();
+        resolved = Uri.parse(trimmedBase).resolve(s).toString();
       } catch (_) {
         resolved = s;
       }

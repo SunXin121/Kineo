@@ -304,12 +304,32 @@ void main() {
                     'file_name': QuarkDriveEngine.tempFolderName,
                     'dir': true,
                   },
-                  {
-                    'fid': 'saved_sub_01',
-                    'file_name': 'Show.S01E01.chs&eng.ass',
-                    'dir': false,
-                  },
                 ],
+              },
+            }),
+            200,
+            headers: {Headers.contentTypeHeader: ['application/json']},
+          );
+        }
+        if (url.contains('share/sharepage/save')) {
+          return ResponseBody.fromString(
+            jsonEncode({
+              'status': 200,
+              'data': {'task_id': 'sub_task_1'},
+            }),
+            200,
+            headers: {Headers.contentTypeHeader: ['application/json']},
+          );
+        }
+        if (url.contains('clouddrive/task')) {
+          return ResponseBody.fromString(
+            jsonEncode({
+              'status': 200,
+              'data': {
+                'status': 2,
+                'save_as': {
+                  'save_as_top_fids': ['saved_sub_01'],
+                },
               },
             }),
             200,

@@ -45,6 +45,11 @@ class PlayerMediaShowcase extends StatefulWidget {
 }
 
 class _PlayerMediaShowcaseState extends State<PlayerMediaShowcase> {
+  static final RegExp _dvTokenRegExp = RegExp(
+    r'(?:^|[\s._\-\[\(])DV(?:$|[\s._\-\]\)])',
+  );
+  static final RegExp _genreSplitRegExp = RegExp(r'[,/\s·]+');
+
   bool _synopsisExpanded = false;
 
   static List<String> _extractQualityTags(String raw) {
@@ -65,7 +70,7 @@ class _PlayerMediaShowcaseState extends State<PlayerMediaShowcase> {
 
     if (raw.contains('杜比视界') ||
         upper.contains('DOLBY VISION') ||
-        RegExp(r'(?:^|[\s._\-\[\(])DV(?:$|[\s._\-\]\)])').hasMatch(upper)) {
+        _dvTokenRegExp.hasMatch(upper)) {
       add('杜比视界');
     }
     if (upper.contains('HDR10+')) {
@@ -141,7 +146,7 @@ class _PlayerMediaShowcaseState extends State<PlayerMediaShowcase> {
       if (meta != null) ...meta.genres,
       if ((meta == null || meta.genres.isEmpty) &&
           widget.vod.typeName.isNotEmpty)
-        for (final g in widget.vod.typeName.split(RegExp(r'[,/\s·]+')))
+        for (final g in widget.vod.typeName.split(_genreSplitRegExp))
           if (g.trim().isNotEmpty) g.trim(),
     ].take(5).toList();
 
@@ -466,6 +471,7 @@ class _PlayerMediaShowcaseState extends State<PlayerMediaShowcase> {
         );
 
         final posterWidget = _buildPosterCard(
+          ctx,
           p,
           posterUrl: posterUrl,
           width: wide ? 156 : 92,
@@ -554,10 +560,14 @@ class _PlayerMediaShowcaseState extends State<PlayerMediaShowcase> {
   }
 
   Widget _buildPosterCard(
+    BuildContext context,
     KineoPalette p, {
     required String posterUrl,
     required double width,
   }) {
+    final cacheWidth = (width * MediaQuery.devicePixelRatioOf(context))
+        .round()
+        .clamp(180, 480);
     return SizedBox(
       width: width,
       child: AspectRatio(
@@ -581,6 +591,8 @@ class _PlayerMediaShowcaseState extends State<PlayerMediaShowcase> {
                 ? CachedNetworkImage(
                     imageUrl: posterUrl,
                     httpHeaders: MediaMetaService.imageHeadersFor(posterUrl),
+                    memCacheWidth: cacheWidth,
+                    maxWidthDiskCache: 640,
                     fit: BoxFit.cover,
                     placeholder: (_, _) => _posterFallback(p),
                     errorWidget: (_, _, _) => _posterFallback(p),

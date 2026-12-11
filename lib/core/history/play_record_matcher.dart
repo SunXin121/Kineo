@@ -1,3 +1,5 @@
+import 'dart:collection';
+
 import '../models/playback_models.dart';
 import '../models/vod_item.dart';
 import '../utils/traditional_simplified.dart';
@@ -56,12 +58,82 @@ class _RecordIdentity {
   final bool clearlyMovie;
 }
 
+class _RecordListIndex {
+  const _RecordListIndex({
+    required this.length,
+    required this.checksum,
+    required this.byVodKey,
+    required this.bySiteVod,
+    required this.byShareUrl,
+    required this.byTmdbId,
+    required this.byTitle,
+  });
+
+  final int length;
+  final int checksum;
+  final Map<String, List<int>> byVodKey;
+  final Map<String, List<int>> bySiteVod;
+  final Map<String, List<int>> byShareUrl;
+  final Map<String, List<int>> byTmdbId;
+  final Map<String, List<int>> byTitle;
+
+  static _RecordListIndex build(
+    List<WatchHistoryItem> records,
+    int checksum,
+  ) {
+    final byVodKey = <String, List<int>>{};
+    final bySiteVod = <String, List<int>>{};
+    final byShareUrl = <String, List<int>>{};
+    final byTmdbId = <String, List<int>>{};
+    final byTitle = <String, List<int>>{};
+
+    for (var i = 0; i < records.length; i++) {
+      final rec = records[i];
+      if (rec.vodKey.isNotEmpty) {
+        byVodKey.putIfAbsent(rec.vodKey, () => <int>[]).add(i);
+      }
+      if (rec.siteKey.isNotEmpty && rec.vodId.isNotEmpty) {
+        bySiteVod
+            .putIfAbsent('${rec.siteKey}::${rec.vodId}', () => <int>[])
+            .add(i);
+      }
+      final idn = PlayRecordMatcher._identityOfRecord(rec);
+      if (idn.shareUrlNorm.isNotEmpty) {
+        byShareUrl.putIfAbsent(idn.shareUrlNorm, () => <int>[]).add(i);
+      }
+      if (idn.tmdbId.isNotEmpty) {
+        byTmdbId.putIfAbsent(idn.tmdbId, () => <int>[]).add(i);
+      }
+      for (final t in idn.titles) {
+        byTitle.putIfAbsent(t, () => <int>[]).add(i);
+      }
+    }
+
+    return _RecordListIndex(
+      length: records.length,
+      checksum: checksum,
+      byVodKey: byVodKey,
+      bySiteVod: bySiteVod,
+      byShareUrl: byShareUrl,
+      byTmdbId: byTmdbId,
+      byTitle: byTitle,
+    );
+  }
+}
+
 /// Faithful Dart port of `moontv-desktop`'s `playRecordService.ts`:
 /// unifies watch history strictly per movie / series season across different
 /// streaming sites and cloud-drive shares, with cross-source episode/timestamp
 /// progress synchronization and anti-clobber protection.
+///
+/// Optimized with hoisted compiled RegExps, bounded LRU title/episode/shareUrl
+/// memoization, [Expando]-attached [_RecordIdentity] caching on immutable
+/// [WatchHistoryItem]s, and O(N) inverted-index bucket grouping.
 abstract final class PlayRecordMatcher {
   static const int minResumableMs = 5000;
+  static const int _maxTitleCache = 4096;
+  static const int _maxEpisodeCache = 4096;
+  static const int _maxShareUrlCache = 1024;
 
   static final RegExp _genericShareTitleRe = RegExp(
     r'^(?:夸克|uc|百度|天翼|123|移动云盘|115|阿里云盘|迅雷)\s*分享\s+[a-z0-9_-]+$',
@@ -100,7 +172,9 @@ abstract final class PlayRecordMatcher {
   static final RegExp _standaloneYearRe = RegExp(
     r'(?:^|[\s._\-])((?:19|20)\d{2})(?:$|[\s._\-])',
   );
-  static final RegExp _yearAnyRe = RegExp(r'(?:^|[^\d])((?:19|20)\d{2})(?:$|[^\d])');
+  static final RegExp _yearAnyRe =
+      RegExp(r'(?:^|[^\d])((?:19|20)\d{2})(?:$|[^\d])');
+  static final RegExp _yearWordRe = RegExp(r'\b((?:19|20)\d{2})\b');
   static final RegExp _genericEpisodeLabelRe = RegExp(
     r'^(?:正片|全集|完结|预告|预告片|花絮|特典|直链|hd|bd|sd|fhd|uhd|4k|2k|1080p|720p|ts|tc|cam|dvd|bluray|webdl|remux|国语|粤语|中字|hd中字|bd中字|超清|高清|蓝光|流畅|标清|原画|第?\d+集?)$',
     caseSensitive: false,
@@ -112,35 +186,95 @@ abstract final class PlayRecordMatcher {
     r'(?:^|[\s.\-_\[【（(/\\]|[\u4e00-\u9fff])(OVA\d*|OAD\d*|SP\d*|NCOP\d*|NCED\d*|PV\d*|CM\d*|OP\d+|ED\d+|TRAILER|SAMPLE|TEASER|PREVIEW|FEATURETTE|BONUS|EXTRAS?|SPECIALS?|MAKING)(?:$|[\s.\-_\]】）)/\\]|[\u4e00-\u9fff])|(预告|花絮|彩蛋|特典|番外|先导|宣传片|片花|幕后)',
     caseSensitive: false,
   );
+  static final RegExp _multiSpaceRe = RegExp(r'\s+');
+  static final RegExp _dotUnderscoreRe = RegExp(r'[._]+');
+  static final RegExp _sxxExxRe = RegExp(
+    r'S(\d{1,2})\s*[.\-_ ]?\s*E(?:P)?(\d{1,4})',
+    caseSensitive: false,
+  );
+  static final RegExp _sxxExxSeasonOnlyRe = RegExp(
+    r'S(\d{1,2})\s*[.\-_ ]?\s*E(?:P)?\d{1,4}',
+    caseSensitive: false,
+  );
+  static final RegExp _cnEpisodeRe = RegExp(r'第\s*(\d{1,4})\s*[集话話期回]');
+  static final RegExp _episodeWordRe = RegExp(
+    r'(?:^|[\s.\-_\[【（(])Episode[\s._\-]*(\d{1,4})(?:$|[\s.\-_\]】）)vV])',
+    caseSensitive: false,
+  );
+  static final RegExp _epHashRe = RegExp(
+    r'(?:^|[\s.\-_\[【（(]|[\u4e00-\u9fff])(?:EP?|#)(\d{1,4})(?:$|[\s.\-_\]】）)vV]|[\u4e00-\u9fff])',
+    caseSensitive: false,
+  );
+  static final RegExp _pureNumRe = RegExp(r'^\s*(\d{1,4})\s*$');
+  static final RegExp _dashEpRe =
+      RegExp(r'\s-\s0*(\d{1,4})(?:v\d)?(?:\s|\[|\(|$)');
+  static final RegExp _bracketEpRe =
+      RegExp(r'[\[\(【（]\s*0*(\d{1,4})(?:v\d)?\s*[\]\)】）]');
+  static final RegExp _leadingNumRe =
+      RegExp(r'^\s*(0\d{1,3}|\d{1,3})(?:v\d)?([\s._\-]+)(.*)$');
+  static final RegExp _cjkCharRe = RegExp(r'[\u4e00-\u9fff]');
+  static final RegExp _sepTokenSplitRe = RegExp(r'[\s._\-]+');
+  static final RegExp _trailingEpNumRe = RegExp(
+    r'([\s._\-]|[\u4e00-\u9fff])(0\d{1,3}|\d{1,3})(?:v\d)?$',
+  );
+  static final RegExp _httpPrefixRe =
+      RegExp(r'^https?://', caseSensitive: false);
+  static final RegExp _trailingSlashesRe = RegExp(r'/+$');
+  static final RegExp _wwwPrefixRe = RegExp(r'^www\.');
+
+  static final LinkedHashMap<String, String> _normProgressTitleCache =
+      LinkedHashMap();
+  static final LinkedHashMap<String, ({int? season, int? episode, bool isOva})>
+      _parseEpisodeCache = LinkedHashMap();
+  static final LinkedHashMap<String, String> _normShareUrlCache =
+      LinkedHashMap();
+  static final Expando<_RecordIdentity> _recordIdentityExpando =
+      Expando<_RecordIdentity>('recordIdentity');
 
   static String foldFullWidth(String input) {
+    final len = input.length;
+    var hasFullWidth = false;
+    for (var i = 0; i < len; i++) {
+      final cu = input.codeUnitAt(i);
+      if (cu == 0x3000 || (cu >= 0xFF01 && cu <= 0xFF5E)) {
+        hasFullWidth = true;
+        break;
+      }
+    }
+    if (!hasFullWidth) return input;
+
     final sb = StringBuffer();
-    for (final rune in input.runes) {
-      if (rune == 0x3000) {
+    for (var i = 0; i < len; i++) {
+      final cu = input.codeUnitAt(i);
+      if (cu == 0x3000) {
         sb.writeCharCode(0x20);
-      } else if (rune >= 0xFF01 && rune <= 0xFF5E) {
-        sb.writeCharCode(rune - 0xFEE0);
+      } else if (cu >= 0xFF01 && cu <= 0xFF5E) {
+        sb.writeCharCode(cu - 0xFEE0);
       } else {
-        sb.writeCharCode(rune);
+        sb.writeCharCode(cu);
       }
     }
     return sb.toString();
   }
 
   static String normalizeMediaTitle(String raw) {
-    final folded = foldFullWidth(TraditionalSimplifiedConverter.toSimplified(raw))
+    if (raw.isEmpty) return '';
+    return foldFullWidth(TraditionalSimplifiedConverter.toSimplified(raw))
         .toLowerCase()
         .replaceAll(_mediaNormStripRe, '');
-    return folded;
   }
 
   static String cleanMediaTitle(String raw) {
-    var s = raw.replaceAll(_cnBracketRe, ' ').replaceAll(RegExp(r'\s+'), ' ').trim();
+    var s =
+        raw.replaceAll(_cnBracketRe, ' ').replaceAll(_multiSpaceRe, ' ').trim();
     s = s.replaceAll(_videoExtRe, '');
     s = s.replaceAll(_anyBracketRe, ' ');
     s = s.replaceAll(_fromSourceTailRe, '');
     s = s.replaceAll(_techTailRe, '');
-    s = s.replaceAll(RegExp(r'[._]+'), ' ').replaceAll(RegExp(r'\s+'), ' ').trim();
+    s = s
+        .replaceAll(_dotUnderscoreRe, ' ')
+        .replaceAll(_multiSpaceRe, ' ')
+        .trim();
     if (s.startsWith('夸克分享 ')) return '';
     return s;
   }
@@ -184,10 +318,16 @@ abstract final class PlayRecordMatcher {
 
   static int? extractYearHint(String? raw, [String? fallbackYear]) {
     final fb = (fallbackYear ?? '').trim();
-    final fbMatch = RegExp(r'\b((?:19|20)\d{2})\b').firstMatch(fb);
-    if (fbMatch != null) {
-      final y = int.tryParse(fbMatch.group(1) ?? '');
-      if (y != null && y >= 1920 && y <= 2035) return y;
+    if (fb.isNotEmpty) {
+      if (fb.length == 4) {
+        final y = int.tryParse(fb);
+        if (y != null && y >= 1920 && y <= 2035) return y;
+      }
+      final fbMatch = _yearWordRe.firstMatch(fb);
+      if (fbMatch != null) {
+        final y = int.tryParse(fbMatch.group(1) ?? '');
+        if (y != null && y >= 1920 && y <= 2035) return y;
+      }
     }
     if (raw == null || raw.isEmpty) return null;
     int? last;
@@ -200,10 +340,7 @@ abstract final class PlayRecordMatcher {
 
   static int? extractSeasonHint(String? raw) {
     if (raw == null || raw.isEmpty) return null;
-    final sxxexx = RegExp(
-      r'S(\d{1,2})\s*[.\-_ ]?\s*E(?:P)?\d{1,4}',
-      caseSensitive: false,
-    ).firstMatch(raw);
+    final sxxexx = _sxxExxSeasonOnlyRe.firstMatch(raw);
     if (sxxexx != null) {
       final n = int.tryParse(sxxexx.group(1) ?? '');
       if (n != null && n >= 1 && n <= 50) return n;
@@ -233,15 +370,31 @@ abstract final class PlayRecordMatcher {
   static ({int? season, int? episode, bool isOva}) parseEpisodeFromName(
     String? name,
   ) {
-    if (name == null || name.trim().isEmpty) {
+    final trimmed = (name ?? '').trim();
+    if (trimmed.isEmpty) {
       return (season: null, episode: null, isOva: false);
     }
-    final stem = name.trim().replaceAll(_videoExtRe, '').trim();
+
+    final cached = _parseEpisodeCache.remove(trimmed);
+    if (cached != null) {
+      _parseEpisodeCache[trimmed] = cached;
+      return cached;
+    }
+
+    final computed = _computeParseEpisodeFromName(trimmed);
+    _parseEpisodeCache[trimmed] = computed;
+    if (_parseEpisodeCache.length > _maxEpisodeCache) {
+      _parseEpisodeCache.remove(_parseEpisodeCache.keys.first);
+    }
+    return computed;
+  }
+
+  static ({int? season, int? episode, bool isOva}) _computeParseEpisodeFromName(
+    String trimmed,
+  ) {
+    final stem = trimmed.replaceAll(_videoExtRe, '').trim();
     final isOva = _ovaRe.hasMatch(stem);
-    final sxx = RegExp(
-      r'S(\d{1,2})\s*[.\-_ ]?\s*E(?:P)?(\d{1,4})',
-      caseSensitive: false,
-    ).firstMatch(stem);
+    final sxx = _sxxExxRe.firstMatch(stem);
     if (sxx != null) {
       return (
         season: int.tryParse(sxx.group(1) ?? ''),
@@ -249,7 +402,7 @@ abstract final class PlayRecordMatcher {
         isOva: isOva,
       );
     }
-    final cn = RegExp(r'第\s*(\d{1,4})\s*[集话話期回]').firstMatch(stem);
+    final cn = _cnEpisodeRe.firstMatch(stem);
     if (cn != null) {
       return (
         season: extractSeasonHint(stem),
@@ -257,20 +410,14 @@ abstract final class PlayRecordMatcher {
         isOva: isOva,
       );
     }
-    final epWord = RegExp(
-      r'(?:^|[\s.\-_\[【（(])Episode[\s._\-]*(\d{1,4})(?:$|[\s.\-_\]】）)vV])',
-      caseSensitive: false,
-    ).firstMatch(stem);
+    final epWord = _episodeWordRe.firstMatch(stem);
     if (epWord != null) {
       final n = int.tryParse(epWord.group(1) ?? '');
       if (n != null && n < 5000) {
         return (season: extractSeasonHint(stem), episode: n, isOva: isOva);
       }
     }
-    final ep = RegExp(
-      r'(?:^|[\s.\-_\[【（(]|[\u4e00-\u9fff])(?:EP?|#)(\d{1,4})(?:$|[\s.\-_\]】）)vV]|[\u4e00-\u9fff])',
-      caseSensitive: false,
-    ).firstMatch(stem);
+    final ep = _epHashRe.firstMatch(stem);
     if (ep != null) {
       return (
         season: extractSeasonHint(stem),
@@ -278,28 +425,27 @@ abstract final class PlayRecordMatcher {
         isOva: isOva,
       );
     }
-    final pureNum = RegExp(r'^\s*(\d{1,4})\s*$').firstMatch(stem);
+    final pureNum = _pureNumRe.firstMatch(stem);
     if (pureNum != null) {
       final n = int.tryParse(pureNum.group(1) ?? '');
       if (n != null && _isPlausibleEpisodeNumber(n)) {
         return (season: null, episode: n, isOva: isOva);
       }
     }
-    final dash = RegExp(r'\s-\s0*(\d{1,4})(?:v\d)?(?:\s|\[|\(|$)').firstMatch(stem);
+    final dash = _dashEpRe.firstMatch(stem);
     if (dash != null) {
       final n = int.tryParse(dash.group(1) ?? '');
       if (n != null && _isPlausibleEpisodeNumber(n)) {
         return (season: extractSeasonHint(stem), episode: n, isOva: isOva);
       }
     }
-    for (final m in RegExp(r'[\[\(【（]\s*0*(\d{1,4})(?:v\d)?\s*[\]\)】）]').allMatches(stem)) {
+    for (final m in _bracketEpRe.allMatches(stem)) {
       final n = int.tryParse(m.group(1) ?? '');
       if (n != null && _isPlausibleEpisodeNumber(n)) {
         return (season: extractSeasonHint(stem), episode: n, isOva: isOva);
       }
     }
-    final leadingNum =
-        RegExp(r'^\s*(0\d{1,3}|\d{1,3})(?:v\d)?([\s._\-]+)(.*)$').firstMatch(stem);
+    final leadingNum = _leadingNumRe.firstMatch(stem);
     if (leadingNum != null) {
       final rawDigits = leadingNum.group(1) ?? '';
       final sep = leadingNum.group(2) ?? '';
@@ -309,11 +455,14 @@ abstract final class PlayRecordMatcher {
       final restLooksTechOrCjk = rest.isEmpty ||
           _techTailRe.hasMatch(' $rest') ||
           _extraTechTailRe.hasMatch(' $rest') ||
-          RegExp(r'[\u4e00-\u9fff]').hasMatch(rest);
-      final nonSpaceSep = sep.contains('.') || sep.contains('_') || sep.contains('-');
+          _cjkCharRe.hasMatch(rest);
+      final nonSpaceSep =
+          sep.contains('.') || sep.contains('_') || sep.contains('-');
       if (n != null &&
           _isPlausibleEpisodeNumber(n) &&
-          (isZeroPadded || restLooksTechOrCjk || nonSpaceSep && rest.split(RegExp(r'[\s._\-]+')).length <= 2)) {
+          (isZeroPadded ||
+              restLooksTechOrCjk ||
+              nonSpaceSep && rest.split(_sepTokenSplitRe).length <= 2)) {
         return (season: extractSeasonHint(stem), episode: n, isOva: isOva);
       }
     }
@@ -324,11 +473,9 @@ abstract final class PlayRecordMatcher {
         .replaceAll(_extraTechTailRe, ' ')
         .replaceAll(_anyBracketRe, ' ')
         .replaceAll(_standaloneYearRe, ' ')
-        .replaceAll(RegExp(r'\s+'), ' ')
+        .replaceAll(_multiSpaceRe, ' ')
         .trim();
-    final trailingNum = RegExp(
-      r'([\s._\-]|[\u4e00-\u9fff])(0\d{1,3}|\d{1,3})(?:v\d)?$',
-    ).firstMatch(techStripped);
+    final trailingNum = _trailingEpNumRe.firstMatch(techStripped);
     if (trailingNum != null) {
       final prefix = trailingNum.group(1) ?? '';
       final rawDigits = trailingNum.group(2) ?? '';
@@ -346,12 +493,27 @@ abstract final class PlayRecordMatcher {
     return (season: extractSeasonHint(stem), episode: null, isOva: isOva);
   }
 
-  /// Normalizes a movie/series title for strict cross-source matching.
+  /// Normalizes a movie/series title for strict cross-source matching (LRU memoized).
   static String normalizeProgressTitle(String? raw) {
     final input = (raw ?? '').trim();
-    if (input.isEmpty ||
-        RegExp(r'^https?://', caseSensitive: false).hasMatch(input) ||
-        _genericShareTitleRe.hasMatch(input)) {
+    if (input.isEmpty) return '';
+
+    final cached = _normProgressTitleCache.remove(input);
+    if (cached != null) {
+      _normProgressTitleCache[input] = cached;
+      return cached;
+    }
+
+    final computed = _computeNormalizeProgressTitle(input);
+    _normProgressTitleCache[input] = computed;
+    if (_normProgressTitleCache.length > _maxTitleCache) {
+      _normProgressTitleCache.remove(_normProgressTitleCache.keys.first);
+    }
+    return computed;
+  }
+
+  static String _computeNormalizeProgressTitle(String input) {
+    if (_httpPrefixRe.hasMatch(input) || _genericShareTitleRe.hasMatch(input)) {
       return '';
     }
     final mapped = TraditionalSimplifiedConverter.toSimplified(input);
@@ -371,11 +533,12 @@ abstract final class PlayRecordMatcher {
 
     final withoutYear = cleaned.replaceAll(_standaloneYearRe, ' ').trim();
     final normWithoutYear = normalizeMediaTitle(withoutYear);
-    final norm =
-        normWithoutYear.isNotEmpty ? normWithoutYear : normalizeMediaTitle(cleaned);
+    final norm = normWithoutYear.isNotEmpty
+        ? normWithoutYear
+        : normalizeMediaTitle(cleaned);
 
     if (norm.isEmpty) return '';
-    if (norm.length < 2 && !RegExp(r'[\u4e00-\u9fff]').hasMatch(norm)) {
+    if (norm.length < 2 && !_cjkCharRe.hasMatch(norm)) {
       return '';
     }
     return norm;
@@ -389,21 +552,40 @@ abstract final class PlayRecordMatcher {
 
   static String normalizeShareUrlForMatch(String? raw) {
     final trimmed = (raw ?? '').trim();
-    if (trimmed.isEmpty ||
-        !RegExp(r'^https?://', caseSensitive: false).hasMatch(trimmed)) {
+    if (trimmed.isEmpty) return '';
+
+    final cached = _normShareUrlCache.remove(trimmed);
+    if (cached != null) {
+      _normShareUrlCache[trimmed] = cached;
+      return cached;
+    }
+
+    final result = _computeNormalizeShareUrl(trimmed);
+    _normShareUrlCache[trimmed] = result;
+    if (_normShareUrlCache.length > _maxShareUrlCache) {
+      _normShareUrlCache.remove(_normShareUrlCache.keys.first);
+    }
+    return result;
+  }
+
+  static String _computeNormalizeShareUrl(String trimmed) {
+    if (!_httpPrefixRe.hasMatch(trimmed)) {
       return '';
     }
     final uri = Uri.tryParse(trimmed);
     if (uri == null) {
-      return trimmed.toLowerCase().replaceAll(RegExp(r'/+$'), '');
+      return trimmed.toLowerCase().replaceAll(_trailingSlashesRe, '');
     }
-    final host = uri.host.toLowerCase().replaceFirst(RegExp(r'^www\.'), '');
-    final path = uri.path.replaceAll(RegExp(r'/+$'), '');
+    final host = uri.host.toLowerCase().replaceFirst(_wwwPrefixRe, '');
+    final path = uri.path.replaceAll(_trailingSlashesRe, '');
     final keptParams = <String>[];
-    for (final key in const ['surl', 'code', 'id', 'shareId']) {
-      final val = uri.queryParameters[key];
-      if (val != null && val.isNotEmpty) {
-        keptParams.add('$key=$val');
+    if (uri.hasQuery) {
+      final qp = uri.queryParameters;
+      for (final key in const ['surl', 'code', 'id', 'shareId']) {
+        final val = qp[key];
+        if (val != null && val.isNotEmpty) {
+          keptParams.add('$key=$val');
+        }
       }
     }
     final qs = keptParams.isNotEmpty ? '?${keptParams.join('&')}' : '';
@@ -455,7 +637,8 @@ abstract final class PlayRecordMatcher {
   static bool hasMeaningfulProgress(WatchHistoryItem rec) {
     if (rec.positionMs >= minResumableMs) return true;
     if (rec.episodeIndex > 0) return true;
-    return rec.episodeProgress.values.any((e) => e.positionMs >= minResumableMs);
+    return rec.episodeProgress.values
+        .any((e) => e.positionMs >= minResumableMs);
   }
 
   static _RecordIdentity _extractIdentity({
@@ -503,17 +686,22 @@ abstract final class PlayRecordMatcher {
     );
   }
 
-  static _RecordIdentity _identityOfRecord(WatchHistoryItem rec) =>
-      _extractIdentity(
-        title: rec.title,
-        year: rec.year,
-        tmdbId: rec.tmdbId,
-        mediaType: rec.mediaType,
-        shareUrl: rec.shareUrl,
-        episodeName: rec.episodeName,
-        totalEpisodes: rec.totalEpisodes,
-        episodeIndex: rec.episodeIndex,
-      );
+  static _RecordIdentity _identityOfRecord(WatchHistoryItem rec) {
+    final cached = _recordIdentityExpando[rec];
+    if (cached != null) return cached;
+    final computed = _extractIdentity(
+      title: rec.title,
+      year: rec.year,
+      tmdbId: rec.tmdbId,
+      mediaType: rec.mediaType,
+      shareUrl: rec.shareUrl,
+      episodeName: rec.episodeName,
+      totalEpisodes: rec.totalEpisodes,
+      episodeIndex: rec.episodeIndex,
+    );
+    _recordIdentityExpando[rec] = computed;
+    return computed;
+  }
 
   static bool _identitiesConflict(_RecordIdentity a, _RecordIdentity b) {
     if (a.tmdbId.isNotEmpty && b.tmdbId.isNotEmpty && a.tmdbId != b.tmdbId) {
@@ -650,6 +838,9 @@ abstract final class PlayRecordMatcher {
   /// Collapses cross-source duplicate [WatchHistoryItem]s representing the same
   /// movie or series season into unified per-film entries (newest meaningful
   /// progress wins as primary, enriched with sibling metadata).
+  ///
+  /// Uses an O(N) inverted index over `shareUrl`, `tmdbId`, and normalized
+  /// titles to avoid O(N^2) bucket scanning on large history tables.
   static List<WatchHistoryGroup> groupWatchHistory(
     List<WatchHistoryItem> records,
   ) {
@@ -660,29 +851,64 @@ abstract final class PlayRecordMatcher {
       List<_RecordIdentity> identities,
     })>[];
 
+    final bucketsByShare = <String, List<int>>{};
+    final bucketsByTmdb = <String, List<int>>{};
+    final bucketsByTitle = <String, List<int>>{};
+
+    void indexIdentity(int bucketIdx, _RecordIdentity idn) {
+      if (idn.shareUrlNorm.isNotEmpty) {
+        final list = bucketsByShare.putIfAbsent(idn.shareUrlNorm, () => <int>[]);
+        if (list.isEmpty || list.last != bucketIdx) list.add(bucketIdx);
+      }
+      if (idn.tmdbId.isNotEmpty) {
+        final list = bucketsByTmdb.putIfAbsent(idn.tmdbId, () => <int>[]);
+        if (list.isEmpty || list.last != bucketIdx) list.add(bucketIdx);
+      }
+      for (final t in idn.titles) {
+        final list = bucketsByTitle.putIfAbsent(t, () => <int>[]);
+        if (list.isEmpty || list.last != bucketIdx) list.add(bucketIdx);
+      }
+    }
+
     for (final rec in sorted) {
       final idn = _identityOfRecord(rec);
-      ({
-        List<WatchHistoryItem> members,
-        List<_RecordIdentity> identities,
-      })? target;
+      int? targetIdx;
 
-      for (final b in buckets) {
+      // Gather candidate bucket indices via inverted index in ascending order.
+      final candidateIndices = SplayTreeSet<int>();
+      if (idn.shareUrlNorm.isNotEmpty) {
+        final sHits = bucketsByShare[idn.shareUrlNorm];
+        if (sHits != null) candidateIndices.addAll(sHits);
+      }
+      if (idn.tmdbId.isNotEmpty) {
+        final tHits = bucketsByTmdb[idn.tmdbId];
+        if (tHits != null) candidateIndices.addAll(tHits);
+      }
+      for (final t in idn.titles) {
+        final titleHits = bucketsByTitle[t];
+        if (titleHits != null) candidateIndices.addAll(titleHits);
+      }
+
+      for (final idx in candidateIndices) {
+        final b = buckets[idx];
         final matchesAny = b.identities.any((o) => _identitiesMatch(idn, o));
         if (!matchesAny) continue;
         final conflictsAny =
             b.identities.any((o) => _identitiesConflict(idn, o));
         if (!conflictsAny) {
-          target = b;
+          targetIdx = idx;
           break;
         }
       }
 
-      if (target != null) {
-        target.members.add(rec);
-        target.identities.add(idn);
+      if (targetIdx != null) {
+        buckets[targetIdx].members.add(rec);
+        buckets[targetIdx].identities.add(idn);
+        indexIdentity(targetIdx, idn);
       } else {
+        final newIdx = buckets.length;
         buckets.add((members: [rec], identities: [idn]));
+        indexIdentity(newIdx, idn);
       }
     }
 
@@ -729,18 +955,21 @@ abstract final class PlayRecordMatcher {
     if (existingRecords.isEmpty) {
       return (mergedRecord: incoming, supersededVodKeys: const {});
     }
-    final siblings = existingRecords
-        .where(
-          (r) =>
-              r.vodKey != incoming.vodKey &&
-              !(r.siteKey == incoming.siteKey && r.vodId == incoming.vodId) &&
-              areSameMedia(incoming, r),
-        )
-        .toList()
-      ..sort(compareRecency);
+    final incomingIdn = _identityOfRecord(incoming);
+    final siblings = <WatchHistoryItem>[];
+    for (final r in existingRecords) {
+      if (r.vodKey == incoming.vodKey ||
+          (r.siteKey == incoming.siteKey && r.vodId == incoming.vodId)) {
+        continue;
+      }
+      if (_identitiesMatch(incomingIdn, _identityOfRecord(r))) {
+        siblings.add(r);
+      }
+    }
     if (siblings.isEmpty) {
       return (mergedRecord: incoming, supersededVodKeys: const {});
     }
+    siblings.sort(compareRecency);
     final merged = mergeSiblingMetadata(incoming, siblings);
     final incomingMeaningful = hasMeaningfulProgress(incoming);
     final anySiblingMeaningful = siblings.any(hasMeaningfulProgress);
@@ -779,53 +1008,145 @@ abstract final class PlayRecordMatcher {
       totalEpisodes: totalEpisodes,
     );
 
-    final candidates = <({WatchHistoryItem rec, int rank})>[];
-    for (final rec in records) {
+    WatchHistoryItem? bestRec;
+    var bestRank = 0;
+    var bestMeaningful = false;
+
+    void consider(WatchHistoryItem rec, int rank) {
+      final meaningful = hasMeaningfulProgress(rec);
+      if (bestRec == null) {
+        bestRec = rec;
+        bestRank = rank;
+        bestMeaningful = meaningful;
+        return;
+      }
+      if (meaningful != bestMeaningful) {
+        if (meaningful) {
+          bestRec = rec;
+          bestRank = rank;
+          bestMeaningful = true;
+        }
+        return;
+      }
+      final prev = bestRec!;
+      final tDiff = rec.updatedAt.compareTo(prev.updatedAt);
+      if (tDiff != 0) {
+        if (tDiff > 0) {
+          bestRec = rec;
+          bestRank = rank;
+        }
+        return;
+      }
+      if (rank != bestRank) {
+        if (rank > bestRank) {
+          bestRec = rec;
+          bestRank = rank;
+        }
+        return;
+      }
+      final eDiff = rec.episodeIndex.compareTo(prev.episodeIndex);
+      if (eDiff != 0) {
+        if (eDiff > 0) {
+          bestRec = rec;
+          bestRank = rank;
+        }
+        return;
+      }
+      if (rec.positionMs > prev.positionMs) {
+        bestRec = rec;
+        bestRank = rank;
+      }
+    }
+
+    void evaluateRecord(WatchHistoryItem rec) {
       final exactSameKey = targetKey.isNotEmpty &&
           (rec.vodKey == targetKey ||
               (rec.siteKey == siteKey && rec.vodId == vodId));
       if (exactSameKey) {
-        candidates.add((rec: rec, rank: 4));
-        continue;
+        consider(rec, 4);
+        return;
       }
       if (requireMeaningfulForCrossSource && !hasMeaningfulProgress(rec)) {
-        continue;
+        return;
       }
       final recIdn = _identityOfRecord(rec);
       if (targetIdn.shareUrlNorm.isNotEmpty &&
           recIdn.shareUrlNorm.isNotEmpty &&
           targetIdn.shareUrlNorm == recIdn.shareUrlNorm) {
-        candidates.add((rec: rec, rank: 3));
-        continue;
+        consider(rec, 3);
+        return;
       }
       if (targetIdn.tmdbId.isNotEmpty && recIdn.tmdbId.isNotEmpty) {
         if (targetIdn.tmdbId == recIdn.tmdbId &&
             !_identitiesConflict(targetIdn, recIdn)) {
-          candidates.add((rec: rec, rank: 2));
+          consider(rec, 2);
         }
-        continue;
+        return;
       }
       if (_identitiesMatch(targetIdn, recIdn)) {
-        candidates.add((rec: rec, rank: 1));
+        consider(rec, 1);
       }
     }
 
-    if (candidates.isEmpty) return null;
+    if (records.length >= 16) {
+      final idx = _getOrBuildRecordListIndex(records);
+      final visited = <int>{};
+      void inspectBucket(List<int>? bucket) {
+        if (bucket == null) return;
+        for (var i = 0; i < bucket.length; i++) {
+          final pos = bucket[i];
+          if (visited.add(pos)) {
+            evaluateRecord(records[pos]);
+          }
+        }
+      }
 
-    // Prefer meaningful progress first, then newest updatedAt, then highest rank.
-    candidates.sort((a, b) {
-      final ma = hasMeaningfulProgress(a.rec) ? 1 : 0;
-      final mb = hasMeaningfulProgress(b.rec) ? 1 : 0;
-      if (ma != mb) return mb.compareTo(ma);
-      final tDiff = b.rec.updatedAt.compareTo(a.rec.updatedAt);
-      if (tDiff != 0) return tDiff;
-      final rDiff = b.rank.compareTo(a.rank);
-      if (rDiff != 0) return rDiff;
-      final eDiff = b.rec.episodeIndex.compareTo(a.rec.episodeIndex);
-      if (eDiff != 0) return eDiff;
-      return b.rec.positionMs.compareTo(a.rec.positionMs);
-    });
-    return candidates.first.rec;
+      if (targetKey.isNotEmpty) {
+        inspectBucket(idx.byVodKey[targetKey]);
+        inspectBucket(idx.bySiteVod[targetKey]);
+      }
+      if (targetIdn.shareUrlNorm.isNotEmpty) {
+        inspectBucket(idx.byShareUrl[targetIdn.shareUrlNorm]);
+      }
+      if (targetIdn.tmdbId.isNotEmpty) {
+        inspectBucket(idx.byTmdbId[targetIdn.tmdbId]);
+      }
+      for (final t in targetIdn.titles) {
+        inspectBucket(idx.byTitle[t]);
+      }
+      return bestRec;
+    }
+
+    for (final rec in records) {
+      evaluateRecord(rec);
+    }
+    return bestRec;
+  }
+
+  static final Expando<_RecordListIndex> _recordListIndexExpando =
+      Expando<_RecordListIndex>('PlayRecordMatcher.recordListIndex');
+
+  static _RecordListIndex _getOrBuildRecordListIndex(
+    List<WatchHistoryItem> records,
+  ) {
+    final checksum = _computeRecordListChecksum(records);
+    final existing = _recordListIndexExpando[records];
+    if (existing != null &&
+        existing.length == records.length &&
+        existing.checksum == checksum) {
+      return existing;
+    }
+    final built = _RecordListIndex.build(records, checksum);
+    _recordListIndexExpando[records] = built;
+    return built;
+  }
+
+  static int _computeRecordListChecksum(List<WatchHistoryItem> records) {
+    var h = records.length;
+    for (var i = 0; i < records.length; i++) {
+      h = ((h * 31) ^ identityHashCode(records[i])) & 0x3fffffff;
+    }
+    return h;
   }
 
   /// Returns a safe resume position in milliseconds (0 when negligible or

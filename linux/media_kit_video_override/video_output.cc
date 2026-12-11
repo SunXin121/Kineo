@@ -46,8 +46,13 @@ struct _VideoOutput {
   guint8* sw_front_buffer;
   guint8* sw_back_buffer;
   guint8* sw_copy_buffer;
+  size_t sw_front_capacity;
+  size_t sw_back_capacity;
+  size_t sw_copy_capacity;
   guint32 sw_ready_width;
   guint32 sw_ready_height;
+  guint64 sw_write_seq;
+  guint64 sw_copied_seq;
   TextureSW* texture_sw;
   GMutex sw_mutex;
   gint sw_idle_pending;
@@ -58,24 +63,45 @@ struct _VideoOutput {
   gint64 height;
   gint64 cached_mpv_width;
   gint64 cached_mpv_height;
+  GMutex dim_mutex;
   VideoOutputConfiguration configuration;
   TextureUpdateCallback texture_update_callback;
   gpointer texture_update_callback_context;
   FlTextureRegistrar* texture_registrar;
   gint has_new_frame;
+  gint size_dirty;
   gint destroyed;
 };
 
 G_DEFINE_TYPE(VideoOutput, video_output, G_TYPE_OBJECT)
 
-static guint8* alloc_aligned_sw_buffer() {
-  void* ptr = nullptr;
-  if (posix_memalign(&ptr, 64, SW_RENDERING_PIXEL_BUFFER_SIZE) != 0 ||
-      ptr == nullptr) {
-    return (guint8*)g_malloc0(SW_RENDERING_PIXEL_BUFFER_SIZE);
+static gboolean ensure_aligned_sw_buffer(guint8** buf,
+                                         size_t* capacity,
+                                         size_t required) {
+  if (required == 0 || required > SW_RENDERING_PIXEL_BUFFER_SIZE) {
+    return FALSE;
   }
-  memset(ptr, 0, SW_RENDERING_PIXEL_BUFFER_SIZE);
-  return (guint8*)ptr;
+  if (*buf != nullptr && *capacity >= required) {
+    return TRUE;
+  }
+  // Round up to 64-byte cache-line boundary (and at least 1080p cap if > 720p)
+  // to avoid repeated reallocations on minor aspect changes while saving 25 MB
+  // when H/W is active or when playing smaller S/W streams.
+  size_t alloc_size = (required + 63) & ~(size_t)63;
+  if (alloc_size > SW_RENDERING_PIXEL_BUFFER_SIZE) {
+    alloc_size = SW_RENDERING_PIXEL_BUFFER_SIZE;
+  }
+  void* ptr = nullptr;
+  if (posix_memalign(&ptr, 64, alloc_size) != 0 || ptr == nullptr) {
+    ptr = g_try_malloc(alloc_size);
+    if (ptr == nullptr) {
+      return FALSE;
+    }
+  }
+  free(*buf);
+  *buf = (guint8*)ptr;
+  *capacity = alloc_size;
+  return TRUE;
 }
 
 static EGLDisplay resolve_platform_egl_display(FlView* view) {
@@ -188,15 +214,31 @@ static void query_mpv_video_out_dimensions(VideoOutput* self,
                                            gint64* out_h) {
   *out_w = 0;
   *out_h = 0;
-  if (self->handle == nullptr) {
+  if (self->handle == nullptr || g_atomic_int_get(&self->destroyed)) {
     return;
   }
+  // Fast zero-heap-allocation sub-property query (avoids allocating & freeing
+  // a ~20-entry mpv_node map on the heap on every frame).
+  int64_t dw = 0;
+  int64_t dh = 0;
+  int64_t rotate = 0;
+  if (mpv_get_property(self->handle, "video-out-params/dw", MPV_FORMAT_INT64,
+                       &dw) >= 0 &&
+      mpv_get_property(self->handle, "video-out-params/dh", MPV_FORMAT_INT64,
+                       &dh) >= 0 &&
+      dw > 0 && dh > 0) {
+    mpv_get_property(self->handle, "video-out-params/rotate", MPV_FORMAT_INT64,
+                     &rotate);
+    *out_w = (rotate == 0 || rotate == 180) ? dw : dh;
+    *out_h = (rotate == 0 || rotate == 180) ? dh : dw;
+    return;
+  }
+
   mpv_node params;
   if (mpv_get_property(self->handle, "video-out-params", MPV_FORMAT_NODE,
                        &params) < 0) {
     return;
   }
-  int64_t dw = 0, dh = 0, rotate = 0;
   if (params.format == MPV_FORMAT_NODE_MAP) {
     for (int32_t i = 0; i < params.u.list->num; i++) {
       char* key = params.u.list->keys[i];
@@ -211,10 +253,12 @@ static void query_mpv_video_out_dimensions(VideoOutput* self,
         }
       }
     }
-    mpv_free_node_contents(&params);
   }
-  *out_w = (rotate == 0 || rotate == 180) ? dw : dh;
-  *out_h = (rotate == 0 || rotate == 180) ? dh : dw;
+  mpv_free_node_contents(&params);
+  if (dw > 0 && dh > 0) {
+    *out_w = (rotate == 0 || rotate == 180) ? dw : dh;
+    *out_h = (rotate == 0 || rotate == 180) ? dh : dw;
+  }
 }
 
 static void clamp_sw_dimensions(gint64* inout_w, gint64* inout_h) {
@@ -308,6 +352,9 @@ static void video_output_dispose(GObject* object) {
     self->sw_front_buffer = nullptr;
     self->sw_back_buffer = nullptr;
     self->sw_copy_buffer = nullptr;
+    self->sw_front_capacity = 0;
+    self->sw_back_capacity = 0;
+    self->sw_copy_capacity = 0;
     g_mutex_unlock(&self->sw_mutex);
 
     g_object_unref(self->texture_sw);
@@ -316,6 +363,7 @@ static void video_output_dispose(GObject* object) {
 
   g_mutex_clear(&self->gl_mutex);
   g_mutex_clear(&self->sw_mutex);
+  g_mutex_clear(&self->dim_mutex);
   G_OBJECT_CLASS(video_output_parent_class)->dispose(object);
 }
 
@@ -331,8 +379,13 @@ static void video_output_init(VideoOutput* self) {
   self->sw_front_buffer = nullptr;
   self->sw_back_buffer = nullptr;
   self->sw_copy_buffer = nullptr;
+  self->sw_front_capacity = 0;
+  self->sw_back_capacity = 0;
+  self->sw_copy_capacity = 0;
   self->sw_ready_width = 0;
   self->sw_ready_height = 0;
+  self->sw_write_seq = 0;
+  self->sw_copied_seq = 0;
   self->texture_sw = nullptr;
   self->sw_idle_pending = 0;
   self->handle = nullptr;
@@ -345,10 +398,12 @@ static void video_output_init(VideoOutput* self) {
   self->texture_update_callback = nullptr;
   self->texture_update_callback_context = nullptr;
   self->texture_registrar = nullptr;
-  self->has_new_frame = 0;
+  self->has_new_frame = 1;
+  self->size_dirty = 0;
   self->destroyed = 0;
   g_mutex_init(&self->gl_mutex);
   g_mutex_init(&self->sw_mutex);
+  g_mutex_init(&self->dim_mutex);
 }
 
 VideoOutput* video_output_new(FlTextureRegistrar* texture_registrar,
@@ -461,9 +516,14 @@ VideoOutput* video_output_new(FlTextureRegistrar* texture_registrar,
                       if (g_atomic_int_get(&vo->destroyed)) {
                         return;
                       }
-                      g_atomic_int_set(&vo->has_new_frame, 1);
-                      fl_texture_registrar_mark_texture_frame_available(
-                          vo->texture_registrar, FL_TEXTURE(vo->texture_gl));
+                      // Coalesce bursty mpv callbacks between Flutter vsyncs so
+                      // we emit at most one cross-thread GMainContext wakeup
+                      // until the Raster Thread consumes `has_new_frame`.
+                      if (g_atomic_int_compare_and_exchange(&vo->has_new_frame,
+                                                            0, 1)) {
+                        fl_texture_registrar_mark_texture_frame_available(
+                            vo->texture_registrar, FL_TEXTURE(vo->texture_gl));
+                      }
                     },
                     self);
                 hardware_acceleration_supported = TRUE;
@@ -510,9 +570,6 @@ VideoOutput* video_output_new(FlTextureRegistrar* texture_registrar,
 #ifdef MPV_RENDER_API_TYPE_SW
   if (!hardware_acceleration_supported) {
     g_printerr("media_kit: VideoOutput: Falling back to aligned S/W rendering.\n");
-    self->sw_front_buffer = alloc_aligned_sw_buffer();
-    self->sw_back_buffer = alloc_aligned_sw_buffer();
-    self->sw_copy_buffer = alloc_aligned_sw_buffer();
     self->texture_gl = nullptr;
     self->texture_sw = texture_sw_new(self);
     if (fl_texture_registrar_register_texture(texture_registrar,
@@ -534,50 +591,73 @@ VideoOutput* video_output_new(FlTextureRegistrar* texture_registrar,
                                                      1)) {
                 return;
               }
-              gdk_threads_add_idle(
+              // Hold a GObject ref while the idle source is in flight so
+              // `video_output_dispose` can never free `vo` under a queued
+              // callback.
+              gdk_threads_add_idle_full(
+                  G_PRIORITY_DEFAULT_IDLE,
                   [](gpointer user_data) -> gboolean {
                     VideoOutput* vo = (VideoOutput*)user_data;
                     g_atomic_int_set(&vo->sw_idle_pending, 0);
                     if (g_atomic_int_get(&vo->destroyed)) {
-                      return FALSE;
+                      return G_SOURCE_REMOVE;
                     }
-                    gint64 width = video_output_get_width(vo);
-                    gint64 height = video_output_get_height(vo);
+                    gint64 width = 0;
+                    gint64 height = 0;
+                    video_output_get_dimensions(vo, &width, &height, TRUE);
                     if (width <= 0 || height <= 0) {
-                      return FALSE;
+                      return G_SOURCE_REMOVE;
                     }
                     clamp_sw_dimensions(&width, &height);
+                    size_t required_bytes =
+                        (size_t)width * (size_t)height * (size_t)4;
 
                     g_mutex_lock(&vo->sw_mutex);
-                    if (vo->render_context != nullptr &&
-                        vo->sw_back_buffer != nullptr) {
-                      mpv_render_context_update(vo->render_context);
-                      int size[2] = {(int)width, (int)height};
-                      size_t stride = (size_t)width * 4;
-                      int block_for_target_time = 0;
-                      mpv_render_param render_params[] = {
-                          {MPV_RENDER_PARAM_SW_SIZE, size},
-                          {MPV_RENDER_PARAM_SW_FORMAT, (void*)"rgb0"},
-                          {MPV_RENDER_PARAM_SW_STRIDE, &stride},
-                          {MPV_RENDER_PARAM_SW_POINTER, vo->sw_back_buffer},
-                          {MPV_RENDER_PARAM_BLOCK_FOR_TARGET_TIME,
-                           &block_for_target_time},
-                          {MPV_RENDER_PARAM_INVALID, nullptr},
-                      };
-                      mpv_render_context_render(vo->render_context,
-                                                render_params);
-                      guint8* tmp = vo->sw_front_buffer;
-                      vo->sw_front_buffer = vo->sw_back_buffer;
-                      vo->sw_back_buffer = tmp;
-                      vo->sw_ready_width = (guint32)width;
-                      vo->sw_ready_height = (guint32)height;
-                      fl_texture_registrar_mark_texture_frame_available(
-                          vo->texture_registrar, FL_TEXTURE(vo->texture_sw));
+                    if (!g_atomic_int_get(&vo->destroyed) &&
+                        vo->render_context != nullptr) {
+                      uint64_t flags =
+                          mpv_render_context_update(vo->render_context);
+                      gboolean size_changed =
+                          (vo->sw_ready_width != (guint32)width ||
+                           vo->sw_ready_height != (guint32)height);
+                      // Skip expensive CPU swscale YUV->RGB conversion and
+                      // Flutter raster wakeup if mpv produced no new frame.
+                      if (((flags & MPV_RENDER_UPDATE_FRAME) != 0 ||
+                           size_changed) &&
+                          ensure_aligned_sw_buffer(&vo->sw_back_buffer,
+                                                   &vo->sw_back_capacity,
+                                                   required_bytes)) {
+                        int size[2] = {(int)width, (int)height};
+                        size_t stride = (size_t)width * 4;
+                        int block_for_target_time = 0;
+                        mpv_render_param render_params[] = {
+                            {MPV_RENDER_PARAM_SW_SIZE, size},
+                            {MPV_RENDER_PARAM_SW_FORMAT, (void*)"rgb0"},
+                            {MPV_RENDER_PARAM_SW_STRIDE, &stride},
+                            {MPV_RENDER_PARAM_SW_POINTER, vo->sw_back_buffer},
+                            {MPV_RENDER_PARAM_BLOCK_FOR_TARGET_TIME,
+                             &block_for_target_time},
+                            {MPV_RENDER_PARAM_INVALID, nullptr},
+                        };
+                        mpv_render_context_render(vo->render_context,
+                                                  render_params);
+                        guint8* tmp_buf = vo->sw_front_buffer;
+                        size_t tmp_cap = vo->sw_front_capacity;
+                        vo->sw_front_buffer = vo->sw_back_buffer;
+                        vo->sw_front_capacity = vo->sw_back_capacity;
+                        vo->sw_back_buffer = tmp_buf;
+                        vo->sw_back_capacity = tmp_cap;
+                        vo->sw_ready_width = (guint32)width;
+                        vo->sw_ready_height = (guint32)height;
+                        vo->sw_write_seq++;
+                        fl_texture_registrar_mark_texture_frame_available(
+                            vo->texture_registrar, FL_TEXTURE(vo->texture_sw));
+                      }
                     }
                     g_mutex_unlock(&vo->sw_mutex);
-                    return FALSE;
+                    return G_SOURCE_REMOVE;
                   },
-                  data);
+                  g_object_ref(vo), g_object_unref);
             },
             self);
       }
@@ -606,14 +686,20 @@ void video_output_set_texture_update_callback(
 
 void video_output_set_size(VideoOutput* self, gint64 width, gint64 height) {
   if (self->texture_gl != nullptr) {
+    g_mutex_lock(&self->dim_mutex);
     self->width = width;
     self->height = height;
     if (width > 0 && height > 0) {
       self->cached_mpv_width = width;
       self->cached_mpv_height = height;
-      g_atomic_int_set(&self->has_new_frame, 1);
-      fl_texture_registrar_mark_texture_frame_available(
-          self->texture_registrar, FL_TEXTURE(self->texture_gl));
+    }
+    g_mutex_unlock(&self->dim_mutex);
+    g_atomic_int_set(&self->size_dirty, 1);
+    if (width > 0 && height > 0) {
+      if (g_atomic_int_compare_and_exchange(&self->has_new_frame, 0, 1)) {
+        fl_texture_registrar_mark_texture_frame_available(
+            self->texture_registrar, FL_TEXTURE(self->texture_gl));
+      }
     }
   }
   if (self->texture_sw != nullptr) {
@@ -625,8 +711,14 @@ void video_output_set_size(VideoOutput* self, gint64 width, gint64 height) {
       w = 0;
       h = 0;
     }
+    g_mutex_lock(&self->dim_mutex);
     self->width = w;
     self->height = h;
+    if (w > 0 && h > 0) {
+      self->cached_mpv_width = w;
+      self->cached_mpv_height = h;
+    }
+    g_mutex_unlock(&self->dim_mutex);
   }
 }
 
@@ -655,16 +747,31 @@ gboolean video_output_copy_sw_buffer(VideoOutput* self,
                                      guint32* out_width,
                                      guint32* out_height) {
   g_mutex_lock(&self->sw_mutex);
-  if (self->sw_front_buffer == nullptr || self->sw_copy_buffer == nullptr ||
-      self->sw_ready_width == 0 || self->sw_ready_height == 0) {
+  if (self->sw_front_buffer == nullptr || self->sw_ready_width == 0 ||
+      self->sw_ready_height == 0 || self->sw_write_seq == 0) {
     g_mutex_unlock(&self->sw_mutex);
     return FALSE;
   }
   guint32 w = self->sw_ready_width;
   guint32 h = self->sw_ready_height;
   size_t bytes = (size_t)w * (size_t)h * 4;
-  if (bytes <= SW_RENDERING_PIXEL_BUFFER_SIZE) {
+  if (bytes > SW_RENDERING_PIXEL_BUFFER_SIZE) {
+    g_mutex_unlock(&self->sw_mutex);
+    return FALSE;
+  }
+  // Only copy `sw_front_buffer -> sw_copy_buffer` when a new video frame was
+  // actually rendered (`sw_write_seq != sw_copied_seq`). On paused or 60-144Hz
+  // intermediate UI/Danmaku repaints, `sw_copy_buffer` already holds the exact
+  // frame pixels, eliminating up to 1.2 GB/s of redundant memcpy traffic.
+  if (self->sw_copied_seq != self->sw_write_seq ||
+      self->sw_copy_buffer == nullptr || self->sw_copy_capacity < bytes) {
+    if (!ensure_aligned_sw_buffer(&self->sw_copy_buffer,
+                                  &self->sw_copy_capacity, bytes)) {
+      g_mutex_unlock(&self->sw_mutex);
+      return FALSE;
+    }
     memcpy(self->sw_copy_buffer, self->sw_front_buffer, bytes);
+    self->sw_copied_seq = self->sw_write_seq;
   }
   *out_buffer = self->sw_copy_buffer;
   *out_width = w;
@@ -677,8 +784,16 @@ gboolean video_output_is_destroyed(VideoOutput* self) {
   return g_atomic_int_get(&self->destroyed) != 0;
 }
 
+gboolean video_output_peek_new_frame(VideoOutput* self) {
+  return g_atomic_int_get(&self->has_new_frame) != 0 ||
+         g_atomic_int_get(&self->size_dirty) != 0;
+}
+
 gboolean video_output_consume_new_frame(VideoOutput* self) {
-  return g_atomic_int_compare_and_exchange(&self->has_new_frame, 1, 0);
+  gboolean new_frame =
+      g_atomic_int_compare_and_exchange(&self->has_new_frame, 1, 0);
+  gboolean dirty = g_atomic_int_compare_and_exchange(&self->size_dirty, 1, 0);
+  return new_frame || dirty;
 }
 
 void video_output_lock_gl(VideoOutput* self) {
@@ -689,41 +804,70 @@ void video_output_unlock_gl(VideoOutput* self) {
   g_mutex_unlock(&self->gl_mutex);
 }
 
+void video_output_get_dimensions(VideoOutput* self,
+                                 gint64* out_width,
+                                 gint64* out_height,
+                                 gboolean refresh_from_mpv) {
+  g_mutex_lock(&self->dim_mutex);
+  gint64 fixed_w = self->width;
+  gint64 fixed_h = self->height;
+  gint64 cached_w = self->cached_mpv_width;
+  gint64 cached_h = self->cached_mpv_height;
+  g_mutex_unlock(&self->dim_mutex);
+
+  if (fixed_w > 0 && fixed_h > 0) {
+    *out_width = fixed_w;
+    *out_height = fixed_h;
+    return;
+  }
+
+  if (!refresh_from_mpv && cached_w > 0 && cached_h > 0) {
+    *out_width = cached_w;
+    *out_height = cached_h;
+    return;
+  }
+
+  if (refresh_from_mpv) {
+    gint64 w = 0;
+    gint64 h = 0;
+    query_mpv_video_out_dimensions(self, &w, &h);
+    if (self->texture_sw != nullptr && w > 0 && h > 0) {
+      clamp_sw_dimensions(&w, &h);
+    }
+    if (w > 0 && h > 0) {
+      g_mutex_lock(&self->dim_mutex);
+      self->cached_mpv_width = w;
+      self->cached_mpv_height = h;
+      g_mutex_unlock(&self->dim_mutex);
+      *out_width = w;
+      *out_height = h;
+      return;
+    }
+  }
+
+  *out_width = cached_w;
+  *out_height = cached_h;
+}
+
 gint64 video_output_get_width(VideoOutput* self) {
-  if (self->width > 0) {
-    return self->width;
-  }
-  if (self->cached_mpv_width > 0) {
-    return self->cached_mpv_width;
-  }
-  gint64 w = 0, h = 0;
-  query_mpv_video_out_dimensions(self, &w, &h);
-  if (self->texture_sw != nullptr && w > 0 && h > 0) {
-    clamp_sw_dimensions(&w, &h);
-  }
-  if (w > 0 && h > 0) {
-    self->cached_mpv_width = w;
-    self->cached_mpv_height = h;
-  }
+  gint64 w = 0;
+  gint64 h = 0;
+  g_mutex_lock(&self->dim_mutex);
+  gboolean has_cached =
+      (self->width > 0 && self->height > 0) || self->cached_mpv_width > 0;
+  g_mutex_unlock(&self->dim_mutex);
+  video_output_get_dimensions(self, &w, &h, !has_cached);
   return w;
 }
 
 gint64 video_output_get_height(VideoOutput* self) {
-  if (self->width > 0 && self->height > 0) {
-    return self->height;
-  }
-  if (self->cached_mpv_height > 0) {
-    return self->cached_mpv_height;
-  }
-  gint64 w = 0, h = 0;
-  query_mpv_video_out_dimensions(self, &w, &h);
-  if (self->texture_sw != nullptr && w > 0 && h > 0) {
-    clamp_sw_dimensions(&w, &h);
-  }
-  if (w > 0 && h > 0) {
-    self->cached_mpv_width = w;
-    self->cached_mpv_height = h;
-  }
+  gint64 w = 0;
+  gint64 h = 0;
+  g_mutex_lock(&self->dim_mutex);
+  gboolean has_cached =
+      (self->width > 0 && self->height > 0) || self->cached_mpv_height > 0;
+  g_mutex_unlock(&self->dim_mutex);
+  video_output_get_dimensions(self, &w, &h, !has_cached);
   return h;
 }
 
@@ -740,8 +884,9 @@ gint64 video_output_get_texture_id(VideoOutput* self) {
 
 void video_output_notify_texture_update(VideoOutput* self) {
   gint64 id = video_output_get_texture_id(self);
-  gint64 width = video_output_get_width(self);
-  gint64 height = video_output_get_height(self);
+  gint64 width = 0;
+  gint64 height = 0;
+  video_output_get_dimensions(self, &width, &height, FALSE);
   gpointer context = self->texture_update_callback_context;
   if (self->texture_update_callback != nullptr && width > 0 && height > 0) {
     self->texture_update_callback(id, width, height, context);

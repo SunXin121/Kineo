@@ -10,6 +10,7 @@ import '../models/playback_models.dart';
 import '../models/site_config.dart';
 import '../pansou/pansou_models.dart';
 import '../player/m3u8_ad_filter.dart';
+import '../player/player_preferences.dart';
 import '../sources/douban_discovery_engine.dart';
 import '../sources/source_manager.dart';
 import '../sources/subscription_loader.dart';
@@ -189,6 +190,7 @@ class ConfigBackupBundle {
     this.hardwareDecode,
     this.defaultSpeed,
     this.aspectRatioMode,
+    this.playerPreferences,
     this.pansouSettings,
     this.danmakuSettings,
     this.danmakuFilters,
@@ -199,6 +201,7 @@ class ConfigBackupBundle {
     this.tmdbToken,
     this.watchHistory,
     this.favorites,
+    this.favoriteLiveChannelIds,
     this.searchHistory,
     this.danmakuMemory,
     this.warnings = const [],
@@ -220,6 +223,7 @@ class ConfigBackupBundle {
   final bool? hardwareDecode;
   final double? defaultSpeed;
   final String? aspectRatioMode;
+  final PlayerPreferences? playerPreferences;
   final PansouSettings? pansouSettings;
   final DanmakuSettings? danmakuSettings;
   final List<DanmakuFilterRule>? danmakuFilters;
@@ -232,6 +236,7 @@ class ConfigBackupBundle {
 
   final List<WatchHistoryItem>? watchHistory;
   final List<FavoriteItem>? favorites;
+  final List<String>? favoriteLiveChannelIds;
   final List<String>? searchHistory;
   final Map<String, DanmakuMemoryRecord>? danmakuMemory;
 
@@ -245,13 +250,12 @@ class ConfigBackupBundle {
       (pansouSettings != null &&
           (pansouSettings!.username.trim().isNotEmpty ||
               pansouSettings!.password.isNotEmpty)) ||
-      (danmakuSettings != null &&
-          danmakuSettings!.sourceType == 'custom' &&
-          danmakuSettings!.apiToken.trim().isNotEmpty);
+      (danmakuSettings != null && danmakuSettings!.hasCredentials);
 
   bool get hasUserDataSection =>
       watchHistory != null ||
       favorites != null ||
+      favoriteLiveChannelIds != null ||
       searchHistory != null ||
       danmakuMemory != null;
 
@@ -266,9 +270,7 @@ class ConfigBackupBundle {
             pansouSettings!.password.isNotEmpty)) {
       count++;
     }
-    if (danmakuSettings != null &&
-        danmakuSettings!.sourceType == 'custom' &&
-        danmakuSettings!.apiToken.trim().isNotEmpty) {
+    if (danmakuSettings != null && danmakuSettings!.hasCredentials) {
       count++;
     }
     return count;
@@ -291,7 +293,8 @@ class ConfigBackupBundle {
         hasPlayerPrefs: hardwareDecode != null ||
             defaultSpeed != null ||
             aspectRatioMode != null ||
-            doubanScrapeEnabled != null,
+            doubanScrapeEnabled != null ||
+            playerPreferences != null,
         hasThemeMode: themeMode != null,
         credentialCount: nonEmptyCredentialCount,
         watchHistoryCount: watchHistory?.length ?? 0,
@@ -363,13 +366,8 @@ class ConfigBackupService {
   static const int currentSchemaVersion = 1;
   static const int maxBackupBytes = 8 * 1024 * 1024;
   static const String backupFilePrefix = 'kineo_config_';
-  static const Set<String> validAspectRatios = {
-    'fit',
-    'cover',
-    'fill',
-    '16:9',
-    '4:3',
-  };
+  static const Set<String> validAspectRatios =
+      PlayerPreferences.validAspectRatioModes;
 
   /// Optional directory override used in deterministic tests.
   final Directory? backupDirectoryOverride;
@@ -397,14 +395,23 @@ class ConfigBackupService {
     final danmaku = storage.getDanmakuSettings();
     final danmakuFilters = storage.getDanmakuFilters();
     final adFilter = storage.getAdFilterConfig();
+    final playerPrefs = storage.getPlayerPreferences();
+
+    final exportedPlayerPrefs = options.includeUserData
+        ? playerPrefs
+        : playerPrefs.copyWith(favoriteLiveChannelIds: const []);
 
     final exportedPansou = options.includeCredentials
         ? pansou
         : pansou.copyWith(username: '', password: '');
-    final exportedDanmaku =
-        (!options.includeCredentials && danmaku.sourceType == 'custom')
-            ? danmaku.copyWith(apiToken: '')
-            : danmaku;
+    final exportedDanmaku = options.includeCredentials
+        ? danmaku
+        : danmaku.copyWith(
+            bilibiliCookie: '',
+            doubanCookie: '',
+            dandanplayAccount: '',
+            dandanplayPassword: '',
+          );
 
     final configMap = <String, dynamic>{
       'subscriptionUrl': storage.subscriptionUrl,
@@ -417,6 +424,7 @@ class ConfigBackupService {
       'hardwareDecode': storage.hardwareDecode,
       'defaultSpeed': storage.defaultSpeed,
       'aspectRatioMode': storage.aspectRatioMode,
+      'playerPreferences': exportedPlayerPrefs.toJson(),
       'pansou': exportedPansou.toJson(),
       'danmaku': exportedDanmaku.toJson(),
       'danmakuFilters': danmakuFilters.map((f) => f.toJson()).toList(),
@@ -450,6 +458,7 @@ class ConfigBackupService {
       payload['userData'] = {
         'watchHistory': rawHistory.map((h) => h.toJson()).toList(),
         'favorites': favorites.map((f) => f.toJson()).toList(),
+        'favoriteLiveChannelIds': playerPrefs.favoriteLiveChannelIds,
         'searchHistory': searchHistory,
         'danmakuMemory':
             danmakuMemory.map((k, v) => MapEntry(k, v.toJson())),
@@ -505,7 +514,7 @@ class ConfigBackupService {
     final ps = storage.getPansouSettings();
     if (ps.username.trim().isNotEmpty || ps.password.isNotEmpty) credCount++;
     final dm = storage.getDanmakuSettings();
-    if (dm.sourceType == 'custom' && dm.apiToken.trim().isNotEmpty) credCount++;
+    if (dm.hasCredentials) credCount++;
 
     return (
       sites: storage
@@ -561,6 +570,8 @@ class ConfigBackupService {
       'hardwareDecode',
       'defaultSpeed',
       'aspectRatioMode',
+      'playerPreferences',
+      'favoriteLiveChannelIds',
       'defaultEpgUrl',
       'doubanScrapeEnabled',
       'quarkCookie',
@@ -649,6 +660,7 @@ class ConfigBackupService {
     final hasExplicitUserSection = root['userData'] is Map ||
         root.containsKey('watchHistory') ||
         root.containsKey('favorites') ||
+        root.containsKey('favoriteLiveChannelIds') ||
         root.containsKey('searchHistory') ||
         root.containsKey('danmakuMemory');
 
@@ -746,6 +758,13 @@ class ConfigBackupService {
       aspectRatioMode = validAspectRatios.contains(mode) ? mode : 'fit';
     }
 
+    PlayerPreferences? playerPreferences;
+    if (configMap['playerPreferences'] is Map) {
+      playerPreferences = PlayerPreferences.fromJson(
+        Map<String, dynamic>.from(configMap['playerPreferences'] as Map),
+      );
+    }
+
     // PanSou
     PansouSettings? pansouSettings;
     if (configMap['pansou'] is Map) {
@@ -821,9 +840,20 @@ class ConfigBackupService {
     // User data
     List<WatchHistoryItem>? watchHistory;
     List<FavoriteItem>? favorites;
+    List<String>? favoriteLiveChannelIds;
     List<String>? searchHistory;
     Map<String, DanmakuMemoryRecord>? danmakuMemory;
     if (hasExplicitUserSection) {
+      if (userDataMap['favoriteLiveChannelIds'] is List) {
+        final seen = <String>{};
+        final parsed = <String>[];
+        for (final raw in userDataMap['favoriteLiveChannelIds'] as List) {
+          final id = raw.toString().trim();
+          if (id.isEmpty || !seen.add(id)) continue;
+          parsed.add(id);
+        }
+        favoriteLiveChannelIds = parsed;
+      }
       if (userDataMap['watchHistory'] is List) {
         final parsed = <WatchHistoryItem>[];
         for (final raw in userDataMap['watchHistory'] as List) {
@@ -894,6 +924,7 @@ class ConfigBackupService {
       hardwareDecode: hardwareDecode,
       defaultSpeed: defaultSpeed,
       aspectRatioMode: aspectRatioMode,
+      playerPreferences: playerPreferences,
       pansouSettings: pansouSettings,
       danmakuSettings: danmakuSettings,
       danmakuFilters: danmakuFilters,
@@ -904,6 +935,7 @@ class ConfigBackupService {
       tmdbToken: tmdbToken,
       watchHistory: watchHistory,
       favorites: favorites,
+      favoriteLiveChannelIds: favoriteLiveChannelIds,
       searchHistory: searchHistory,
       danmakuMemory: danmakuMemory,
       warnings: warnings,
@@ -1037,10 +1069,34 @@ class ConfigBackupService {
     if (bundle.aspectRatioMode != null) {
       await storage.setAspectRatioMode(bundle.aspectRatioMode!);
     }
+    if (bundle.playerPreferences != null) {
+      final existingLiveFavs = storage.getFavoriteLiveChannelIds();
+      final incomingPrefs = bundle.playerPreferences!;
+      final List<String> nextLiveFavs;
+      if (!options.importUserData ||
+          (!bundle.includesUserData &&
+              bundle.favoriteLiveChannelIds == null &&
+              incomingPrefs.favoriteLiveChannelIds.isEmpty)) {
+        nextLiveFavs = existingLiveFavs;
+      } else if (isReplace) {
+        nextLiveFavs =
+            bundle.favoriteLiveChannelIds ?? incomingPrefs.favoriteLiveChannelIds;
+      } else {
+        nextLiveFavs = [
+          ...?bundle.favoriteLiveChannelIds,
+          ...incomingPrefs.favoriteLiveChannelIds,
+          ...existingLiveFavs,
+        ];
+      }
+      await storage.savePlayerPreferences(
+        incomingPrefs.copyWith(favoriteLiveChannelIds: nextLiveFavs),
+      );
+    }
     if (bundle.doubanScrapeEnabled != null ||
         bundle.hardwareDecode != null ||
         bundle.defaultSpeed != null ||
-        bundle.aspectRatioMode != null) {
+        bundle.aspectRatioMode != null ||
+        bundle.playerPreferences != null) {
       appliedSections.add('播放器/刮削偏好');
     }
 
@@ -1073,19 +1129,24 @@ class ConfigBackupService {
     if (bundle.danmakuSettings != null) {
       final existing = storage.getDanmakuSettings();
       var next = bundle.danmakuSettings!;
-      if (!options.importCredentials && next.sourceType == 'custom') {
+      if (!options.importCredentials) {
         next = next.copyWith(
-          apiToken: existing.sourceType == 'custom' ? existing.apiToken : '',
+          bilibiliCookie: existing.bilibiliCookie,
+          doubanCookie: existing.doubanCookie,
+          dandanplayAccount: existing.dandanplayAccount,
+          dandanplayPassword: existing.dandanplayPassword,
         );
       } else if (!isReplace &&
           !bundle.includesCredentials &&
-          next.sourceType == 'custom' &&
-          next.apiToken.trim().isEmpty &&
-          existing.sourceType == 'custom') {
-        next = next.copyWith(apiToken: existing.apiToken);
-      } else if (options.importCredentials &&
-          next.sourceType == 'custom' &&
-          next.apiToken.trim().isNotEmpty) {
+          !next.hasCredentials &&
+          existing.hasCredentials) {
+        next = next.copyWith(
+          bilibiliCookie: existing.bilibiliCookie,
+          doubanCookie: existing.doubanCookie,
+          dandanplayAccount: existing.dandanplayAccount,
+          dandanplayPassword: existing.dandanplayPassword,
+        );
+      } else if (options.importCredentials && next.hasCredentials) {
         credsImported++;
       }
       await storage.saveDanmakuSettings(next);
@@ -1189,6 +1250,18 @@ class ConfigBackupService {
           favsImported = bundle.favorites!.length;
         }
         appliedSections.add('我的收藏');
+      }
+
+      if (bundle.favoriteLiveChannelIds != null) {
+        if (isReplace) {
+          await storage.setFavoriteLiveChannelIds(bundle.favoriteLiveChannelIds!);
+        } else if (bundle.favoriteLiveChannelIds!.isNotEmpty) {
+          await storage.setFavoriteLiveChannelIds([
+            ...bundle.favoriteLiveChannelIds!,
+            ...storage.getFavoriteLiveChannelIds(),
+          ]);
+        }
+        appliedSections.add('直播频道收藏');
       }
 
       if (bundle.searchHistory != null) {
@@ -1422,8 +1495,10 @@ class ConfigBackupService {
     return dirs;
   }
 
+  static final RegExp _pathSepRegex = RegExp(r'[/\\]');
+
   static String _fileNameOf(String path) {
-    final sepIdx = path.lastIndexOf(RegExp(r'[/\\]'));
+    final sepIdx = path.lastIndexOf(_pathSepRegex);
     return sepIdx >= 0 ? path.substring(sepIdx + 1) : path;
   }
 

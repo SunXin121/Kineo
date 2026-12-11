@@ -615,6 +615,10 @@ abstract final class DarwinBoundHttp {
     }
   }
 
+  static final RegExp _lineBreakRegex = RegExp(r'\r?\n');
+  static final RegExp _statusLineRegex =
+      RegExp(r'^HTTP/\d(?:\.\d)?\s+(\d{3})');
+
   /// Parses raw HTTP/1.x socket bytes (headers + body), decoding chunked
   /// transfer framing and gzip compression when present.
   static DarwinRawHttpResponse parseRawHttpResponse(Uint8List rawBytes) {
@@ -647,14 +651,13 @@ abstract final class DarwinBoundHttp {
       throw const FormatException('Malformed HTTP response: missing header separator');
     }
 
-    final headerText = latin1.decode(rawBytes.sublist(0, headerEnd));
-    final lines = headerText.split(RegExp(r'\r?\n'));
+    final headerText = latin1.decode(Uint8List.sublistView(rawBytes, 0, headerEnd));
+    final lines = headerText.split(_lineBreakRegex);
     if (lines.isEmpty) {
       throw const FormatException('Missing HTTP status line');
     }
 
-    final statusMatch =
-        RegExp(r'^HTTP/\d(?:\.\d)?\s+(\d{3})').firstMatch(lines.first.trim());
+    final statusMatch = _statusLineRegex.firstMatch(lines.first.trim());
     if (statusMatch == null) {
       throw FormatException('Invalid HTTP status line: ${lines.first}');
     }

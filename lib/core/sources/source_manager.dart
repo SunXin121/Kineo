@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:dio/dio.dart';
 import 'package:flutter/foundation.dart';
 
 import '../cloud/local_stream_proxy.dart';
@@ -14,7 +15,9 @@ import '../models/vod_item.dart';
 import '../pansou/pancheck_service.dart';
 import '../pansou/pansou_models.dart';
 import '../pansou/pansou_service.dart';
+import '../player/download_manager.dart';
 import '../player/m3u8_ad_filter.dart';
+import '../player/player_preferences.dart';
 import '../storage/config_backup_service.dart';
 import '../storage/storage_service.dart';
 import '../utils/http_client.dart';
@@ -51,6 +54,7 @@ class SourceManager extends ChangeNotifier {
     PansouService? pansouService,
     PancheckService? pancheckService,
     ConfigBackupService? configBackupService,
+    DownloadManager? downloadManager,
   }) : _http = httpClient ?? HttpClient() {
     _cmsEngine = cmsEngine ?? CmsSourceEngine(httpClient: _http);
     _panResolver = panResolver ??
@@ -86,6 +90,7 @@ class SourceManager extends ChangeNotifier {
     _pancheckService =
         pancheckService ?? PancheckService(storage: storage, httpClient: _http);
     _configBackupService = configBackupService ?? const ConfigBackupService();
+    _downloadManager = downloadManager ?? DownloadManager(storage: storage);
   }
 
   final StorageService storage;
@@ -104,18 +109,45 @@ class SourceManager extends ChangeNotifier {
   late final PansouService _pansouService;
   late final PancheckService _pancheckService;
   late final ConfigBackupService _configBackupService;
+  late final DownloadManager _downloadManager;
 
   List<SiteConfig> _sites = const [];
+  List<SiteConfig>? _unmodifiableSitesCache;
+  List<SiteConfig>? _allBrowsableSitesCache;
+  Map<String, SiteConfig>? _sitesByKeyCache;
   List<LiveSourceConfig> _liveSources = const [];
+  List<LiveSourceConfig>? _unmodifiableLiveSourcesCache;
   String _activeSiteKey = '';
   HomePageData _homeData = const HomePageData();
   bool _isLoadingHome = false;
   String _homeError = '';
   bool _initialized = false;
   KineoThemeMode _themeMode = KineoThemeMode.dark;
+  static const int _maxPosterBackfillTrackingEntries = 512;
+  static final RegExp _genericCloudTitleRe = RegExp(
+    r'^(?:夸克|UC|百度)(?:\s*网盘)?\s*分享(?:\s+[A-Za-z0-9_-]+)?$',
+    caseSensitive: false,
+  );
   final Set<String> _brokenHistoryPosterUrls = {};
   final Set<String> _historyPosterBackfillAttempted = {};
   final Set<String> _historyPosterBackfillInFlight = {};
+
+  void _updateSites(List<SiteConfig> next) {
+    _sites = next;
+    _unmodifiableSitesCache = null;
+    _allBrowsableSitesCache = null;
+    _sitesByKeyCache = null;
+  }
+
+  void _updateLiveSources(List<LiveSourceConfig> next) {
+    _liveSources = next;
+    _unmodifiableLiveSourcesCache = null;
+  }
+
+  Map<String, SiteConfig> get _sitesByKey =>
+      _sitesByKeyCache ??= <String, SiteConfig>{
+        for (final s in _sites) s.key: s,
+      };
 
   PanResolver get panResolver => _panResolver;
   LiveEngine get liveEngine => _liveEngine;
@@ -128,6 +160,7 @@ class SourceManager extends ChangeNotifier {
   PansouService get pansouService => _pansouService;
   PancheckService get pancheckService => _pancheckService;
   ConfigBackupService get configBackupService => _configBackupService;
+  DownloadManager get downloadManager => _downloadManager;
 
   /// Set of canonical PanSou cloud codes (`quark`, `uc`, `baidu`) that currently
   /// have user credentials configured in storage.
@@ -162,6 +195,20 @@ class SourceManager extends ChangeNotifier {
       await storage.saveAdFilterConfig(config);
     }
     notifyListeners();
+  }
+
+  Future<void> savePlayerPreferences(PlayerPreferences prefs) async {
+    if (storage.isInitialized) {
+      await storage.savePlayerPreferences(prefs);
+    }
+    notifyListeners();
+  }
+
+  Future<bool> toggleFavoriteLiveChannel(String channelId) async {
+    if (!storage.isInitialized) return false;
+    final isFav = await storage.toggleFavoriteLiveChannel(channelId);
+    notifyListeners();
+    return isFav;
   }
 
   Future<void> setDefaultEpgUrl(String url) async {
@@ -297,15 +344,17 @@ class SourceManager extends ChangeNotifier {
     );
   }
 
-  List<SiteConfig> get sites => List<SiteConfig>.unmodifiable(_sites);
+  List<SiteConfig> get sites =>
+      _unmodifiableSitesCache ??= List<SiteConfig>.unmodifiable(_sites);
 
   /// Built-in Douban Discovery virtual site pinned #1 followed by all playable sites.
-  List<SiteConfig> get allBrowsableSites => List<SiteConfig>.unmodifiable([
+  List<SiteConfig> get allBrowsableSites => _allBrowsableSitesCache ??=
+      List<SiteConfig>.unmodifiable([
         DoubanDiscoveryEngine.virtualSite,
         ..._sites,
       ]);
 
-  List<LiveSourceConfig> get liveSources =>
+  List<LiveSourceConfig> get liveSources => _unmodifiableLiveSourcesCache ??=
       List<LiveSourceConfig>.unmodifiable(_liveSources);
   String get activeSiteKey => _activeSiteKey;
   HomePageData get homeData => _homeData;
@@ -332,9 +381,8 @@ class SourceManager extends ChangeNotifier {
     if (trimmed == 'pansou' || trimmed.startsWith('pansou:')) {
       return true;
     }
-    for (final s in _sites) {
-      if (s.key == trimmed) return s.type == SiteType.panHtml;
-    }
+    final matched = _sitesByKey[trimmed];
+    if (matched != null) return matched.type == SiteType.panHtml;
     if (isWoggPrioritySite(siteName: trimmed, siteKey: trimmed)) {
       return true;
     }
@@ -346,9 +394,8 @@ class SourceManager extends ChangeNotifier {
         DoubanDiscoveryEngine.isDoubanSiteKey(_activeSiteKey)) {
       return DoubanDiscoveryEngine.virtualSite;
     }
-    for (final s in _sites) {
-      if (s.key == _activeSiteKey && s.enabled) return s;
-    }
+    final s = _sitesByKey[_activeSiteKey];
+    if (s != null && s.enabled) return s;
     return DoubanDiscoveryEngine.virtualSite;
   }
 
@@ -358,13 +405,15 @@ class SourceManager extends ChangeNotifier {
     if (!storage.isInitialized) {
       await storage.init();
     }
-    _sites = _sortSitesByOrder(
-      storage
-          .getSites()
-          .where((s) => !DoubanDiscoveryEngine.isDoubanSiteKey(s.key))
-          .toList(),
+    _updateSites(
+      _sortSitesByOrder(
+        storage
+            .getSites()
+            .where((s) => !DoubanDiscoveryEngine.isDoubanSiteKey(s.key))
+            .toList(),
+      ),
     );
-    _liveSources = storage.getLiveSources();
+    _updateLiveSources(storage.getLiveSources());
     _themeMode = storage.themeMode;
     _activeSiteKey = storage.activeSiteKey;
     if (_activeSiteKey.isEmpty) {
@@ -380,6 +429,7 @@ class SourceManager extends ChangeNotifier {
     }
 
     _initialized = true;
+    await _downloadManager.init();
     unawaited(storage.clearDanmakuCache(expiredOnly: true).catchError((_) => 0));
     unawaited(storage.clearSubtitleCache(expiredOnly: true).catchError((_) => 0));
     notifyListeners();
@@ -392,18 +442,20 @@ class SourceManager extends ChangeNotifier {
       await storage.init();
     }
     final previousActiveKey = _activeSiteKey;
-    _sites = _sortSitesByOrder(
-      storage
-          .getSites()
-          .where((s) => !DoubanDiscoveryEngine.isDoubanSiteKey(s.key))
-          .toList(),
+    _updateSites(
+      _sortSitesByOrder(
+        storage
+            .getSites()
+            .where((s) => !DoubanDiscoveryEngine.isDoubanSiteKey(s.key))
+            .toList(),
+      ),
     );
-    _liveSources = storage.getLiveSources();
+    _updateLiveSources(storage.getLiveSources());
     _themeMode = storage.themeMode;
     _activeSiteKey = storage.activeSiteKey.trim();
     if (_activeSiteKey.isEmpty ||
         (!DoubanDiscoveryEngine.isDoubanSiteKey(_activeSiteKey) &&
-            !_sites.any((s) => s.key == _activeSiteKey))) {
+            !_sitesByKey.containsKey(_activeSiteKey))) {
       _activeSiteKey = DoubanDiscoveryEngine.siteKey;
       await storage.setActiveSiteKey(_activeSiteKey);
     }
@@ -470,15 +522,17 @@ class SourceManager extends ChangeNotifier {
       await storage.setSubscriptionUrl(subscriptionUrl.trim());
     }
     if (sites.isNotEmpty) {
-      _sites = _sortSitesByOrder(
-        sites
-            .where((s) => !DoubanDiscoveryEngine.isDoubanSiteKey(s.key))
-            .toList(),
+      _updateSites(
+        _sortSitesByOrder(
+          sites
+              .where((s) => !DoubanDiscoveryEngine.isDoubanSiteKey(s.key))
+              .toList(),
+        ),
       );
       await storage.saveSites(_sites);
     }
     if (lives != null && lives.isNotEmpty) {
-      _liveSources = lives;
+      _updateLiveSources(lives);
       await storage.saveLiveSources(_liveSources);
     }
     notifyListeners();
@@ -489,7 +543,7 @@ class SourceManager extends ChangeNotifier {
     final updated = List<SiteConfig>.from(_sites)
       ..removeWhere((s) => s.key == site.key);
     updated.insert(0, site);
-    _sites = updated;
+    _updateSites(updated);
     await storage.saveSites(_sites);
     _duanjuEngine.invalidateCache();
     unawaited(storage.clearDuanjuSourcesCache().catchError((_) {}));
@@ -504,7 +558,7 @@ class SourceManager extends ChangeNotifier {
     final updated = List<LiveSourceConfig>.from(_liveSources)
       ..removeWhere((l) => l.url == source.url);
     updated.add(source);
-    _liveSources = updated;
+    _updateLiveSources(updated);
     await storage.saveLiveSources(_liveSources);
     notifyListeners();
   }
@@ -512,7 +566,7 @@ class SourceManager extends ChangeNotifier {
   Future<void> removeSite(String siteKey) async {
     final updated = List<SiteConfig>.from(_sites)
       ..removeWhere((s) => s.key == siteKey);
-    _sites = updated;
+    _updateSites(updated);
     await storage.saveSites(_sites);
     _duanjuEngine.invalidateCache();
     unawaited(storage.clearDuanjuSourcesCache().catchError((_) {}));
@@ -530,7 +584,7 @@ class SourceManager extends ChangeNotifier {
   Future<void> removeLiveSource(String url) async {
     final updated = List<LiveSourceConfig>.from(_liveSources)
       ..removeWhere((l) => l.url == url);
-    _liveSources = updated;
+    _updateLiveSources(updated);
     await storage.saveLiveSources(_liveSources);
     notifyListeners();
   }
@@ -604,10 +658,15 @@ class SourceManager extends ChangeNotifier {
   static bool _isGenericCloudTitle(String title) {
     final t = title.trim();
     if (t.isEmpty || t.contains('://')) return true;
-    return RegExp(
-      r'^(?:夸克|UC|百度)(?:\s*网盘)?\s*分享(?:\s+[A-Za-z0-9_-]+)?$',
-      caseSensitive: false,
-    ).hasMatch(t);
+    return _genericCloudTitleRe.hasMatch(t);
+  }
+
+  static void _addBoundedSetEntry(Set<String> set, String entry) {
+    if (set.contains(entry)) return;
+    while (set.length >= _maxPosterBackfillTrackingEntries) {
+      set.remove(set.first);
+    }
+    set.add(entry);
   }
 
   /// Marks [badUrl] as broken for a history/favorite card and immediately
@@ -615,7 +674,7 @@ class SourceManager extends ChangeNotifier {
   Future<void> reportBrokenHistoryPoster(String vodKey, String badUrl) async {
     final trimmed = badUrl.trim();
     if (trimmed.isNotEmpty) {
-      _brokenHistoryPosterUrls.add(trimmed);
+      _addBoundedSetEntry(_brokenHistoryPosterUrls, trimmed);
     }
     _historyPosterBackfillAttempted
         .removeWhere((sig) => sig.startsWith('$vodKey::'));
@@ -733,7 +792,7 @@ class SourceManager extends ChangeNotifier {
           // Best-effort cover backfill; ignore transient scrape failures.
         } finally {
           _historyPosterBackfillInFlight.remove(sig);
-          _historyPosterBackfillAttempted.add(sig);
+          _addBoundedSetEntry(_historyPosterBackfillAttempted, sig);
         }
       }
     }
@@ -1012,9 +1071,13 @@ class SourceManager extends ChangeNotifier {
     }
 
     final controller = StreamController<SearchChunk>();
+    final cancelToken = CancelToken();
     var cancelled = false;
     controller.onCancel = () {
       cancelled = true;
+      if (!cancelToken.isCancelled) {
+        cancelToken.cancel('search_cancelled');
+      }
     };
 
     () async {
@@ -1043,7 +1106,7 @@ class SourceManager extends ChangeNotifier {
         int? batchConcurrency,
       }) async {
         if (batch.isEmpty || cancelled) return;
-        final cap = batchConcurrency ?? concurrency;
+        final cap = (batchConcurrency ?? concurrency).clamp(1, 6);
         var nextIndex = 0;
         final workerCount = cap < batch.length ? cap : batch.length;
 
@@ -1053,8 +1116,16 @@ class SourceManager extends ChangeNotifier {
             final site = batch[nextIndex++];
             try {
               final rawItems = await (site.type == SiteType.panHtml
-                      ? _panSiteEngine.search(site, kw)
-                      : _cmsEngine.search(site, kw))
+                      ? _panSiteEngine.searchCancelable(
+                          site,
+                          kw,
+                          cancelToken: cancelToken,
+                        )
+                      : _cmsEngine.searchCancelable(
+                          site,
+                          kw,
+                          cancelToken: cancelToken,
+                        ))
                   .timeout(const Duration(seconds: 10));
               final items = backfillMissingPostersInItems(
                 rawItems,
@@ -1106,13 +1177,21 @@ class SourceManager extends ChangeNotifier {
       // pan mirrors NEVER starve fast CMS sites at "已聚合 0 条 · 0 站". The UI
       // sorts emitted chunks via sortSearchChunks() to keep 玩偶哥哥 4K pinned #1.
       await Future.wait([
-        runBatch(woggSites, true, batchConcurrency: woggSites.length),
+        runBatch(
+          woggSites,
+          true,
+          batchConcurrency: woggSites.length > 4 ? 4 : woggSites.length,
+        ),
         runBatch(
           otherPanSites,
           true,
           batchConcurrency: preferPanFirst ? 3 : 2,
         ),
-        runBatch(normalSites, false, batchConcurrency: concurrency),
+        runBatch(
+          normalSites,
+          false,
+          batchConcurrency: concurrency.clamp(1, 6),
+        ),
       ]);
 
       if (!cancelled && !controller.isClosed) {
@@ -1334,10 +1413,12 @@ class SourceManager extends ChangeNotifier {
       await storage.setSubscriptionUrl(subscriptionUrl.trim());
     }
     if (result.sites.isNotEmpty) {
-      _sites = _sortSitesByOrder(
-        result.sites
-            .where((s) => !DoubanDiscoveryEngine.isDoubanSiteKey(s.key))
-            .toList(),
+      _updateSites(
+        _sortSitesByOrder(
+          result.sites
+              .where((s) => !DoubanDiscoveryEngine.isDoubanSiteKey(s.key))
+              .toList(),
+        ),
       );
       await storage.saveSites(_sites);
       _duanjuEngine.invalidateCache();
@@ -1346,23 +1427,27 @@ class SourceManager extends ChangeNotifier {
         _activeSiteKey = DoubanDiscoveryEngine.siteKey;
         await storage.setActiveSiteKey(_activeSiteKey);
       } else if (!DoubanDiscoveryEngine.isDoubanSiteKey(_activeSiteKey) &&
-          !_sites.any((s) => s.key == _activeSiteKey)) {
+          !_sitesByKey.containsKey(_activeSiteKey)) {
         _activeSiteKey = DoubanDiscoveryEngine.siteKey;
         await storage.setActiveSiteKey(_activeSiteKey);
       }
     }
     if (result.lives.isNotEmpty) {
-      _liveSources = result.lives;
+      _updateLiveSources(result.lives);
       await storage.saveLiveSources(_liveSources);
     }
     notifyListeners();
   }
 
-  SiteConfig? _findSiteByKey(String key) {
-    for (final s in _sites) {
-      if (s.key == key) return s;
+  SiteConfig? _findSiteByKey(String key) => _sitesByKey[key];
+
+  @override
+  void dispose() {
+    if (storage.isInitialized) {
+      unawaited(storage.flush());
     }
-    return null;
+    unawaited(_downloadManager.dispose());
+    super.dispose();
   }
 
   static List<SiteConfig> _sortSitesByOrder(List<SiteConfig> list) {

@@ -17,8 +17,18 @@ import 'core/utils/http_client.dart';
 import 'ui/shell/kineo_shell.dart';
 import 'ui/theme/kineo_theme.dart';
 
+/// Bounds Flutter's decoded [ImageCache] so poster walls and 4K hero backdrops
+/// maintain a predictable, low-footprint GPU/RAM bitmap budget across desktop,
+/// mobile, and Android TV devices.
+void configureKineoImageCache() {
+  final imageCache = PaintingBinding.instance.imageCache;
+  imageCache.maximumSize = 180;
+  imageCache.maximumSizeBytes = 48 << 20; // 48 MiB
+}
+
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
+  configureKineoImageCache();
   MediaKit.ensureInitialized();
 
   final storage = StorageService();
@@ -150,6 +160,7 @@ class _KineoAppState extends State<KineoApp> with WidgetsBindingObserver {
   @override
   void initState() {
     super.initState();
+    configureKineoImageCache();
     WidgetsBinding.instance.addObserver(this);
     _lastThemeMode = widget.sourceManager.themeMode;
     widget.sourceManager.addListener(_onSourceManagerChanged);

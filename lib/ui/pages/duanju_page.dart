@@ -332,37 +332,40 @@ class _DuanjuPageState extends State<DuanjuPage> {
               const SizedBox(height: 12),
               SizedBox(
                 height: 44,
-                child: ListView(
+                child: ListView.separated(
                   scrollDirection: Axis.horizontal,
+                  addAutomaticKeepAlives: false,
                   padding: const EdgeInsets.symmetric(vertical: 4),
-                  children: [
-                    KineoFocusPill(
-                      key: const ValueKey('duanju_src_all'),
-                      label: '热门聚合',
-                      selected: _selectedSourceIdx == -1,
-                      fontSize: 12.5,
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 14,
-                        vertical: 7,
-                      ),
-                      onSelect: () => _loadAggregatedRecommends(),
-                    ),
-                    for (var i = 0; i < _sources.length; i++) ...[
-                      const SizedBox(width: 8),
-                      KineoFocusPill(
-                        key: ValueKey('duanju_src_$i'),
-                        label:
-                            '${_sources[i].siteName} · ${_sources[i].typeName}',
-                        selected: _selectedSourceIdx == i,
+                  itemCount: _sources.length + 1,
+                  separatorBuilder: (_, _) => const SizedBox(width: 8),
+                  itemBuilder: (_, idx) {
+                    if (idx == 0) {
+                      return KineoFocusPill(
+                        key: const ValueKey('duanju_src_all'),
+                        label: '热门聚合',
+                        selected: _selectedSourceIdx == -1,
                         fontSize: 12.5,
                         padding: const EdgeInsets.symmetric(
                           horizontal: 14,
                           vertical: 7,
                         ),
-                        onSelect: () => _selectSource(i),
+                        onSelect: () => _loadAggregatedRecommends(),
+                      );
+                    }
+                    final i = idx - 1;
+                    return KineoFocusPill(
+                      key: ValueKey('duanju_src_$i'),
+                      label:
+                          '${_sources[i].siteName} · ${_sources[i].typeName}',
+                      selected: _selectedSourceIdx == i,
+                      fontSize: 12.5,
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 14,
+                        vertical: 7,
                       ),
-                    ],
-                  ],
+                      onSelect: () => _selectSource(i),
+                    );
+                  },
                 ),
               ),
             ],
@@ -371,40 +374,43 @@ class _DuanjuPageState extends State<DuanjuPage> {
               const SizedBox(height: 6),
               SizedBox(
                 height: 38,
-                child: ListView(
+                child: ListView.separated(
                   scrollDirection: Axis.horizontal,
+                  addAutomaticKeepAlives: false,
                   padding: const EdgeInsets.symmetric(vertical: 3),
-                  children: [
-                    KineoFocusPill(
-                      label: activeSource.typeName,
-                      selected: _selectedSubTypeId.isEmpty,
-                      fontSize: 11.5,
-                      selectedColor: p.secondarySelectedBg,
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 12,
-                        vertical: 5,
-                      ),
-                      onSelect: () =>
-                          _selectSource(_selectedSourceIdx, subTypeId: ''),
-                    ),
-                    for (final sub in activeSource.subCategories) ...[
-                      const SizedBox(width: 6),
-                      KineoFocusPill(
-                        label: sub.typeName,
-                        selected: _selectedSubTypeId == sub.typeId,
+                  itemCount: activeSource.subCategories.length + 1,
+                  separatorBuilder: (_, _) => const SizedBox(width: 6),
+                  itemBuilder: (_, idx) {
+                    if (idx == 0) {
+                      return KineoFocusPill(
+                        label: activeSource.typeName,
+                        selected: _selectedSubTypeId.isEmpty,
                         fontSize: 11.5,
                         selectedColor: p.secondarySelectedBg,
                         padding: const EdgeInsets.symmetric(
                           horizontal: 12,
                           vertical: 5,
                         ),
-                        onSelect: () => _selectSource(
-                          _selectedSourceIdx,
-                          subTypeId: sub.typeId,
-                        ),
+                        onSelect: () =>
+                            _selectSource(_selectedSourceIdx, subTypeId: ''),
+                      );
+                    }
+                    final sub = activeSource.subCategories[idx - 1];
+                    return KineoFocusPill(
+                      label: sub.typeName,
+                      selected: _selectedSubTypeId == sub.typeId,
+                      fontSize: 11.5,
+                      selectedColor: p.secondarySelectedBg,
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 12,
+                        vertical: 5,
                       ),
-                    ],
-                  ],
+                      onSelect: () => _selectSource(
+                        _selectedSourceIdx,
+                        subTypeId: sub.typeId,
+                      ),
+                    );
+                  },
                 ),
               ),
             ],
@@ -477,13 +483,7 @@ class _DuanjuPageState extends State<DuanjuPage> {
                   fontWeight: FontWeight.w700,
                 ),
               ),
-              const SizedBox(height: 6),
-              Text(
-                '短剧聚合会自动识别已导入苹果 CMS 或网盘站中的「短剧 / 爽剧 / 微短剧」分类。',
-                textAlign: TextAlign.center,
-                style: TextStyle(color: p.textSecondary, fontSize: 13),
-              ),
-              const SizedBox(height: 18),
+              const SizedBox(height: 16),
               Wrap(
                 spacing: 10,
                 runSpacing: 8,
@@ -527,6 +527,7 @@ class _DuanjuPageState extends State<DuanjuPage> {
     return GridView.builder(
       controller: _scrollController,
       padding: const EdgeInsets.only(bottom: 36),
+      addAutomaticKeepAlives: false,
       gridDelegate: SliverGridDelegateWithMaxCrossAxisExtent(
         maxCrossAxisExtent: isWide ? 172 : 138,
         mainAxisSpacing: 16,

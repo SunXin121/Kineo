@@ -1,3 +1,5 @@
+import 'dart:collection';
+
 class ParsedTitle {
   const ParsedTitle({
     required this.cleanTitle,
@@ -12,8 +14,15 @@ class ParsedTitle {
   final String cacheKey;
 }
 
-/// Faithful cross-platform Dart port of Kineo's battle-tested title/remark cleaner.
+/// Faithful cross-platform Dart port of Kineo's battle-tested title/remark cleaner,
+/// optimized with hoisted compiled RegExps, bounded O(1) LRU memoization, and
+/// zero-allocation natural episode comparison.
 abstract final class TitleCleaner {
+  static const int _maxParseCache = 2048;
+  static const int _maxCleanCache = 2048;
+  static const int _maxKeyCache = 4096;
+  static const int _maxRemarksCache = 2048;
+
   static final RegExp _yearPattern = RegExp(
     r'(?:^|[\s(\[（【\-_/·])((?:19|20)\d{2})(?:$|[\s)\]）】\-_/·年])',
   );
@@ -56,11 +65,34 @@ abstract final class TitleCleaner {
   );
   static final RegExp _multiSpace = RegExp(r'\s{2,}');
   static final RegExp _edgeDecor = RegExp(r'^[\-_/|·\s]+|[\-_/|·\s]+$');
-  static final RegExp _naturalToken = RegExp(r'(\d+|\D+)');
+  static final RegExp _genreTokenSplit = RegExp(r'[\s/|,，、·]+');
+  static final RegExp _episodeRemarkHint =
+      RegExp(r'(?:更新|全\d+集|第\d+集|集|期|话|季)');
+  static final RegExp _ratingRemarkHint =
+      RegExp(r'(?:评分|豆瓣|IMDb|TMDB|分|★)', caseSensitive: false);
+  static final RegExp _peopleSplit = RegExp(r'[/／,，、|｜]+');
+  static final RegExp _mainTitleFallbackSep =
+      RegExp(r'[：:]|\s+[-—·]\s+|[（(]');
+
+  static final LinkedHashMap<String, ParsedTitle> _parseCache = LinkedHashMap();
+  static final LinkedHashMap<String, String> _cleanTitleCache = LinkedHashMap();
+  static final LinkedHashMap<String, String> _normalizeKeyCache =
+      LinkedHashMap();
+  static final LinkedHashMap<String, String> _cleanRemarksCache =
+      LinkedHashMap();
 
   static ParsedTitle parse(String rawTitle, [String rawYear = '']) {
     final s = rawTitle.trim();
-    var year = extractYear(rawYear);
+    final y = rawYear.trim();
+    final memoKey = y.isEmpty ? s : '$s\x00$y';
+
+    final cached = _parseCache.remove(memoKey);
+    if (cached != null) {
+      _parseCache[memoKey] = cached;
+      return cached;
+    }
+
+    var year = extractYear(y);
     if (year.isEmpty) year = extractYear(s);
 
     var season = '';
@@ -71,27 +103,45 @@ abstract final class TitleCleaner {
     if (cleaned.isEmpty) cleaned = s;
 
     final norm = normalizeKey(cleaned);
-    final key = '$norm|$year';
-    return ParsedTitle(
+    final result = ParsedTitle(
       cleanTitle: cleaned,
       year: year,
       season: season,
-      cacheKey: key,
+      cacheKey: '$norm|$year',
     );
+    _parseCache[memoKey] = result;
+    if (_parseCache.length > _maxParseCache) {
+      _parseCache.remove(_parseCache.keys.first);
+    }
+    return result;
   }
 
   static String cleanTitle(String raw) {
-    if (raw.trim().isEmpty) return '';
-    var s = raw.trim();
-    s = s.replaceAll(_angleTag, ' ');
+    final trimmed = raw.trim();
+    if (trimmed.isEmpty) return '';
+
+    final cached = _cleanTitleCache.remove(trimmed);
+    if (cached != null) {
+      _cleanTitleCache[trimmed] = cached;
+      return cached;
+    }
+
+    var s = trimmed;
+    if (s.contains('<')) s = s.replaceAll(_angleTag, ' ');
     s = s.replaceAll(_bracketNoise, ' ');
-    s = s.replaceAll(_parenNoise, ' ');
+    if (s.contains('(') || s.contains('（')) s = s.replaceAll(_parenNoise, ' ');
     s = s.replaceAll(_trailingYear, '');
     s = s.replaceAll(_trailingNoise, '');
     s = s.replaceAll(_trailingYear, '');
     s = s.replaceAll(_multiSpace, ' ').trim();
     s = s.replaceAll(_edgeDecor, '').trim();
-    return s.isEmpty ? raw.trim() : s;
+    final result = s.isEmpty ? trimmed : s;
+
+    _cleanTitleCache[trimmed] = result;
+    if (_cleanTitleCache.length > _maxCleanCache) {
+      _cleanTitleCache.remove(_cleanTitleCache.keys.first);
+    }
+    return result;
   }
 
   /// Cleans a media title specifically for Douban / TMDB metadata lookup.
@@ -100,8 +150,9 @@ abstract final class TitleCleaner {
   }
 
   static String cleanSiteName(String raw) {
-    if (raw.trim().isEmpty) return '';
-    var s = raw.trim();
+    final trimmed = raw.trim();
+    if (trimmed.isEmpty) return '';
+    var s = trimmed;
     s = s.replaceAll(_angleTag, ' ');
     s = s.replaceAll(_parenNoise, ' ');
     s = s.replaceAll(_squareTag, ' ');
@@ -123,10 +174,25 @@ abstract final class TitleCleaner {
 
   /// Strips HTML/angle tags and suppresses garbage zero badges (`0`, `0.0`, `评分: 0`, `豆瓣: 0`).
   static String cleanRemarks(String raw) {
-    if (raw.trim().isEmpty) return '';
-    final s = raw.trim().replaceAll(_angleTag, '').trim();
-    if (!isValidRemark(s)) return '';
-    return s;
+    final trimmed = raw.trim();
+    if (trimmed.isEmpty) return '';
+
+    final cached = _cleanRemarksCache.remove(trimmed);
+    if (cached != null) {
+      _cleanRemarksCache[trimmed] = cached;
+      return cached;
+    }
+
+    final s = trimmed.contains('<')
+        ? trimmed.replaceAll(_angleTag, '').trim()
+        : trimmed;
+    final result = isValidRemark(s) ? s : '';
+
+    _cleanRemarksCache[trimmed] = result;
+    if (_cleanRemarksCache.length > _maxRemarksCache) {
+      _cleanRemarksCache.remove(_cleanRemarksCache.keys.first);
+    }
+    return result;
   }
 
   static bool isValidRemark(String raw) {
@@ -147,7 +213,7 @@ abstract final class TitleCleaner {
     final cleaned = cleanRemarks(remarks).trim();
     if (cleaned.isEmpty) return true;
     final normalizedGenres = genres
-        .expand((g) => g.split(RegExp(r'[\s/|,，、·]+')))
+        .expand((g) => g.split(_genreTokenSplit))
         .map((g) => g.trim().toLowerCase())
         .where((g) => g.isNotEmpty)
         .toList();
@@ -156,7 +222,7 @@ abstract final class TitleCleaner {
     final joined = normalizedGenres.join(' ');
     if (cleaned.toLowerCase() == joined) return true;
     final tokens = cleaned
-        .split(RegExp(r'[\s/|,，、·]+'))
+        .split(_genreTokenSplit)
         .map((t) => t.trim().toLowerCase())
         .where((t) => t.isNotEmpty)
         .toList();
@@ -177,9 +243,8 @@ abstract final class TitleCleaner {
     }
 
     // Reject obvious non-score episode remarks such as "更新至10集" or "全8集".
-    if (RegExp(r'(?:更新|全\d+集|第\d+集|集|期|话|季)').hasMatch(cleaned) &&
-        !RegExp(r'(?:评分|豆瓣|IMDb|TMDB|分|★)', caseSensitive: false)
-            .hasMatch(cleaned)) {
+    if (_episodeRemarkHint.hasMatch(cleaned) &&
+        !_ratingRemarkHint.hasMatch(cleaned)) {
       return null;
     }
 
@@ -191,14 +256,32 @@ abstract final class TitleCleaner {
   }
 
   static String extractYear(String text) {
-    if (text.trim().isEmpty) return '';
-    final m = _yearPattern.firstMatch(text.trim());
+    final trimmed = text.trim();
+    if (trimmed.length < 4) return '';
+    if (trimmed.length == 4) {
+      final y = int.tryParse(trimmed);
+      if (y != null && y >= 1900 && y <= 2099) return trimmed;
+    }
+    final m = _yearPattern.firstMatch(trimmed);
     return m?.group(1) ?? '';
   }
 
   static String normalizeKey(String title) {
-    if (title.trim().isEmpty) return '';
-    return title.toLowerCase().replaceAll(_keyStrip, '');
+    final trimmed = title.trim();
+    if (trimmed.isEmpty) return '';
+
+    final cached = _normalizeKeyCache.remove(trimmed);
+    if (cached != null) {
+      _normalizeKeyCache[trimmed] = cached;
+      return cached;
+    }
+
+    final result = trimmed.toLowerCase().replaceAll(_keyStrip, '');
+    _normalizeKeyCache[trimmed] = result;
+    if (_normalizeKeyCache.length > _maxKeyCache) {
+      _normalizeKeyCache.remove(_normalizeKeyCache.keys.first);
+    }
+    return result;
   }
 
   /// Identifies cloud-drive / pan-directory sites so aggregate search can prioritize them.
@@ -247,35 +330,91 @@ abstract final class TitleCleaner {
   /// Normalizes messy cast/director strings containing `///`, `//`, commas, or
   /// leading/trailing slashes into clean `A / B / C` format.
   static String cleanPeopleList(String raw) {
-    if (raw.trim().isEmpty) return '';
-    final parts = raw
-        .split(RegExp(r'[/／,，、|｜]+'))
+    final trimmed = raw.trim();
+    if (trimmed.isEmpty) return '';
+    final parts = trimmed
+        .split(_peopleSplit)
         .map((e) => e.trim())
         .where((e) => e.isNotEmpty)
         .toList();
     return parts.join(' / ');
   }
 
+  static bool _isAsciiDigit(int cu) => cu >= 0x30 && cu <= 0x39;
+
   /// Natural episode order comparator (`第2集` < `第10集`, `E02` < `E10`, `S01E02` < `S01E10`).
+  /// Zero-allocation single-pass code-unit cursor implementation.
   static int naturalEpisodeCompare(String a, String b) {
-    final tokensA = _naturalToken.allMatches(a).map((m) => m.group(0)!).toList();
-    final tokensB = _naturalToken.allMatches(b).map((m) => m.group(0)!).toList();
-    final minLen =
-        tokensA.length < tokensB.length ? tokensA.length : tokensB.length;
-    for (var i = 0; i < minLen; i++) {
-      final ta = tokensA[i];
-      final tb = tokensB[i];
-      final numA = int.tryParse(ta);
-      final numB = int.tryParse(tb);
-      if (numA != null && numB != null) {
-        if (numA != numB) return numA.compareTo(numB);
-        if (ta.length != tb.length) return ta.length.compareTo(tb.length);
+    if (identical(a, b)) return 0;
+    final lenA = a.length;
+    final lenB = b.length;
+    var iA = 0;
+    var iB = 0;
+
+    while (iA < lenA && iB < lenB) {
+      final startA = iA;
+      final startB = iB;
+      final digA = _isAsciiDigit(a.codeUnitAt(iA));
+      final digB = _isAsciiDigit(b.codeUnitAt(iB));
+
+      while (iA < lenA && _isAsciiDigit(a.codeUnitAt(iA)) == digA) {
+        iA++;
+      }
+      while (iB < lenB && _isAsciiDigit(b.codeUnitAt(iB)) == digB) {
+        iB++;
+      }
+
+      if (digA && digB) {
+        var nzA = startA;
+        while (nzA < iA && a.codeUnitAt(nzA) == 0x30) {
+          nzA++;
+        }
+        var nzB = startB;
+        while (nzB < iB && b.codeUnitAt(nzB) == 0x30) {
+          nzB++;
+        }
+        final sigA = iA - nzA;
+        final sigB = iB - nzB;
+        if (sigA != sigB) return sigA.compareTo(sigB);
+        for (var k = 0; k < sigA; k++) {
+          final ca = a.codeUnitAt(nzA + k);
+          final cb = b.codeUnitAt(nzB + k);
+          if (ca != cb) return ca.compareTo(cb);
+        }
+        final runLenA = iA - startA;
+        final runLenB = iB - startB;
+        if (runLenA != runLenB) return runLenA.compareTo(runLenB);
       } else {
-        final cmp = ta.toLowerCase().compareTo(tb.toLowerCase());
-        if (cmp != 0) return cmp;
+        final runLenA = iA - startA;
+        final runLenB = iB - startB;
+        final minRun = runLenA < runLenB ? runLenA : runLenB;
+        var hasExtendedLatin = false;
+        for (var k = 0; k < minRun; k++) {
+          var ca = a.codeUnitAt(startA + k);
+          var cb = b.codeUnitAt(startB + k);
+          if (ca >= 0x41 && ca <= 0x5A) ca += 0x20;
+          if (cb >= 0x41 && cb <= 0x5A) cb += 0x20;
+          if ((ca >= 0x80 && ca < 0x3000) || (cb >= 0x80 && cb < 0x3000)) {
+            hasExtendedLatin = true;
+            break;
+          }
+          if (ca != cb) return ca.compareTo(cb);
+        }
+        if (hasExtendedLatin) {
+          final cmp = a
+              .substring(startA, iA)
+              .toLowerCase()
+              .compareTo(b.substring(startB, iB).toLowerCase());
+          if (cmp != 0) return cmp;
+        } else if (runLenA != runLenB) {
+          return runLenA.compareTo(runLenB);
+        }
       }
     }
-    return tokensA.length.compareTo(tokensB.length);
+
+    final remA = iA < lenA ? 1 : 0;
+    final remB = iB < lenB ? 1 : 0;
+    return remA.compareTo(remB);
   }
 
   /// Extracts a concise primary title when a Douban/source title contains a
@@ -284,7 +423,7 @@ abstract final class TitleCleaner {
   static String? extractMainTitleFallback(String keyword) {
     final trimmed = keyword.trim();
     if (trimmed.isEmpty) return null;
-    final match = RegExp(r'[：:]|\s+[-—·]\s+|[（(]').firstMatch(trimmed);
+    final match = _mainTitleFallbackSep.firstMatch(trimmed);
     if (match == null) return null;
     final prefix = trimmed.substring(0, match.start).trim();
     if (prefix.length < 2 || prefix == trimmed) return null;

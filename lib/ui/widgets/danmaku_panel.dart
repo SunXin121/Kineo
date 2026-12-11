@@ -8,8 +8,10 @@ import '../../core/danmaku/danmaku_models.dart';
 import '../../core/danmaku/danmaku_service.dart';
 import '../theme/kineo_theme.dart';
 
-/// In-player live Danmaku style/offset/filter settings sheet ported 1:1 from
-/// `moontv-desktop/src/components/EmbeddedPlayerOverlay.tsx`.
+/// In-player live Danmaku settings sheet hosting BOTH playback style controls
+/// (font, speed, area, opacity, outline, time shift, quick block toggles) AND
+/// built-in Danmaku engine configuration (enabled sources, presets, matching
+/// preferences, max count, optional platform cookies, and local cache cleanup).
 class DanmakuStyleSheet extends StatefulWidget {
   const DanmakuStyleSheet({
     super.key,
@@ -20,12 +22,16 @@ class DanmakuStyleSheet extends StatefulWidget {
     required this.onSettingsChanged,
     required this.onToggleVisible,
     required this.onOpenMatchPanel,
+    this.danmakuService,
+    this.initialTab = 0,
   });
 
   final DanmakuSettings initialSettings;
+  final DanmakuService? danmakuService;
   final int renderedCount;
   final bool visible;
   final bool hasLoaded;
+  final int initialTab;
   final ValueChanged<DanmakuSettings> onSettingsChanged;
   final VoidCallback onToggleVisible;
   final VoidCallback onOpenMatchPanel;
@@ -36,12 +42,14 @@ class DanmakuStyleSheet extends StatefulWidget {
 
 class _DanmakuStyleSheetState extends State<DanmakuStyleSheet> {
   late DanmakuSettings _draft;
+  late int _tab; // 0 = 样式, 1 = 源与偏好
   late final TextEditingController _fontController;
 
   @override
   void initState() {
     super.initState();
     _draft = widget.initialSettings;
+    _tab = widget.initialTab.clamp(0, 1);
     _fontController = TextEditingController(text: _draft.fontName);
   }
 
@@ -108,14 +116,15 @@ class _DanmakuStyleSheetState extends State<DanmakuStyleSheet> {
                     ),
                   ),
                   const Spacer(),
-                  TextButton(
-                    onPressed: () {
-                      final reset = _draft.resetPlaybackStyle();
-                      _fontController.text = reset.fontName;
-                      _update(reset);
-                    },
-                    child: const Text('重置'),
-                  ),
+                  if (_tab == 0)
+                    TextButton(
+                      onPressed: () {
+                        final reset = _draft.resetPlaybackStyle();
+                        _fontController.text = reset.fontName;
+                        _update(reset);
+                      },
+                      child: const Text('重置'),
+                    ),
                   const SizedBox(width: 4),
                   OutlinedButton(
                     onPressed: () {
@@ -129,7 +138,7 @@ class _DanmakuStyleSheetState extends State<DanmakuStyleSheet> {
                       ),
                       minimumSize: const Size(0, 32),
                     ),
-                    child: const Text('选源/屏蔽', style: TextStyle(fontSize: 12)),
+                    child: const Text('匹配/屏蔽', style: TextStyle(fontSize: 12)),
                   ),
                   const SizedBox(width: 6),
                   FilledButton(
@@ -153,8 +162,34 @@ class _DanmakuStyleSheetState extends State<DanmakuStyleSheet> {
                   ),
                 ],
               ),
+              const SizedBox(height: 10),
+              // Sheet Sub-Tabs: 样式 | 源与偏好
+              Row(
+                children: [
+                  _MiniChip(
+                    key: const ValueKey('danmaku_sheet_tab_style'),
+                    label: '显示样式',
+                    selected: _tab == 0,
+                    onTap: () => setState(() => _tab = 0),
+                  ),
+                  const SizedBox(width: 8),
+                  _MiniChip(
+                    key: const ValueKey('danmaku_sheet_tab_engine'),
+                    label: '弹幕源与偏好 (${_draft.sourceOrder.length})',
+                    selected: _tab == 1,
+                    onTap: () => setState(() => _tab = 1),
+                  ),
+                ],
+              ),
               const SizedBox(height: 14),
 
+              if (_tab == 1)
+                _DanmakuEngineConfigSection(
+                  settings: _draft,
+                  danmakuService: widget.danmakuService,
+                  onChanged: _update,
+                )
+              else ...[
               // 1. Font Size
               _SliderHeader(
                 label: '字体大小',
@@ -443,6 +478,7 @@ class _DanmakuStyleSheetState extends State<DanmakuStyleSheet> {
                   ),
                 ],
               ),
+              ],
             ],
           ),
         ),
@@ -1072,44 +1108,52 @@ class _DanmakuPanelSheetState extends State<DanmakuPanelSheet> {
           ),
           const SizedBox(height: 6),
           Expanded(
-            child: ListView.separated(
-              controller: scrollCtrl,
-              itemCount: _episodes.length,
-              separatorBuilder: (_, _) => const SizedBox(height: 6),
-              itemBuilder: (_, idx) {
-                final ep = _episodes[idx];
-                final isCurrent = _loadedInfo?.episodeId == ep.episodeId;
-                return ListTile(
-                  dense: true,
-                  shape: RoundedRectangleBorder(
-                    borderRadius: BorderRadius.circular(10),
-                  ),
-                  tileColor: isCurrent
-                      ? p.red.withValues(alpha: p.isDark ? 0.2 : 0.12)
-                      : p.surfaceElevated,
-                  title: Text(
-                    DanmakuMatcher.stripDanmakuSource(ep.episodeTitle),
-                    style: TextStyle(
-                      color: isCurrent
-                          ? (p.isDark ? Colors.white : p.red)
-                          : p.textPrimary,
-                      fontSize: 13,
-                      fontWeight: isCurrent ? FontWeight.w700 : FontWeight.w500,
+            child: RepaintBoundary(
+              child: ListView.builder(
+                controller: scrollCtrl,
+                itemCount: _episodes.length,
+                itemBuilder: (_, idx) {
+                  final ep = _episodes[idx];
+                  final isCurrent = _loadedInfo?.episodeId == ep.episodeId;
+                  return Padding(
+                    padding: const EdgeInsets.only(bottom: 6),
+                    child: ListTile(
+                      key: ValueKey<int>(ep.episodeId),
+                      dense: true,
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(10),
+                      ),
+                      tileColor: isCurrent
+                          ? p.red.withValues(alpha: p.isDark ? 0.2 : 0.12)
+                          : p.surfaceElevated,
+                      title: Text(
+                        DanmakuMatcher.stripDanmakuSource(ep.episodeTitle),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          color: isCurrent
+                              ? (p.isDark ? Colors.white : p.red)
+                              : p.textPrimary,
+                          fontSize: 13,
+                          fontWeight:
+                              isCurrent ? FontWeight.w700 : FontWeight.w500,
+                        ),
+                      ),
+                      trailing: isCurrent
+                          ? Icon(Icons.check_rounded, color: p.red, size: 18)
+                          : null,
+                      onTap: _busy
+                          ? null
+                          : () => _loadEpisode(
+                                episodeId: ep.episodeId,
+                                animeId: _selectedAnime!.animeId,
+                                animeTitle: _selectedAnime!.animeTitle,
+                                episodeTitle: ep.episodeTitle,
+                              ),
                     ),
-                  ),
-                  trailing: isCurrent
-                      ? Icon(Icons.check_rounded, color: p.red, size: 18)
-                      : null,
-                  onTap: _busy
-                      ? null
-                      : () => _loadEpisode(
-                            episodeId: ep.episodeId,
-                            animeId: _selectedAnime!.animeId,
-                            animeTitle: _selectedAnime!.animeTitle,
-                            episodeTitle: ep.episodeTitle,
-                          ),
-                );
-              },
+                  );
+                },
+              ),
             ),
           ),
         ] else
@@ -1122,85 +1166,92 @@ class _DanmakuPanelSheetState extends State<DanmakuPanelSheet> {
                       style: TextStyle(color: p.textMuted, fontSize: 13),
                     ),
                   )
-                : ListView.separated(
-                    controller: scrollCtrl,
-                    itemCount: _animes.length,
-                    separatorBuilder: (_, _) => const SizedBox(height: 8),
-                    itemBuilder: (_, idx) {
-                      final anime = _animes[idx];
-                      return InkWell(
-                        borderRadius: BorderRadius.circular(10),
-                        onTap: _busy ? null : () => _selectAnime(anime),
-                        child: Container(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 12,
-                            vertical: 10,
-                          ),
-                          decoration: BoxDecoration(
-                            color: p.surfaceElevated,
+                : RepaintBoundary(
+                    child: ListView.builder(
+                      controller: scrollCtrl,
+                      itemCount: _animes.length,
+                      itemBuilder: (_, idx) {
+                        final anime = _animes[idx];
+                        return Padding(
+                          key: ValueKey<int>(anime.animeId),
+                          padding: const EdgeInsets.only(bottom: 8),
+                          child: InkWell(
                             borderRadius: BorderRadius.circular(10),
-                            border: Border.all(color: p.hairline),
-                          ),
-                          child: Row(
-                            children: [
-                              Expanded(
-                                child: Column(
-                                  crossAxisAlignment: CrossAxisAlignment.start,
-                                  children: [
-                                    Text(
-                                      DanmakuMatcher.stripDanmakuSource(
-                                        anime.animeTitle,
-                                      ),
-                                      maxLines: 1,
-                                      overflow: TextOverflow.ellipsis,
-                                      style: TextStyle(
-                                        color: p.textPrimary,
-                                        fontSize: 13.5,
-                                        fontWeight: FontWeight.w600,
-                                      ),
-                                    ),
-                                    const SizedBox(height: 3),
-                                    Wrap(
-                                      spacing: 8,
+                            onTap: _busy ? null : () => _selectAnime(anime),
+                            child: Container(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 12,
+                                vertical: 10,
+                              ),
+                              decoration: BoxDecoration(
+                                color: p.surfaceElevated,
+                                borderRadius: BorderRadius.circular(10),
+                                border: Border.all(color: p.hairline),
+                              ),
+                              child: Row(
+                                children: [
+                                  Expanded(
+                                    child: Column(
+                                      crossAxisAlignment:
+                                          CrossAxisAlignment.start,
                                       children: [
-                                        if (anime.typeDescription.isNotEmpty)
-                                          Text(
-                                            anime.typeDescription,
-                                            style: TextStyle(
-                                              color: p.gold,
-                                              fontSize: 11.5,
-                                            ),
+                                        Text(
+                                          DanmakuMatcher.stripDanmakuSource(
+                                            anime.animeTitle,
                                           ),
-                                        if (anime.episodeCount > 0)
-                                          Text(
-                                            '共 ${anime.episodeCount} 集',
-                                            style: TextStyle(
-                                              color: p.textSecondary,
-                                              fontSize: 11.5,
-                                            ),
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: TextStyle(
+                                            color: p.textPrimary,
+                                            fontSize: 13.5,
+                                            fontWeight: FontWeight.w600,
                                           ),
-                                        if (anime.source.isNotEmpty)
-                                          Text(
-                                            anime.source,
-                                            style: TextStyle(
-                                              color: p.textMuted,
-                                              fontSize: 11.5,
-                                            ),
-                                          ),
+                                        ),
+                                        const SizedBox(height: 3),
+                                        Wrap(
+                                          spacing: 8,
+                                          children: [
+                                            if (anime
+                                                .typeDescription.isNotEmpty)
+                                              Text(
+                                                anime.typeDescription,
+                                                style: TextStyle(
+                                                  color: p.gold,
+                                                  fontSize: 11.5,
+                                                ),
+                                              ),
+                                            if (anime.episodeCount > 0)
+                                              Text(
+                                                '共 ${anime.episodeCount} 集',
+                                                style: TextStyle(
+                                                  color: p.textSecondary,
+                                                  fontSize: 11.5,
+                                                ),
+                                              ),
+                                            if (anime.source.isNotEmpty)
+                                              Text(
+                                                anime.source,
+                                                style: TextStyle(
+                                                  color: p.textMuted,
+                                                  fontSize: 11.5,
+                                                ),
+                                              ),
+                                          ],
+                                        ),
                                       ],
                                     ),
-                                  ],
-                                ),
+                                  ),
+                                  Icon(
+                                    Icons.chevron_right_rounded,
+                                    color: p.textMuted,
+                                  ),
+                                ],
                               ),
-                              Icon(
-                                Icons.chevron_right_rounded,
-                                color: p.textMuted,
-                              ),
-                            ],
+                            ),
                           ),
-                        ),
-                      );
-                    },
+                        );
+                      },
+                    ),
                   ),
           ),
       ],
@@ -1332,88 +1383,93 @@ class _DanmakuPanelSheetState extends State<DanmakuPanelSheet> {
                     style: TextStyle(color: p.textMuted, fontSize: 13),
                   ),
                 )
-              : ListView.separated(
-                  controller: scrollCtrl,
-                  itemCount: _filters.length,
-                  separatorBuilder: (_, _) => const SizedBox(height: 6),
-                  itemBuilder: (_, idx) {
-                    final rule = _filters[idx];
-                    return Container(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 12,
-                        vertical: 6,
-                      ),
-                      decoration: BoxDecoration(
-                        color: p.surfaceElevated,
-                        borderRadius: BorderRadius.circular(10),
-                        border: Border.all(color: p.hairline),
-                      ),
-                      child: Row(
-                        children: [
-                          Switch(
-                            value: rule.enabled,
-                            onChanged: (v) async {
-                              await widget.danmakuService.storage
-                                  .toggleDanmakuFilter(rule.id, v);
-                              _refreshFilters();
-                              await widget.onFiltersUpdated();
-                            },
+              : RepaintBoundary(
+                  child: ListView.builder(
+                    controller: scrollCtrl,
+                    itemCount: _filters.length,
+                    itemBuilder: (_, idx) {
+                      final rule = _filters[idx];
+                      return Padding(
+                        key: ValueKey<int>(rule.id),
+                        padding: const EdgeInsets.only(bottom: 6),
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 12,
+                            vertical: 6,
                           ),
-                          const SizedBox(width: 6),
-                          if (rule.isRegex)
-                            Container(
-                              margin: const EdgeInsets.only(right: 6),
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 6,
-                                vertical: 2,
+                          decoration: BoxDecoration(
+                            color: p.surfaceElevated,
+                            borderRadius: BorderRadius.circular(10),
+                            border: Border.all(color: p.hairline),
+                          ),
+                          child: Row(
+                            children: [
+                              Switch(
+                                value: rule.enabled,
+                                onChanged: (v) async {
+                                  await widget.danmakuService.storage
+                                      .toggleDanmakuFilter(rule.id, v);
+                                  _refreshFilters();
+                                  await widget.onFiltersUpdated();
+                                },
                               ),
-                              decoration: BoxDecoration(
-                                color: p.gold.withValues(alpha: 0.16),
-                                borderRadius: BorderRadius.circular(5),
-                              ),
-                              child: Text(
-                                '正则',
-                                style: TextStyle(
-                                  color: p.gold,
-                                  fontSize: 10.5,
-                                  fontWeight: FontWeight.w700,
+                              const SizedBox(width: 6),
+                              if (rule.isRegex)
+                                Container(
+                                  margin: const EdgeInsets.only(right: 6),
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 6,
+                                    vertical: 2,
+                                  ),
+                                  decoration: BoxDecoration(
+                                    color: p.gold.withValues(alpha: 0.16),
+                                    borderRadius: BorderRadius.circular(5),
+                                  ),
+                                  child: Text(
+                                    '正则',
+                                    style: TextStyle(
+                                      color: p.gold,
+                                      fontSize: 10.5,
+                                      fontWeight: FontWeight.w700,
+                                    ),
+                                  ),
+                                ),
+                              Expanded(
+                                child: Text(
+                                  rule.pattern,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(
+                                    color: rule.enabled
+                                        ? p.textPrimary
+                                        : p.textMuted,
+                                    fontSize: 13,
+                                    decoration: rule.enabled
+                                        ? null
+                                        : TextDecoration.lineThrough,
+                                  ),
                                 ),
                               ),
-                            ),
-                          Expanded(
-                            child: Text(
-                              rule.pattern,
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: TextStyle(
-                                color: rule.enabled
-                                    ? p.textPrimary
-                                    : p.textMuted,
-                                fontSize: 13,
-                                decoration: rule.enabled
-                                    ? null
-                                    : TextDecoration.lineThrough,
+                              IconButton(
+                                onPressed: () async {
+                                  await widget.danmakuService.storage
+                                      .deleteDanmakuFilter(rule.id);
+                                  _refreshFilters();
+                                  await widget.onFiltersUpdated();
+                                },
+                                icon: Icon(
+                                  Icons.delete_outline_rounded,
+                                  size: 18,
+                                  color: p.textMuted,
+                                ),
+                                tooltip: '删除规则',
                               ),
-                            ),
+                            ],
                           ),
-                          IconButton(
-                            onPressed: () async {
-                              await widget.danmakuService.storage
-                                  .deleteDanmakuFilter(rule.id);
-                              _refreshFilters();
-                              await widget.onFiltersUpdated();
-                            },
-                            icon: Icon(
-                              Icons.delete_outline_rounded,
-                              size: 18,
-                              color: p.textMuted,
-                            ),
-                            tooltip: '删除规则',
-                          ),
-                        ],
-                      ),
-                    );
-                  },
+                        ),
+                      );
+                    },
+                  ),
                 ),
         ),
       ],
@@ -1475,7 +1531,7 @@ class DanmakuEmbeddedPanel extends StatefulWidget {
 }
 
 class _DanmakuEmbeddedPanelState extends State<DanmakuEmbeddedPanel> {
-  int _subTab = 0; // 0 = 匹配, 1 = 样式, 2 = 屏蔽
+  int _subTab = 0; // 0 = 匹配, 1 = 样式, 2 = 源与偏好, 3 = 屏蔽
   late final TextEditingController _searchCtrl;
   late final TextEditingController _fontCtrl;
   final TextEditingController _filterCtrl = TextEditingController();
@@ -1552,7 +1608,10 @@ class _DanmakuEmbeddedPanelState extends State<DanmakuEmbeddedPanel> {
       _episodes = const [];
     });
     try {
-      final list = await widget.danmakuService.searchAnime(kw);
+      final list = await widget.danmakuService.searchAnime(
+        kw,
+        settingsOverride: widget.settings,
+      );
       if (!mounted) return;
       setState(() {
         _animes = list;
@@ -1970,8 +2029,10 @@ class _DanmakuEmbeddedPanelState extends State<DanmakuEmbeddedPanel> {
         ],
         const SizedBox(height: 8),
 
-        // Sub-Tabs: 匹配 | 样式 | 屏蔽
-        Row(
+        // Sub-Tabs: 匹配 | 样式 | 设置 | 屏蔽
+        Wrap(
+          spacing: 6,
+          runSpacing: 6,
           children: [
             _MiniChip(
               key: const ValueKey('danmaku_subtab_match'),
@@ -1979,19 +2040,23 @@ class _DanmakuEmbeddedPanelState extends State<DanmakuEmbeddedPanel> {
               selected: _subTab == 0,
               onTap: () => setState(() => _subTab = 0),
             ),
-            const SizedBox(width: 6),
             _MiniChip(
               key: const ValueKey('danmaku_subtab_style'),
               label: '样式',
               selected: _subTab == 1,
               onTap: () => setState(() => _subTab = 1),
             ),
-            const SizedBox(width: 6),
+            _MiniChip(
+              key: const ValueKey('danmaku_subtab_engine'),
+              label: '源/设置',
+              selected: _subTab == 2,
+              onTap: () => setState(() => _subTab = 2),
+            ),
             _MiniChip(
               key: const ValueKey('danmaku_subtab_filter'),
               label: _filters.isEmpty ? '屏蔽' : '屏蔽 (${_filters.length})',
-              selected: _subTab == 2,
-              onTap: () => setState(() => _subTab = 2),
+              selected: _subTab == 3,
+              onTap: () => setState(() => _subTab = 3),
             ),
           ],
         ),
@@ -2000,7 +2065,16 @@ class _DanmakuEmbeddedPanelState extends State<DanmakuEmbeddedPanel> {
         Expanded(
           child: switch (_subTab) {
             1 => _buildStyleSubTab(p),
-            2 => _buildFiltersSubTab(p),
+            2 => SingleChildScrollView(
+                padding: const EdgeInsets.only(bottom: 12),
+                child: _DanmakuEngineConfigSection(
+                  settings: widget.settings,
+                  danmakuService: widget.danmakuService,
+                  compact: true,
+                  onChanged: widget.onSettingsChanged,
+                ),
+              ),
+            3 => _buildFiltersSubTab(p),
             _ => _buildMatchSubTab(p),
           },
         ),
@@ -2114,60 +2188,68 @@ class _DanmakuEmbeddedPanelState extends State<DanmakuEmbeddedPanel> {
           ),
           const SizedBox(height: 6),
           Expanded(
-            child: ListView.separated(
-              itemCount: _episodes.length,
-              separatorBuilder: (_, _) => const SizedBox(height: 5),
-              itemBuilder: (_, idx) {
-                final ep = _episodes[idx];
-                final isCurrent = widget.loadedInfo?.episodeId == ep.episodeId;
-                return InkWell(
-                  borderRadius: BorderRadius.circular(8),
-                  onTap: _busy
-                      ? null
-                      : () => _loadEpisode(
-                            episodeId: ep.episodeId,
-                            animeId: _selectedAnime!.animeId,
-                            animeTitle: _selectedAnime!.animeTitle,
-                            episodeTitle: ep.episodeTitle,
-                          ),
-                  child: Container(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 10,
-                      vertical: 8,
-                    ),
-                    decoration: BoxDecoration(
-                      color: isCurrent
-                          ? p.red.withValues(alpha: p.isDark ? 0.22 : 0.12)
-                          : p.surfaceElevated,
+            child: RepaintBoundary(
+              child: ListView.builder(
+                itemCount: _episodes.length,
+                itemBuilder: (_, idx) {
+                  final ep = _episodes[idx];
+                  final isCurrent = widget.loadedInfo?.episodeId == ep.episodeId;
+                  return Padding(
+                    key: ValueKey<int>(ep.episodeId),
+                    padding: const EdgeInsets.only(bottom: 5),
+                    child: InkWell(
                       borderRadius: BorderRadius.circular(8),
-                      border: Border.all(
-                        color: isCurrent ? p.red : p.hairline,
-                      ),
-                    ),
-                    child: Row(
-                      children: [
-                        Expanded(
-                          child: Text(
-                            DanmakuMatcher.stripDanmakuSource(ep.episodeTitle),
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: TextStyle(
-                              color: isCurrent
-                                  ? (p.isDark ? Colors.white : p.red)
-                                  : p.textPrimary,
-                              fontSize: 12,
-                              fontWeight:
-                                  isCurrent ? FontWeight.w700 : FontWeight.w500,
-                            ),
+                      onTap: _busy
+                          ? null
+                          : () => _loadEpisode(
+                                episodeId: ep.episodeId,
+                                animeId: _selectedAnime!.animeId,
+                                animeTitle: _selectedAnime!.animeTitle,
+                                episodeTitle: ep.episodeTitle,
+                              ),
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 10,
+                          vertical: 8,
+                        ),
+                        decoration: BoxDecoration(
+                          color: isCurrent
+                              ? p.red.withValues(alpha: p.isDark ? 0.22 : 0.12)
+                              : p.surfaceElevated,
+                          borderRadius: BorderRadius.circular(8),
+                          border: Border.all(
+                            color: isCurrent ? p.red : p.hairline,
                           ),
                         ),
-                        if (isCurrent)
-                          Icon(Icons.check_rounded, color: p.red, size: 15),
-                      ],
+                        child: Row(
+                          children: [
+                            Expanded(
+                              child: Text(
+                                DanmakuMatcher.stripDanmakuSource(
+                                  ep.episodeTitle,
+                                ),
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                  color: isCurrent
+                                      ? (p.isDark ? Colors.white : p.red)
+                                      : p.textPrimary,
+                                  fontSize: 12,
+                                  fontWeight: isCurrent
+                                      ? FontWeight.w700
+                                      : FontWeight.w500,
+                                ),
+                              ),
+                            ),
+                            if (isCurrent)
+                              Icon(Icons.check_rounded, color: p.red, size: 15),
+                          ],
+                        ),
+                      ),
                     ),
-                  ),
-                );
-              },
+                  );
+                },
+              ),
             ),
           ),
         ] else
@@ -2184,85 +2266,92 @@ class _DanmakuEmbeddedPanelState extends State<DanmakuEmbeddedPanel> {
                       ),
                     ),
                   )
-                : ListView.separated(
-                    itemCount: _animes.length,
-                    separatorBuilder: (_, _) => const SizedBox(height: 6),
-                    itemBuilder: (_, idx) {
-                      final anime = _animes[idx];
-                      return InkWell(
-                        borderRadius: BorderRadius.circular(8),
-                        onTap: _busy ? null : () => _selectAnime(anime),
-                        child: Container(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 10,
-                            vertical: 8,
-                          ),
-                          decoration: BoxDecoration(
-                            color: p.surfaceElevated,
+                : RepaintBoundary(
+                    child: ListView.builder(
+                      itemCount: _animes.length,
+                      itemBuilder: (_, idx) {
+                        final anime = _animes[idx];
+                        return Padding(
+                          key: ValueKey<int>(anime.animeId),
+                          padding: const EdgeInsets.only(bottom: 6),
+                          child: InkWell(
                             borderRadius: BorderRadius.circular(8),
-                            border: Border.all(color: p.hairline),
-                          ),
-                          child: Row(
-                            children: [
-                              Expanded(
-                                child: Column(
-                                  crossAxisAlignment: CrossAxisAlignment.start,
-                                  children: [
-                                    Text(
-                                      DanmakuMatcher.stripDanmakuSource(
-                                        anime.animeTitle,
-                                      ),
-                                      maxLines: 1,
-                                      overflow: TextOverflow.ellipsis,
-                                      style: TextStyle(
-                                        color: p.textPrimary,
-                                        fontSize: 12.5,
-                                        fontWeight: FontWeight.w600,
-                                      ),
-                                    ),
-                                    const SizedBox(height: 2),
-                                    Wrap(
-                                      spacing: 6,
+                            onTap: _busy ? null : () => _selectAnime(anime),
+                            child: Container(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 10,
+                                vertical: 8,
+                              ),
+                              decoration: BoxDecoration(
+                                color: p.surfaceElevated,
+                                borderRadius: BorderRadius.circular(8),
+                                border: Border.all(color: p.hairline),
+                              ),
+                              child: Row(
+                                children: [
+                                  Expanded(
+                                    child: Column(
+                                      crossAxisAlignment:
+                                          CrossAxisAlignment.start,
                                       children: [
-                                        if (anime.typeDescription.isNotEmpty)
-                                          Text(
-                                            anime.typeDescription,
-                                            style: TextStyle(
-                                              color: p.gold,
-                                              fontSize: 10.5,
-                                            ),
+                                        Text(
+                                          DanmakuMatcher.stripDanmakuSource(
+                                            anime.animeTitle,
                                           ),
-                                        if (anime.episodeCount > 0)
-                                          Text(
-                                            '${anime.episodeCount}集',
-                                            style: TextStyle(
-                                              color: p.textSecondary,
-                                              fontSize: 10.5,
-                                            ),
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: TextStyle(
+                                            color: p.textPrimary,
+                                            fontSize: 12.5,
+                                            fontWeight: FontWeight.w600,
                                           ),
-                                        if (anime.source.isNotEmpty)
-                                          Text(
-                                            anime.source,
-                                            style: TextStyle(
-                                              color: p.textMuted,
-                                              fontSize: 10.5,
-                                            ),
-                                          ),
+                                        ),
+                                        const SizedBox(height: 2),
+                                        Wrap(
+                                          spacing: 6,
+                                          children: [
+                                            if (anime
+                                                .typeDescription.isNotEmpty)
+                                              Text(
+                                                anime.typeDescription,
+                                                style: TextStyle(
+                                                  color: p.gold,
+                                                  fontSize: 10.5,
+                                                ),
+                                              ),
+                                            if (anime.episodeCount > 0)
+                                              Text(
+                                                '${anime.episodeCount}集',
+                                                style: TextStyle(
+                                                  color: p.textSecondary,
+                                                  fontSize: 10.5,
+                                                ),
+                                              ),
+                                            if (anime.source.isNotEmpty)
+                                              Text(
+                                                anime.source,
+                                                style: TextStyle(
+                                                  color: p.textMuted,
+                                                  fontSize: 10.5,
+                                                ),
+                                              ),
+                                          ],
+                                        ),
                                       ],
                                     ),
-                                  ],
-                                ),
+                                  ),
+                                  Icon(
+                                    Icons.chevron_right_rounded,
+                                    size: 17,
+                                    color: p.textMuted,
+                                  ),
+                                ],
                               ),
-                              Icon(
-                                Icons.chevron_right_rounded,
-                                size: 17,
-                                color: p.textMuted,
-                              ),
-                            ],
+                            ),
                           ),
-                        ),
-                      );
-                    },
+                        );
+                      },
+                    ),
                   ),
           ),
       ],
@@ -2689,97 +2778,650 @@ class _DanmakuEmbeddedPanelState extends State<DanmakuEmbeddedPanel> {
                     style: TextStyle(color: p.textMuted, fontSize: 12),
                   ),
                 )
-              : ListView.separated(
-                  itemCount: _filters.length,
-                  separatorBuilder: (_, _) => const SizedBox(height: 5),
-                  itemBuilder: (_, idx) {
-                    final rule = _filters[idx];
-                    return Container(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 8,
-                        vertical: 4,
-                      ),
-                      decoration: BoxDecoration(
-                        color: p.surfaceElevated,
-                        borderRadius: BorderRadius.circular(8),
-                        border: Border.all(color: p.hairline),
-                      ),
-                      child: Row(
-                        children: [
-                          Transform.scale(
-                            scale: 0.78,
-                            child: Switch(
-                              value: rule.enabled,
-                              materialTapTargetSize:
-                                  MaterialTapTargetSize.shrinkWrap,
-                              onChanged: (v) async {
-                                await widget.danmakuService.storage
-                                    .toggleDanmakuFilter(rule.id, v);
-                                _refreshFilters();
-                                await widget.onFiltersUpdated();
-                              },
-                            ),
+              : RepaintBoundary(
+                  child: ListView.builder(
+                    itemCount: _filters.length,
+                    itemBuilder: (_, idx) {
+                      final rule = _filters[idx];
+                      return Padding(
+                        key: ValueKey<int>(rule.id),
+                        padding: const EdgeInsets.only(bottom: 5),
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 8,
+                            vertical: 4,
                           ),
-                          if (rule.isRegex)
-                            Container(
-                              margin: const EdgeInsets.only(right: 4),
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 4,
-                                vertical: 1,
-                              ),
-                              decoration: BoxDecoration(
-                                color: p.gold.withValues(alpha: 0.16),
-                                borderRadius: BorderRadius.circular(4),
-                              ),
-                              child: Text(
-                                '正则',
-                                style: TextStyle(
-                                  color: p.gold,
-                                  fontSize: 9.5,
-                                  fontWeight: FontWeight.w700,
+                          decoration: BoxDecoration(
+                            color: p.surfaceElevated,
+                            borderRadius: BorderRadius.circular(8),
+                            border: Border.all(color: p.hairline),
+                          ),
+                          child: Row(
+                            children: [
+                              Transform.scale(
+                                scale: 0.78,
+                                child: Switch(
+                                  value: rule.enabled,
+                                  materialTapTargetSize:
+                                      MaterialTapTargetSize.shrinkWrap,
+                                  onChanged: (v) async {
+                                    await widget.danmakuService.storage
+                                        .toggleDanmakuFilter(rule.id, v);
+                                    _refreshFilters();
+                                    await widget.onFiltersUpdated();
+                                  },
                                 ),
                               ),
-                            ),
-                          Expanded(
-                            child: Text(
-                              rule.pattern,
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: TextStyle(
-                                color: rule.enabled
-                                    ? p.textPrimary
-                                    : p.textMuted,
-                                fontSize: 12,
-                                decoration: rule.enabled
-                                    ? null
-                                    : TextDecoration.lineThrough,
+                              if (rule.isRegex)
+                                Container(
+                                  margin: const EdgeInsets.only(right: 4),
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 4,
+                                    vertical: 1,
+                                  ),
+                                  decoration: BoxDecoration(
+                                    color: p.gold.withValues(alpha: 0.16),
+                                    borderRadius: BorderRadius.circular(4),
+                                  ),
+                                  child: Text(
+                                    '正则',
+                                    style: TextStyle(
+                                      color: p.gold,
+                                      fontSize: 9.5,
+                                      fontWeight: FontWeight.w700,
+                                    ),
+                                  ),
+                                ),
+                              Expanded(
+                                child: Text(
+                                  rule.pattern,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(
+                                    color: rule.enabled
+                                        ? p.textPrimary
+                                        : p.textMuted,
+                                    fontSize: 12,
+                                    decoration: rule.enabled
+                                        ? null
+                                        : TextDecoration.lineThrough,
+                                  ),
+                                ),
                               ),
-                            ),
+                              IconButton(
+                                padding: EdgeInsets.zero,
+                                constraints: const BoxConstraints(
+                                  minWidth: 26,
+                                  minHeight: 26,
+                                ),
+                                onPressed: () async {
+                                  await widget.danmakuService.storage
+                                      .deleteDanmakuFilter(rule.id);
+                                  _refreshFilters();
+                                  await widget.onFiltersUpdated();
+                                },
+                                icon: Icon(
+                                  Icons.delete_outline_rounded,
+                                  size: 16,
+                                  color: p.textMuted,
+                                ),
+                              ),
+                            ],
                           ),
-                          IconButton(
-                            padding: EdgeInsets.zero,
-                            constraints: const BoxConstraints(
-                              minWidth: 26,
-                              minHeight: 26,
-                            ),
-                            onPressed: () async {
-                              await widget.danmakuService.storage
-                                  .deleteDanmakuFilter(rule.id);
-                              _refreshFilters();
-                              await widget.onFiltersUpdated();
-                            },
-                            icon: Icon(
-                              Icons.delete_outline_rounded,
-                              size: 16,
-                              color: p.textMuted,
-                            ),
-                          ),
-                        ],
-                      ),
-                    );
-                  },
+                        ),
+                      );
+                    },
+                  ),
                 ),
         ),
+      ],
+    );
+  }
+}
+
+class _DanmakuEngineConfigSection extends StatefulWidget {
+  const _DanmakuEngineConfigSection({
+    required this.settings,
+    required this.onChanged,
+    this.danmakuService,
+    this.compact = false,
+  });
+
+  final DanmakuSettings settings;
+  final DanmakuService? danmakuService;
+  final ValueChanged<DanmakuSettings> onChanged;
+  final bool compact;
+
+  @override
+  State<_DanmakuEngineConfigSection> createState() =>
+      _DanmakuEngineConfigSectionState();
+}
+
+class _DanmakuEngineConfigSectionState
+    extends State<_DanmakuEngineConfigSection> {
+  late final TextEditingController _biliCookieCtrl;
+  late final TextEditingController _doubanCookieCtrl;
+  late final TextEditingController _ddpUserCtrl;
+  late final TextEditingController _ddpPassCtrl;
+
+  bool _showCredentials = false;
+  bool _clearingCache = false;
+  String _cacheNotice = '';
+  DanmakuCacheStats _cacheStats =
+      const DanmakuCacheStats(count: 0, totalBytes: 0);
+
+  @override
+  void initState() {
+    super.initState();
+    _biliCookieCtrl = TextEditingController(text: widget.settings.bilibiliCookie);
+    _doubanCookieCtrl = TextEditingController(text: widget.settings.doubanCookie);
+    _ddpUserCtrl = TextEditingController(text: widget.settings.dandanplayAccount);
+    _ddpPassCtrl =
+        TextEditingController(text: widget.settings.dandanplayPassword);
+    _showCredentials = widget.settings.hasCredentials;
+    unawaited(_loadCacheStats());
+  }
+
+  @override
+  void didUpdateWidget(covariant _DanmakuEngineConfigSection oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.settings.bilibiliCookie != widget.settings.bilibiliCookie &&
+        _biliCookieCtrl.text != widget.settings.bilibiliCookie) {
+      _biliCookieCtrl.text = widget.settings.bilibiliCookie;
+    }
+    if (oldWidget.settings.doubanCookie != widget.settings.doubanCookie &&
+        _doubanCookieCtrl.text != widget.settings.doubanCookie) {
+      _doubanCookieCtrl.text = widget.settings.doubanCookie;
+    }
+    if (oldWidget.settings.dandanplayAccount !=
+            widget.settings.dandanplayAccount &&
+        _ddpUserCtrl.text != widget.settings.dandanplayAccount) {
+      _ddpUserCtrl.text = widget.settings.dandanplayAccount;
+    }
+    if (oldWidget.settings.dandanplayPassword !=
+            widget.settings.dandanplayPassword &&
+        _ddpPassCtrl.text != widget.settings.dandanplayPassword) {
+      _ddpPassCtrl.text = widget.settings.dandanplayPassword;
+    }
+  }
+
+  @override
+  void dispose() {
+    _biliCookieCtrl.dispose();
+    _doubanCookieCtrl.dispose();
+    _ddpUserCtrl.dispose();
+    _ddpPassCtrl.dispose();
+    super.dispose();
+  }
+
+  Future<void> _loadCacheStats() async {
+    final storage = widget.danmakuService?.storage;
+    if (storage == null || !storage.isInitialized) return;
+    final stats = await storage.getDanmakuCacheStats();
+    if (!mounted) return;
+    setState(() => _cacheStats = stats);
+  }
+
+  Future<void> _clearCache() async {
+    final svc = widget.danmakuService;
+    if (svc == null || _clearingCache) return;
+    setState(() {
+      _clearingCache = true;
+      _cacheNotice = '';
+    });
+    try {
+      final removed = svc.storage.isInitialized
+          ? await svc.storage.clearDanmakuCache(expiredOnly: false)
+          : 0;
+      svc.clearMemoryCache();
+      final stats = svc.storage.isInitialized
+          ? await svc.storage.getDanmakuCacheStats()
+          : const DanmakuCacheStats(count: 0, totalBytes: 0);
+      if (!mounted) return;
+      setState(() {
+        _cacheStats = stats;
+        _clearingCache = false;
+        _cacheNotice = removed > 0 ? '已清空 $removed 集缓存' : '本地缓存已为空';
+      });
+    } catch (_) {
+      if (!mounted) return;
+      setState(() => _clearingCache = false);
+    }
+  }
+
+  void _toggleSource(String key) {
+    final current = List<String>.from(widget.settings.sourceOrder);
+    if (current.contains(key)) {
+      if (current.length <= 1) return; // Always keep at least 1 active source
+      current.remove(key);
+    } else {
+      current.add(key);
+    }
+    widget.onChanged(widget.settings.copyWith(sourceOrder: current));
+  }
+
+  void _applyPreset(List<String> preset) {
+    widget.onChanged(widget.settings.copyWith(sourceOrder: List<String>.from(preset)));
+  }
+
+  void _saveCredentials() {
+    widget.onChanged(
+      widget.settings.copyWith(
+        bilibiliCookie: _biliCookieCtrl.text.trim(),
+        doubanCookie: _doubanCookieCtrl.text.trim(),
+        dandanplayAccount: _ddpUserCtrl.text.trim(),
+        dandanplayPassword: _ddpPassCtrl.text,
+      ),
+    );
+    setState(() => _cacheNotice = '平台凭证已保存');
+  }
+
+  static const _presets = <({String label, List<String> keys})>[
+    (
+      label: '推荐综合',
+      keys: defaultDanmakuSourceOrder,
+    ),
+    (
+      label: '国内官源',
+      keys: ['tencent', 'iqiyi', 'youku', 'imgo', 'bilibili'],
+    ),
+    (
+      label: '动漫专享',
+      keys: ['bilibili', 'dandan', 'bahamut', 'animeko', 'lanerc', '5dm'],
+    ),
+  ];
+
+  static const _categories = <({String id, String title})>[
+    (id: 'aggregator', title: '聚合发现'),
+    (id: 'domestic', title: '国内官源'),
+    (id: 'overseas', title: '海外 / 港台'),
+    (id: 'anime', title: '动漫番剧'),
+  ];
+
+  static final List<String> _allSourceKeys = List<String>.unmodifiable(
+    allBuiltInDanmakuSources.map((s) => s.key),
+  );
+
+  static final Map<String, List<BuiltInDanmakuSourceInfo>> _sourcesByCategory =
+      {
+        for (final cat in _categories)
+          cat.id: List<BuiltInDanmakuSourceInfo>.unmodifiable(
+            allBuiltInDanmakuSources.where((s) => s.category == cat.id),
+          ),
+      };
+
+  @override
+  Widget build(BuildContext context) {
+    final p = context.kineo;
+    final dm = widget.settings;
+    final activeSet = dm.sourceOrder.toSet();
+    final fontSize = widget.compact ? 12.0 : 12.5;
+
+    Widget switchRow({
+      required Key key,
+      required String label,
+      required bool value,
+      required ValueChanged<bool> onToggle,
+    }) {
+      return InkWell(
+        key: key,
+        onTap: () => onToggle(!value),
+        borderRadius: BorderRadius.circular(8),
+        child: Padding(
+          padding: const EdgeInsets.symmetric(vertical: 4, horizontal: 2),
+          child: Row(
+            children: [
+              Expanded(
+                child: Text(
+                  label,
+                  style: TextStyle(color: p.textPrimary, fontSize: fontSize),
+                ),
+              ),
+              SizedBox(
+                height: 28,
+                child: Switch(
+                  value: value,
+                  onChanged: onToggle,
+                  materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                ),
+              ),
+            ],
+          ),
+        ),
+      );
+    }
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        // 1. Core Danmaku Preferences (relocated from SettingsPage)
+        Text(
+          '弹幕偏好',
+          style: TextStyle(
+            color: p.textSecondary,
+            fontSize: fontSize,
+            fontWeight: FontWeight.w700,
+          ),
+        ),
+        const SizedBox(height: 4),
+        switchRow(
+          key: const ValueKey('danmaku_cfg_enabled'),
+          label: '启用弹幕系统',
+          value: dm.enabled,
+          onToggle: (v) => widget.onChanged(dm.copyWith(enabled: v)),
+        ),
+        switchRow(
+          key: const ValueKey('danmaku_cfg_automatch'),
+          label: '自动匹配弹幕',
+          value: dm.autoMatch,
+          onToggle: (v) => widget.onChanged(dm.copyWith(autoMatch: v)),
+        ),
+        switchRow(
+          key: const ValueKey('danmaku_cfg_autoload'),
+          label: '开播时默认自动加载弹幕',
+          value: dm.defaultAutoLoad,
+          onToggle: (v) => widget.onChanged(dm.copyWith(defaultAutoLoad: v)),
+        ),
+        switchRow(
+          key: const ValueKey('danmaku_cfg_heatmap'),
+          label: '启用弹幕密度热力图',
+          value: dm.heatmapEnabled,
+          onToggle: (v) => widget.onChanged(dm.copyWith(heatmapEnabled: v)),
+        ),
+        switchRow(
+          key: const ValueKey('danmaku_cfg_t2s'),
+          label: '弹幕繁体转简体',
+          value: dm.traditionalToSimplified,
+          onToggle: (v) =>
+              widget.onChanged(dm.copyWith(traditionalToSimplified: v)),
+        ),
+        switchRow(
+          key: const ValueKey('danmaku_cfg_preload'),
+          label: '后台预加载下一集弹幕',
+          value: dm.preloadNext,
+          onToggle: (v) => widget.onChanged(dm.copyWith(preloadNext: v)),
+        ),
+        const SizedBox(height: 10),
+
+        // 2. Max Count Per Episode
+        Row(
+          children: [
+            Text(
+              '单集弹幕上限',
+              style: TextStyle(
+                color: p.textSecondary,
+                fontSize: fontSize,
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+            const SizedBox(width: 8),
+            Text(
+              '${dm.maxCount} 条',
+              style: TextStyle(
+                color: p.textPrimary,
+                fontSize: fontSize,
+                fontWeight: FontWeight.w700,
+              ),
+            ),
+          ],
+        ),
+        const SizedBox(height: 6),
+        Wrap(
+          spacing: 6,
+          runSpacing: 6,
+          children: [
+            for (final cap in const [2000, 4000, 6000, 10000, 20000])
+              _MiniChip(
+                key: ValueKey('danmaku_cfg_cap_$cap'),
+                label: '$cap',
+                selected: dm.maxCount == cap,
+                onTap: () => widget.onChanged(dm.copyWith(maxCount: cap)),
+              ),
+          ],
+        ),
+        const SizedBox(height: 14),
+
+        // 3. Built-in Native Danmaku Sources (all 23 danmu_api sources + fallback)
+        Row(
+          children: [
+            Text(
+              '内置弹幕源',
+              style: TextStyle(
+                color: p.textSecondary,
+                fontSize: fontSize,
+                fontWeight: FontWeight.w700,
+              ),
+            ),
+            const SizedBox(width: 8),
+            Text(
+              '已启用 ${activeSet.length} / ${allBuiltInDanmakuSources.length}',
+              style: TextStyle(
+                color: p.red,
+                fontSize: 11.5,
+                fontWeight: FontWeight.w700,
+              ),
+            ),
+          ],
+        ),
+        const SizedBox(height: 6),
+        Wrap(
+          spacing: 6,
+          runSpacing: 6,
+          children: [
+            for (final preset in _presets)
+              _MiniChip(
+                label: preset.label,
+                selected: dm.sourceOrder.length == preset.keys.length &&
+                    preset.keys.every(activeSet.contains),
+                onTap: () => _applyPreset(preset.keys),
+              ),
+            _MiniChip(
+              key: const ValueKey('danmaku_cfg_preset_all'),
+              label: '全部开启',
+              selected: activeSet.length == allBuiltInDanmakuSources.length,
+              onTap: () => _applyPreset(_allSourceKeys),
+            ),
+          ],
+        ),
+        const SizedBox(height: 10),
+        for (final cat in _categories) ...[
+          Text(
+            cat.title,
+            style: TextStyle(
+              color: p.textMuted,
+              fontSize: 11,
+              fontWeight: FontWeight.w600,
+            ),
+          ),
+          const SizedBox(height: 4),
+          Wrap(
+            spacing: 6,
+            runSpacing: 6,
+            children: [
+              for (final src
+                  in _sourcesByCategory[cat.id] ??
+                      const <BuiltInDanmakuSourceInfo>[])
+                _MiniChip(
+                  key: ValueKey('danmaku_src_${src.key}'),
+                  label: src.name,
+                  selected: activeSet.contains(src.key),
+                  onTap: () => _toggleSource(src.key),
+                ),
+            ],
+          ),
+          const SizedBox(height: 8),
+        ],
+        switchRow(
+          key: const ValueKey('danmaku_cfg_fallback'),
+          label: '第三方链接解析兜底 (danmu.icu)',
+          value: dm.enableThirdPartyFallback,
+          onToggle: (v) =>
+              widget.onChanged(dm.copyWith(enableThirdPartyFallback: v)),
+        ),
+        const SizedBox(height: 10),
+
+        // 4. Optional Platform Cookies / DanDanPlay Account (collapsible)
+        InkWell(
+          key: const ValueKey('danmaku_cfg_creds_toggle'),
+          onTap: () => setState(() => _showCredentials = !_showCredentials),
+          borderRadius: BorderRadius.circular(8),
+          child: Container(
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+            decoration: BoxDecoration(
+              color: p.surfaceElevated,
+              borderRadius: BorderRadius.circular(8),
+              border: Border.all(color: p.hairline),
+            ),
+            child: Row(
+              children: [
+                Icon(
+                  Icons.vpn_key_outlined,
+                  size: 15,
+                  color: dm.hasCredentials ? p.red : p.textSecondary,
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    dm.hasCredentials
+                        ? '平台 Cookie / 账号（已配置）'
+                        : '平台 Cookie / 账号（可选）',
+                    style: TextStyle(
+                      color: p.textPrimary,
+                      fontSize: fontSize,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                ),
+                Icon(
+                  _showCredentials
+                      ? Icons.expand_less_rounded
+                      : Icons.expand_more_rounded,
+                  size: 18,
+                  color: p.textSecondary,
+                ),
+              ],
+            ),
+          ),
+        ),
+        if (_showCredentials) ...[
+          const SizedBox(height: 8),
+          TextField(
+            controller: _biliCookieCtrl,
+            style: TextStyle(color: p.textPrimary, fontSize: 12),
+            decoration: const InputDecoration(
+              isDense: true,
+              labelText: 'B站 Cookie（可选）',
+              hintText: 'SESSDATA=...（提升 B 站弹幕完整性）',
+              contentPadding: EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+            ),
+          ),
+          const SizedBox(height: 6),
+          TextField(
+            controller: _doubanCookieCtrl,
+            style: TextStyle(color: p.textPrimary, fontSize: 12),
+            decoration: const InputDecoration(
+              isDense: true,
+              labelText: '豆瓣 Cookie（可选）',
+              hintText: 'bid=...（降低豆瓣搜索限流）',
+              contentPadding: EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+            ),
+          ),
+          const SizedBox(height: 6),
+          Row(
+            children: [
+              Expanded(
+                child: TextField(
+                  controller: _ddpUserCtrl,
+                  style: TextStyle(color: p.textPrimary, fontSize: 12),
+                  decoration: const InputDecoration(
+                    isDense: true,
+                    labelText: '弹弹play 账号',
+                    contentPadding:
+                        EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                  ),
+                ),
+              ),
+              const SizedBox(width: 6),
+              Expanded(
+                child: TextField(
+                  controller: _ddpPassCtrl,
+                  obscureText: true,
+                  style: TextStyle(color: p.textPrimary, fontSize: 12),
+                  decoration: const InputDecoration(
+                    isDense: true,
+                    labelText: '弹弹play 密码',
+                    contentPadding:
+                        EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                  ),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 6),
+          Align(
+            alignment: Alignment.centerRight,
+            child: FilledButton(
+              onPressed: _saveCredentials,
+              style: FilledButton.styleFrom(
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+                minimumSize: const Size(0, 30),
+              ),
+              child: const Text('保存凭证', style: TextStyle(fontSize: 12)),
+            ),
+          ),
+        ],
+        const SizedBox(height: 12),
+
+        // 5. Local Cache Management (relocated from SettingsPage)
+        if (widget.danmakuService != null) ...[
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+            decoration: BoxDecoration(
+              color: p.surfaceElevated,
+              borderRadius: BorderRadius.circular(8),
+              border: Border.all(color: p.hairline),
+            ),
+            child: Row(
+              children: [
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        '本地缓存：${_cacheStats.count} 集 (${formatBytes(_cacheStats.totalBytes)})',
+                        style: TextStyle(
+                          color: p.textPrimary,
+                          fontSize: 11.5,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                      if (_cacheNotice.isNotEmpty)
+                        Text(
+                          _cacheNotice,
+                          style: TextStyle(color: p.red, fontSize: 11),
+                        ),
+                    ],
+                  ),
+                ),
+                OutlinedButton.icon(
+                  key: const ValueKey('danmaku_cfg_clear_cache'),
+                  onPressed: _clearingCache ? null : _clearCache,
+                  style: OutlinedButton.styleFrom(
+                    padding:
+                        const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                    minimumSize: const Size(0, 30),
+                  ),
+                  icon: const Icon(Icons.cleaning_services_outlined, size: 14),
+                  label: Text(
+                    _clearingCache ? '清理中...' : '清空缓存',
+                    style: const TextStyle(fontSize: 11.5),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ],
       ],
     );
   }

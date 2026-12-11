@@ -343,9 +343,12 @@ abstract final class KineoBreakpoints {
 }
 
 abstract final class KineoTheme {
-  static ThemeData dark() => build(brightness: Brightness.dark);
+  static final ThemeData _darkTheme = build(brightness: Brightness.dark);
+  static final ThemeData _lightTheme = build(brightness: Brightness.light);
 
-  static ThemeData light() => build(brightness: Brightness.light);
+  static ThemeData dark() => _darkTheme;
+
+  static ThemeData light() => _lightTheme;
 
   static SystemUiOverlayStyle systemOverlayStyleFor(Brightness brightness) {
     final palette = KineoPalette.forBrightness(brightness);
@@ -407,6 +410,17 @@ abstract final class KineoTheme {
       highlightColor: p.hoverFill,
       focusColor: p.focusFill,
       hoverColor: p.hoverFill,
+      pageTransitionsTheme: PageTransitionsTheme(
+        builders: <TargetPlatform, PageTransitionsBuilder>{
+          TargetPlatform.android: const KineoPageTransitionsBuilder(),
+          TargetPlatform.fuchsia: const KineoPageTransitionsBuilder(),
+          TargetPlatform.iOS:
+              ?const PageTransitionsTheme().builders[TargetPlatform.iOS],
+          TargetPlatform.linux: const KineoPageTransitionsBuilder(),
+          TargetPlatform.macOS: const KineoPageTransitionsBuilder(),
+          TargetPlatform.windows: const KineoPageTransitionsBuilder(),
+        },
+      ),
       appBarTheme: AppBarTheme(
         backgroundColor: Colors.transparent,
         foregroundColor: p.textPrimary,
@@ -653,6 +667,138 @@ abstract final class KineoTheme {
   }
 }
 
+/// Fluid, zero-snapshot cinema page transition used across desktop, TV, and
+/// Android routes. Eliminates `ZoomPageTransitionsBuilder` full-window GPU
+/// snapshot stalls, frozen mid-route frames, and surface scrim flashes.
+class KineoPageTransitionsBuilder extends PageTransitionsBuilder {
+  const KineoPageTransitionsBuilder();
+
+  @override
+  Duration get transitionDuration => const Duration(milliseconds: 260);
+
+  @override
+  Duration get reverseTransitionDuration => const Duration(milliseconds: 200);
+
+  @override
+  Widget buildTransitions<T>(
+    PageRoute<T> route,
+    BuildContext context,
+    Animation<double> animation,
+    Animation<double> secondaryAnimation,
+    Widget child,
+  ) {
+    return _KineoPageTransition(
+      animation: animation,
+      secondaryAnimation: secondaryAnimation,
+      child: child,
+    );
+  }
+}
+
+class _KineoPageTransition extends StatefulWidget {
+  const _KineoPageTransition({
+    required this.animation,
+    required this.secondaryAnimation,
+    required this.child,
+  });
+
+  final Animation<double> animation;
+  final Animation<double> secondaryAnimation;
+  final Widget child;
+
+  @override
+  State<_KineoPageTransition> createState() => _KineoPageTransitionState();
+}
+
+class _KineoPageTransitionState extends State<_KineoPageTransition> {
+  static const Cubic _fluidOutCurve = Cubic(0.22, 1.0, 0.36, 1.0);
+  static final Animatable<Offset> _enterSlideTween = Tween<Offset>(
+    begin: const Offset(0.0, 0.024),
+    end: Offset.zero,
+  );
+  static final Animatable<double> _enterScaleTween = Tween<double>(
+    begin: 0.988,
+    end: 1.0,
+  );
+  static final Animatable<double> _exitScaleTween = Tween<double>(
+    begin: 1.0,
+    end: 0.986,
+  );
+
+  late CurvedAnimation _enterFade;
+  late CurvedAnimation _enterMotion;
+  late CurvedAnimation _exitMotion;
+  late Animation<Offset> _enterSlide;
+  late Animation<double> _enterScale;
+  late Animation<double> _exitScale;
+
+  @override
+  void initState() {
+    super.initState();
+    _initAnimations();
+  }
+
+  void _initAnimations() {
+    _enterFade = CurvedAnimation(
+      parent: widget.animation,
+      curve: const Interval(0.0, 0.72, curve: Curves.easeOutCubic),
+      reverseCurve: const Interval(0.15, 1.0, curve: Curves.easeInCubic),
+    );
+    _enterMotion = CurvedAnimation(
+      parent: widget.animation,
+      curve: _fluidOutCurve,
+      reverseCurve: Curves.easeInCubic,
+    );
+    _exitMotion = CurvedAnimation(
+      parent: widget.secondaryAnimation,
+      curve: Curves.easeOutCubic,
+      reverseCurve: Curves.easeInCubic,
+    );
+    _enterSlide = _enterSlideTween.animate(_enterMotion);
+    _enterScale = _enterScaleTween.animate(_enterMotion);
+    _exitScale = _exitScaleTween.animate(_exitMotion);
+  }
+
+  void _disposeAnimations() {
+    _enterFade.dispose();
+    _enterMotion.dispose();
+    _exitMotion.dispose();
+  }
+
+  @override
+  void didUpdateWidget(covariant _KineoPageTransition oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.animation != widget.animation ||
+        oldWidget.secondaryAnimation != widget.secondaryAnimation) {
+      _disposeAnimations();
+      _initAnimations();
+    }
+  }
+
+  @override
+  void dispose() {
+    _disposeAnimations();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return ScaleTransition(
+      scale: _exitScale,
+      child: FadeTransition(
+        opacity: _enterFade,
+        child: SlideTransition(
+          position: _enterSlide,
+          child: ScaleTransition(
+            scale: _enterScale,
+            child: widget.child,
+          ),
+        ),
+      ),
+    );
+  }
+}
+
 /// Kineo prism emblem + wordmark.
 class KineoBrandMark extends StatelessWidget {
   const KineoBrandMark({
@@ -669,6 +815,8 @@ class KineoBrandMark extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final p = context.kineo;
+    final dpr = MediaQuery.devicePixelRatioOf(context);
+    final iconCacheSize = (logoSize * dpr).round().clamp(48, 160);
     return Row(
       mainAxisSize: MainAxisSize.min,
       children: [
@@ -691,8 +839,9 @@ class KineoBrandMark extends StatelessWidget {
               'assets/logo/kineo_icon.png',
               width: logoSize,
               height: logoSize,
+              cacheWidth: iconCacheSize,
               fit: BoxFit.cover,
-              filterQuality: FilterQuality.high,
+              filterQuality: FilterQuality.medium,
             ),
           ),
         ),

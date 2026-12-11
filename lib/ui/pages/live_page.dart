@@ -29,8 +29,10 @@ class LivePage extends StatefulWidget {
 }
 
 class _LivePageState extends State<LivePage> {
+  static const String _favoritesGroupName = '收藏';
+
   int _selectedSourceIndex = 0;
-  int _selectedGroupIndex = 0;
+  int _selectedGroupIndex = 0; // 0 = 收藏, 1..N = _groups[idx - 1]
   int _requestSeq = 0;
   int _epgSeq = 0;
   int _probeSeq = 0;
@@ -46,7 +48,17 @@ class _LivePageState extends State<LivePage> {
   String _playlistTvgUrl = '';
   String _effectiveEpgUrl = '';
   EpgProgramMap _epgMap = const {};
-  Map<String, LiveLineProbeResult> _probeResults = const {};
+  final Map<String, LiveLineProbeResult> _probeResults = {};
+  final Set<String> _probedGroupNames = {};
+  int _probeVersion = 0;
+  int _lastProbeUiRefreshMs = 0;
+  LiveGroup? _cachedChannelsGroup;
+  bool _cachedSortByLatency = false;
+  int _cachedProbeVersion = -1;
+  List<LiveChannel> _cachedOrderedChannels = const [];
+  List<LiveGroup>? _cachedFavSourceGroups;
+  List<String> _cachedFavIdsSnapshot = const [];
+  LiveGroup _cachedFavGroup = const LiveGroup(name: _favoritesGroupName);
 
   @override
   void initState() {
@@ -67,6 +79,69 @@ class _LivePageState extends State<LivePage> {
     _syncAndLoad();
   }
 
+  List<String> _currentFavoriteIds() {
+    final storage = widget.sourceManager.storage;
+    if (!storage.isInitialized) return const [];
+    return storage.getFavoriteLiveChannelIds();
+  }
+
+  bool _stringListsEqual(List<String> a, List<String> b) {
+    if (identical(a, b)) return true;
+    if (a.length != b.length) return false;
+    for (var i = 0; i < a.length; i++) {
+      if (a[i] != b[i]) return false;
+    }
+    return true;
+  }
+
+  LiveGroup _buildFavoritesGroup(List<String> favIds) {
+    if (favIds.isEmpty || _groups.isEmpty) {
+      _cachedFavSourceGroups = _groups;
+      _cachedFavIdsSnapshot = favIds;
+      return _cachedFavGroup = const LiveGroup(name: _favoritesGroupName);
+    }
+    if (identical(_cachedFavSourceGroups, _groups) &&
+        _stringListsEqual(_cachedFavIdsSnapshot, favIds)) {
+      return _cachedFavGroup;
+    }
+
+    final favSet = favIds.toSet();
+    final matchedById = <String, LiveChannel>{};
+    for (final group in _groups) {
+      for (final ch in group.channels) {
+        final id = ch.favoriteId;
+        if (favSet.contains(id) && !matchedById.containsKey(id)) {
+          matchedById[id] = ch;
+          if (matchedById.length == favSet.length) break;
+        }
+      }
+      if (matchedById.length == favSet.length) break;
+    }
+
+    final ordered = <LiveChannel>[];
+    for (final id in favIds) {
+      final ch = matchedById[id];
+      if (ch != null) ordered.add(ch);
+    }
+    _cachedFavSourceGroups = _groups;
+    _cachedFavIdsSnapshot = favIds;
+    return _cachedFavGroup = LiveGroup(
+      name: _favoritesGroupName,
+      channels: List<LiveChannel>.unmodifiable(ordered),
+    );
+  }
+
+  Future<void> _toggleFavoriteChannel(LiveChannel ch) async {
+    final id = ch.favoriteId;
+    if (id.isEmpty) return;
+    await widget.sourceManager.toggleFavoriteLiveChannel(id);
+    if (mounted) {
+      _cachedFavSourceGroups = null;
+      _cachedChannelsGroup = null;
+      setState(() {});
+    }
+  }
+
   void _syncAndLoad() {
     final sources = widget.sourceManager.liveSources;
     if (sources.isEmpty) {
@@ -76,7 +151,11 @@ class _LivePageState extends State<LivePage> {
         _playlistTvgUrl = '';
         _effectiveEpgUrl = '';
         _epgMap = const {};
-        _probeResults = const {};
+        _probeResults.clear();
+        _probedGroupNames.clear();
+        _probeVersion++;
+        _cachedChannelsGroup = null;
+        _cachedFavSourceGroups = null;
       });
       return;
     }
@@ -92,6 +171,8 @@ class _LivePageState extends State<LivePage> {
       );
       if (nextEpg != _effectiveEpgUrl) {
         unawaited(_loadEpgFeed(nextEpg));
+      } else {
+        setState(() {});
       }
     }
   }
@@ -101,14 +182,18 @@ class _LivePageState extends State<LivePage> {
     _probeSeq++;
     setState(() {
       _selectedSourceIndex = index;
-      _selectedGroupIndex = 0;
+      _selectedGroupIndex = 1;
       _loadedUrl = source.url;
       _playlistTvgUrl = '';
       _isLoading = true;
       _isProbing = false;
       _probedCount = 0;
       _probeTotal = 0;
-      _probeResults = const {};
+      _probeResults.clear();
+      _probedGroupNames.clear();
+      _probeVersion++;
+      _cachedChannelsGroup = null;
+      _cachedFavSourceGroups = null;
       _sortByLatency = false;
       _error = '';
     });
@@ -120,8 +205,13 @@ class _LivePageState extends State<LivePage> {
         source: source,
         playlistTvgUrl: playlist.tvgUrl,
       );
+      _groups = playlist.groups;
+      _cachedFavSourceGroups = null;
+      final favGroup = _buildFavoritesGroup(_currentFavoriteIds());
       setState(() {
         _groups = playlist.groups;
+        _selectedGroupIndex =
+            favGroup.channels.isNotEmpty ? 0 : (playlist.groups.isNotEmpty ? 1 : 0);
         _playlistTvgUrl = playlist.tvgUrl;
         _effectiveEpgUrl = epgUrl;
         _isLoading = false;
@@ -184,6 +274,7 @@ class _LivePageState extends State<LivePage> {
     if (group.channels.isEmpty) return;
 
     final seq = ++_probeSeq;
+    _lastProbeUiRefreshMs = 0;
     setState(() {
       _isProbing = true;
       _probedCount = 0;
@@ -200,16 +291,22 @@ class _LivePageState extends State<LivePage> {
         if (!mounted || seq != _probeSeq) return;
         final ch = group.channels[idx];
         final key = _channelProbeKey(group.name, ch);
-        final next = Map<String, LiveLineProbeResult>.from(_probeResults);
-        next[key] = result;
-        setState(() {
-          _probeResults = next;
-          _probedCount++;
-        });
+        _probeResults[key] = result;
+        _probedGroupNames.add(group.name);
+        _probedCount++;
+        _probeVersion++;
+        final nowMs = DateTime.now().millisecondsSinceEpoch;
+        if (_probedCount == 1 ||
+            _probedCount >= _probeTotal ||
+            nowMs - _lastProbeUiRefreshMs >= 120) {
+          _lastProbeUiRefreshMs = nowMs;
+          setState(() {});
+        }
       },
     );
 
     if (mounted && seq == _probeSeq) {
+      _probeVersion++;
       setState(() => _isProbing = false);
     }
   }
@@ -226,17 +323,16 @@ class _LivePageState extends State<LivePage> {
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              Text(
-                _epgMap.isNotEmpty
-                    ? '当前已加载 ${_epgMap.length} 个频道索引的节目单（本地缓存 6 小时）'
-                    : '填写标准 XMLTV (.xml) 或 GZIP 压缩 (.xml.gz) EPG 订阅地址；若 M3U 头部自带 x-tvg-url 会自动识别。',
-                style: TextStyle(
-                  color: ctx.kineo.textSecondary,
-                  fontSize: 12.5,
-                  height: 1.4,
+              if (_epgMap.isNotEmpty) ...[
+                Text(
+                  '已加载 ${_epgMap.length} 个频道节目单',
+                  style: TextStyle(
+                    color: ctx.kineo.textSecondary,
+                    fontSize: 12.5,
+                  ),
                 ),
-              ),
-              const SizedBox(height: 12),
+                const SizedBox(height: 12),
+              ],
               TextField(
                 controller: ctrl,
                 decoration: const InputDecoration(
@@ -283,6 +379,11 @@ class _LivePageState extends State<LivePage> {
 
   List<LiveChannel> _orderedChannelsFor(LiveGroup group) {
     if (!_sortByLatency) return group.channels;
+    if (identical(_cachedChannelsGroup, group) &&
+        _cachedSortByLatency == _sortByLatency &&
+        _cachedProbeVersion == _probeVersion) {
+      return _cachedOrderedChannels;
+    }
     final indexed = List<({int idx, LiveChannel ch})>.generate(
       group.channels.length,
       (i) => (idx: i, ch: group.channels[i]),
@@ -304,16 +405,41 @@ class _LivePageState extends State<LivePage> {
       }
       return a.idx.compareTo(b.idx);
     });
-    return indexed.map((e) => e.ch).toList();
+    final sorted = indexed.map((e) => e.ch).toList(growable: false);
+    _cachedChannelsGroup = group;
+    _cachedSortByLatency = _sortByLatency;
+    _cachedProbeVersion = _probeVersion;
+    _cachedOrderedChannels = sorted;
+    return sorted;
   }
 
-  void _openLivePlayer(int groupIndex, LiveChannel selectedChannel) {
-    final safeGroupIdx = groupIndex.clamp(0, _groups.length - 1);
-    final group = _groups[safeGroupIdx];
+  void _openLivePlayer(
+    int displayGroupIndex,
+    LiveGroup favGroup,
+    LiveChannel selectedChannel,
+  ) {
+    final hasFavGroup = favGroup.channels.isNotEmpty;
+    final groupsForPlayer = <LiveGroup>[
+      if (hasFavGroup) favGroup,
+      ..._groups,
+    ];
+    if (groupsForPlayer.isEmpty) return;
+
+    final int targetPlayerGroupIdx;
+    final LiveGroup group;
+    if (displayGroupIndex == 0 && hasFavGroup) {
+      targetPlayerGroupIdx = 0;
+      group = favGroup;
+    } else {
+      final realIdx =
+          (displayGroupIndex - 1).clamp(0, _groups.length - 1);
+      group = _groups[realIdx];
+      targetPlayerGroupIdx = hasFavGroup ? realIdx + 1 : realIdx;
+    }
+
     final ordered = _orderedChannelsFor(group);
     final chIdx = ordered.indexWhere((c) => c.name == selectedChannel.name);
-    final groupsForPlayer = List<LiveGroup>.from(_groups);
-    groupsForPlayer[safeGroupIdx] = group.copyWith(channels: ordered);
+    groupsForPlayer[targetPlayerGroupIdx] = group.copyWith(channels: ordered);
 
     // If batch probe found a faster backup line for this channel, start on it!
     final probe = _probeResults[_channelProbeKey(group.name, selectedChannel)];
@@ -328,7 +454,7 @@ class _LivePageState extends State<LivePage> {
         builder: (_) => PlayerPage.live(
           sourceManager: widget.sourceManager,
           liveGroups: groupsForPlayer,
-          initialLiveGroupIndex: safeGroupIdx,
+          initialLiveGroupIndex: targetPlayerGroupIdx,
           initialLiveChannelIndex: chIdx >= 0 ? chIdx : 0,
           initialLiveLineIndex: initialLine,
           liveEpgUrl: _effectiveEpgUrl,
@@ -364,13 +490,7 @@ class _LivePageState extends State<LivePage> {
                   fontWeight: FontWeight.w700,
                 ),
               ),
-              const SizedBox(height: 6),
-              Text(
-                '支持导入 #EXTM3U 或 TVBox #genre# TXT 直播订阅，支持 XMLTV/.gz 节目单与批量测速。',
-                textAlign: TextAlign.center,
-                style: TextStyle(color: p.textSecondary, fontSize: 13.5),
-              ),
-              const SizedBox(height: 18),
+              const SizedBox(height: 16),
               FilledButton.icon(
                 onPressed: widget.onGoSettings,
                 icon: const Icon(Icons.add_rounded),
@@ -382,16 +502,22 @@ class _LivePageState extends State<LivePage> {
       );
     }
 
-    final safeGroupIdx = _groups.isEmpty
-        ? 0
-        : _selectedGroupIndex.clamp(0, _groups.length - 1);
-    final currentGroup = _groups.isNotEmpty ? _groups[safeGroupIdx] : null;
+    final favIds = _currentFavoriteIds();
+    final favIdSet = favIds.isEmpty ? const <String>{} : favIds.toSet();
+    final favGroup = _buildFavoritesGroup(favIds);
+    final totalTabs = _groups.isEmpty ? 0 : _groups.length + 1;
+    final safeTabIdx =
+        totalTabs == 0 ? 0 : _selectedGroupIndex.clamp(0, totalTabs - 1);
+    final isFavoritesTab = totalTabs > 0 && safeTabIdx == 0;
+    final currentGroup = totalTabs == 0
+        ? null
+        : (isFavoritesTab ? favGroup : _groups[safeTabIdx - 1]);
     final channels =
         currentGroup != null ? _orderedChannelsFor(currentGroup) : const <LiveChannel>[];
-    final hasGroupProbes = currentGroup != null &&
-        currentGroup.channels.any(
-          (ch) => _probeResults.containsKey(_channelProbeKey(currentGroup.name, ch)),
-        );
+    final hasGroupProbes =
+        currentGroup != null && _probedGroupNames.contains(currentGroup.name);
+    final logoCacheSize =
+        (36 * MediaQuery.devicePixelRatioOf(context)).round().clamp(48, 128);
     final now = DateTime.now();
 
     final viewPadding = MediaQuery.paddingOf(context);
@@ -447,7 +573,9 @@ class _LivePageState extends State<LivePage> {
                   : OutlinedButton.icon(
                       key: const ValueKey('live_batch_probe_btn'),
                       style: useSingleRow ? null : compactBtnStyle,
-                      onPressed: () => _toggleBatchProbe(currentGroup),
+                      onPressed: currentGroup.channels.isEmpty
+                          ? null
+                          : () => _toggleBatchProbe(currentGroup),
                       icon: _isProbing
                           ? SizedBox(
                               width: 14,
@@ -588,14 +716,43 @@ class _LivePageState extends State<LivePage> {
               height: 46,
               child: ListView.separated(
                 scrollDirection: Axis.horizontal,
+                addAutomaticKeepAlives: false,
                 padding: const EdgeInsets.symmetric(vertical: 4),
-                itemCount: _groups.length,
+                itemCount: totalTabs,
                 separatorBuilder: (_, _) => const SizedBox(width: 8),
-                itemBuilder: (_, idx) {
-                  final g = _groups[idx];
-                  final selected = idx == safeGroupIdx;
+                itemBuilder: (_, tabIdx) {
+                  final selected = tabIdx == safeTabIdx;
+                  if (tabIdx == 0) {
+                    return KineoFocusPill(
+                      key: const ValueKey('live_group_favorites'),
+                      label: '$_favoritesGroupName (${favGroup.channels.length})',
+                      selected: selected,
+                      autoSelectOnFocus: true,
+                      fontSize: 12.5,
+                      borderRadius: 10,
+                      selectedColor: p.secondarySelectedBg,
+                      leading: Icon(
+                        favGroup.channels.isNotEmpty
+                            ? Icons.star_rounded
+                            : Icons.star_outline_rounded,
+                        size: 14,
+                        color: favGroup.channels.isNotEmpty
+                            ? p.gold
+                            : (selected
+                                ? p.secondarySelectedFg
+                                : p.textSecondary),
+                      ),
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 14,
+                        vertical: 8,
+                      ),
+                      onSelect: () => setState(() => _selectedGroupIndex = 0),
+                    );
+                  }
+                  final realIdx = tabIdx - 1;
+                  final g = _groups[realIdx];
                   return KineoFocusPill(
-                    key: ValueKey('live_group_${g.name}_$idx'),
+                    key: ValueKey('live_group_${g.name}_$realIdx'),
                     label: '${g.name} (${g.channels.length})',
                     selected: selected,
                     autoSelectOnFocus: true,
@@ -606,7 +763,8 @@ class _LivePageState extends State<LivePage> {
                       horizontal: 14,
                       vertical: 8,
                     ),
-                    onSelect: () => setState(() => _selectedGroupIndex = idx),
+                    onSelect: () =>
+                        setState(() => _selectedGroupIndex = tabIdx),
                   );
                 },
               ),
@@ -634,18 +792,51 @@ class _LivePageState extends State<LivePage> {
                               style: TextStyle(color: p.textSecondary),
                             ),
                           )
+                        : channels.isEmpty && isFavoritesTab
+                            ? Center(
+                                child: Column(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    Icon(
+                                      Icons.star_outline_rounded,
+                                      size: 44,
+                                      color: p.textMuted,
+                                    ),
+                                    const SizedBox(height: 10),
+                                    Text(
+                                      '暂无收藏频道',
+                                      style: TextStyle(
+                                        color: p.textPrimary,
+                                        fontSize: 15,
+                                        fontWeight: FontWeight.w700,
+                                      ),
+                                    ),
+                                    const SizedBox(height: 6),
+                                    Text(
+                                      '点击任意频道卡片右上角星标即可收藏并置顶',
+                                      style: TextStyle(
+                                        color: p.textSecondary,
+                                        fontSize: 12.5,
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              )
                         : GridView.builder(
                             padding: const EdgeInsets.only(bottom: 32),
+                            addAutomaticKeepAlives: false,
                             gridDelegate:
                                 SliverGridDelegateWithMaxCrossAxisExtent(
-                              maxCrossAxisExtent: isWide ? 268 : 205,
+                              maxCrossAxisExtent: isWide ? 278 : 208,
                               mainAxisSpacing: 12,
                               crossAxisSpacing: 12,
-                              childAspectRatio: 2.15,
+                              childAspectRatio: isWide ? 2.15 : 2.02,
                             ),
                             itemCount: channels.length,
                             itemBuilder: (_, idx) {
                               final ch = channels[idx];
+                              final channelNo = idx + 1;
+                              final isFav = favIdSet.contains(ch.favoriteId);
                               final probe = _probeResults[
                                   _channelProbeKey(currentGroup.name, ch)];
                               final epg = _epgMap.isNotEmpty
@@ -659,15 +850,16 @@ class _LivePageState extends State<LivePage> {
                                   : null;
                               final curProg = epg?.currentProgram;
                               return KineoFocusableBox(
-                                onTap: () => _openLivePlayer(safeGroupIdx, ch),
+                                onTap: () =>
+                                    _openLivePlayer(safeTabIdx, favGroup, ch),
                                 builder: (_, focused, hovered) => AnimatedScale(
                                   scale: focused ? 1.03 : 1.0,
                                   duration: const Duration(milliseconds: 140),
                                   child: AnimatedContainer(
                                     duration: const Duration(milliseconds: 150),
                                     padding: const EdgeInsets.symmetric(
-                                      horizontal: 13,
-                                      vertical: 10,
+                                      horizontal: 11,
+                                      vertical: 8,
                                     ),
                                     decoration: BoxDecoration(
                                       color: focused || hovered
@@ -693,8 +885,23 @@ class _LivePageState extends State<LivePage> {
                                     ),
                                     child: Row(
                                       children: [
-                                        _buildChannelAvatar(p, ch),
-                                        const SizedBox(width: 11),
+                                        Column(
+                                          mainAxisAlignment:
+                                              MainAxisAlignment.center,
+                                          children: [
+                                            _buildChannelAvatar(
+                                              p,
+                                              ch,
+                                              logoCacheSize,
+                                            ),
+                                            const SizedBox(height: 3),
+                                            _buildChannelNumberBadge(
+                                              p,
+                                              channelNo,
+                                            ),
+                                          ],
+                                        ),
+                                        const SizedBox(width: 10),
                                         Expanded(
                                           child: Column(
                                             mainAxisAlignment:
@@ -721,28 +928,51 @@ class _LivePageState extends State<LivePage> {
                                                     ),
                                                   ),
                                                   if (probe != null) ...[
-                                                    const SizedBox(width: 6),
+                                                    const SizedBox(width: 4),
                                                     _buildProbeBadge(p, probe),
                                                   ],
+                                                  const SizedBox(width: 2),
+                                                  _buildFavoriteStarButton(
+                                                    p,
+                                                    ch,
+                                                    isFav: isFav,
+                                                  ),
                                                 ],
                                               ),
-                                              const SizedBox(height: 3),
-                                              Text(
-                                                curProg != null
-                                                    ? '${curProg.startTimeShort} ${curProg.title}'
-                                                    : (ch.urls.length > 1
-                                                        ? '${ch.urls.length} 条备用线路'
-                                                        : '高清直播流'),
-                                                maxLines: 1,
-                                                overflow: TextOverflow.ellipsis,
-                                                style: TextStyle(
-                                                  color: curProg != null
-                                                      ? p.textPrimary
-                                                          .withValues(alpha: 0.78)
-                                                      : p.textSecondary,
-                                                  fontSize: 11.5,
+                                              if (curProg != null ||
+                                                  ch.urls.length > 1 ||
+                                                  ch.supportsCatchup) ...[
+                                                const SizedBox(height: 3),
+                                                Row(
+                                                  children: [
+                                                    if (ch.supportsCatchup) ...[
+                                                      _buildCatchupBadge(p),
+                                                      const SizedBox(width: 5),
+                                                    ],
+                                                    Expanded(
+                                                      child: Text(
+                                                        curProg != null
+                                                            ? '${curProg.startTimeShort} ${curProg.title}'
+                                                            : (ch.urls.length > 1
+                                                                ? '${ch.urls.length} 条线路'
+                                                                : '支持回看'),
+                                                        maxLines: 1,
+                                                        overflow: TextOverflow
+                                                            .ellipsis,
+                                                        style: TextStyle(
+                                                          color: curProg != null
+                                                              ? p.textPrimary
+                                                                  .withValues(
+                                                                    alpha: 0.78,
+                                                                  )
+                                                              : p.textSecondary,
+                                                          fontSize: 11.5,
+                                                        ),
+                                                      ),
+                                                    ),
+                                                  ],
                                                 ),
-                                              ),
+                                              ],
                                               if (curProg != null) ...[
                                                 const SizedBox(height: 4),
                                                 ClipRRect(
@@ -777,15 +1007,84 @@ class _LivePageState extends State<LivePage> {
     );
   }
 
-  Widget _buildChannelAvatar(KineoPalette p, LiveChannel ch) {
+  Widget _buildChannelNumberBadge(KineoPalette p, int channelNo) {
+    final label =
+        channelNo < 100 ? channelNo.toString().padLeft(2, '0') : '$channelNo';
+    return Container(
+      key: ValueKey('live_channel_num_$channelNo'),
+      padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1),
+      decoration: BoxDecoration(
+        color: p.surfaceElevated,
+        borderRadius: BorderRadius.circular(5),
+        border: Border.all(color: p.hairline),
+      ),
+      child: Text(
+        label,
+        style: TextStyle(
+          color: p.textSecondary,
+          fontSize: 9.5,
+          fontWeight: FontWeight.w700,
+          fontFeatures: const [FontFeature.tabularFigures()],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildCatchupBadge(KineoPalette p) {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 1),
+      decoration: BoxDecoration(
+        color: p.gold.withValues(alpha: p.isDark ? 0.16 : 0.14),
+        borderRadius: BorderRadius.circular(4),
+        border: Border.all(color: p.gold.withValues(alpha: 0.45)),
+      ),
+      child: Text(
+        '回看',
+        style: TextStyle(
+          color: p.gold,
+          fontSize: 9.5,
+          fontWeight: FontWeight.w700,
+        ),
+      ),
+    );
+  }
+
+  Widget _buildFavoriteStarButton(
+    KineoPalette p,
+    LiveChannel ch, {
+    required bool isFav,
+  }) {
+    return Tooltip(
+      message: isFav ? '取消收藏' : '收藏频道',
+      child: GestureDetector(
+        key: ValueKey('live_fav_btn_${ch.favoriteId}'),
+        behavior: HitTestBehavior.opaque,
+        onTap: () => unawaited(_toggleFavoriteChannel(ch)),
+        child: Padding(
+          padding: const EdgeInsets.all(3),
+          child: Icon(
+            isFav ? Icons.star_rounded : Icons.star_outline_rounded,
+            size: 17,
+            color: isFav ? p.gold : p.textMuted,
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildChannelAvatar(
+    KineoPalette p,
+    LiveChannel ch,
+    int logoCacheSize,
+  ) {
     final fallback = Container(
-      width: 36,
-      height: 36,
+      width: 34,
+      height: 34,
       decoration: BoxDecoration(
         color: p.red.withValues(alpha: p.isDark ? 0.16 : 0.10),
-        borderRadius: BorderRadius.circular(10),
+        borderRadius: BorderRadius.circular(9),
       ),
-      child: Icon(Icons.live_tv_rounded, color: p.red, size: 19),
+      child: Icon(Icons.live_tv_rounded, color: p.red, size: 18),
     );
     final logo = ch.logoUrl.trim();
     if (logo.isEmpty ||
@@ -793,19 +1092,21 @@ class _LivePageState extends State<LivePage> {
       return fallback;
     }
     return ClipRRect(
-      borderRadius: BorderRadius.circular(10),
+      borderRadius: BorderRadius.circular(9),
       child: Container(
-        width: 36,
-        height: 36,
+        width: 34,
+        height: 34,
         color: p.surfaceElevated,
-        padding: const EdgeInsets.all(4),
+        padding: const EdgeInsets.all(3),
         child: CachedNetworkImage(
           imageUrl: logo,
+          memCacheWidth: logoCacheSize,
+          maxWidthDiskCache: 160,
           fit: BoxFit.contain,
           errorWidget: (_, _, _) => Icon(
             Icons.live_tv_rounded,
             color: p.red,
-            size: 18,
+            size: 17,
           ),
         ),
       ),

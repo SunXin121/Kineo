@@ -56,6 +56,12 @@ class _SearchPageState extends State<SearchPage> {
   StreamSubscription<SearchChunk>? _searchSub;
   Timer? _suggestDebounce;
   final List<SearchChunk> _chunks = [];
+  int _chunksVersion = 0;
+  int _cachedFilterVersion = -1;
+  String _cachedFilterSite = '';
+  List<VodItem> _cachedFilteredItems = const [];
+  Map<String, bool> _panBySiteKey = const {};
+  int _cachedTotalCount = 0;
   final Set<String> _brokenPosterUrls = {};
   final Map<String, String> _doubanBackfilledPosters = {};
   final Set<String> _doubanAttemptedKeys = {};
@@ -236,6 +242,7 @@ class _SearchPageState extends State<SearchPage> {
       _isSearching = true;
       _selectedSiteFilter = '';
       _chunks.clear();
+      _chunksVersion++;
       _brokenPosterUrls.clear();
       _doubanBackfilledPosters.clear();
       _doubanAttemptedKeys.clear();
@@ -310,6 +317,7 @@ class _SearchPageState extends State<SearchPage> {
     _chunks
       ..clear()
       ..addAll(backfilled);
+    _chunksVersion++;
   }
 
   void _handlePosterInvalid(String badUrl) {
@@ -397,20 +405,39 @@ class _SearchPageState extends State<SearchPage> {
     return '';
   }
 
-  List<VodItem> get _filteredItems {
+  void _ensureFilteredCache() {
+    if (_cachedFilterVersion == _chunksVersion &&
+        _cachedFilterSite == _selectedSiteFilter) {
+      return;
+    }
     final out = <VodItem>[];
+    final panMap = <String, bool>{};
+    var total = 0;
     for (final chunk in _chunks) {
+      panMap[chunk.siteKey] = chunk.isPanSite;
+      total += chunk.items.length;
       if (_selectedSiteFilter.isNotEmpty &&
           chunk.siteKey != _selectedSiteFilter) {
         continue;
       }
       out.addAll(chunk.items);
     }
-    return out;
+    _cachedFilteredItems = out;
+    _panBySiteKey = panMap;
+    _cachedTotalCount = total;
+    _cachedFilterVersion = _chunksVersion;
+    _cachedFilterSite = _selectedSiteFilter;
   }
 
-  int get _totalResultCount =>
-      _chunks.fold<int>(0, (sum, c) => sum + c.items.length);
+  List<VodItem> get _filteredItems {
+    _ensureFilteredCache();
+    return _cachedFilteredItems;
+  }
+
+  int get _totalResultCount {
+    _ensureFilteredCache();
+    return _cachedTotalCount;
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -459,9 +486,7 @@ class _SearchPageState extends State<SearchPage> {
                           onSubmitted: _startSearch,
                           style: TextStyle(color: p.textPrimary),
                           decoration: InputDecoration(
-                            hintText: widget.sourceManager.hasCloudDriveBound
-                                ? '搜索片名、剧集、演员（已绑网盘，4K 源优先置顶）'
-                                : '搜索片名、剧集、演员（支持拼音首字母如 QYN）',
+                            hintText: '搜索片名、剧集、演员',
                             prefixIcon: Icon(
                               Icons.search_rounded,
                               color: p.textSecondary,
@@ -606,8 +631,8 @@ class _SearchPageState extends State<SearchPage> {
                                   PinyinSuggestService.isPinyinInitialQuery(
                                     _activeKeyword,
                                   )
-                              ? '猜你想搜（点选中文片名直搜）'
-                              : '拼音首字母联想',
+                              ? '猜你想搜'
+                              : '拼音联想',
                           style: TextStyle(
                             color: p.textSecondary,
                             fontSize: 12,
@@ -835,7 +860,7 @@ class _SearchPageState extends State<SearchPage> {
                         ),
                         const SizedBox(height: 10),
                         Text(
-                          '输入关键词，全站实时并发搜索 4K 影片',
+                          '输入关键词搜索影片',
                           style: TextStyle(color: p.textSecondary),
                         ),
                       ],
@@ -858,7 +883,7 @@ class _SearchPageState extends State<SearchPage> {
                       mainAxisSize: MainAxisSize.min,
                       children: [
                         Text(
-                          '未找到匹配影片，请尝试更简短的关键词或检查已启用的站源',
+                          '未找到匹配影片',
                           style: TextStyle(color: p.textSecondary),
                         ),
                         const SizedBox(height: 12),
@@ -890,10 +915,8 @@ class _SearchPageState extends State<SearchPage> {
                   delegate: SliverChildBuilderDelegate(
                     (_, idx) {
                       final item = results[idx];
-                      final chunk = _chunks.cast<SearchChunk?>().firstWhere(
-                            (c) => c?.siteKey == item.siteKey,
-                            orElse: () => null,
-                          );
+                      final isPan = _panBySiteKey[item.siteKey] ??
+                          widget.sourceManager.isPanSiteKey(item.siteKey);
                       return PosterCard(
                         focusNode: idx == 0 ? _firstResultFocusNode : null,
                         title: item.title,
@@ -902,13 +925,13 @@ class _SearchPageState extends State<SearchPage> {
                         score: item.score,
                         siteBadge: item.siteName,
                         playSources: item.playSources,
-                        isPanSource: chunk?.isPanSite ??
-                            widget.sourceManager.isPanSiteKey(item.siteKey),
+                        isPanSource: isPan,
                         onPosterInvalid: _handlePosterInvalid,
                         onTap: () => widget.onOpenDetail(item),
                       );
                     },
                     childCount: results.length,
+                    addAutomaticKeepAlives: false,
                   ),
                 ),
               ),
@@ -964,46 +987,49 @@ class _SiteFilterHeaderDelegate extends SliverPersistentHeaderDelegate {
           bottom: BorderSide(color: p.hairline, width: 0.6),
         ),
       ),
-      child: ListView(
+      child: ListView.separated(
         scrollDirection: Axis.horizontal,
+        addAutomaticKeepAlives: false,
         padding: EdgeInsets.fromLTRB(
           horizontalPadding,
           4,
           horizontalPadding + rightInset,
           4,
         ),
-        children: [
-          KineoFocusPill(
-            key: const ValueKey('search_site_all'),
-            label: '全部 ($totalResultCount)',
-            selected: selectedSiteFilter.isEmpty,
-            autoSelectOnFocus: true,
-            fontSize: 12.5,
-            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 5),
-            onSelect: () => onSelectFilter(''),
-          ),
-          for (final chunk in chunks) ...[
-            const SizedBox(width: 8),
-            KineoFocusPill(
-              key: ValueKey('search_site_${chunk.siteKey}'),
-              leading: chunk.isPanSite
-                  ? Icon(
-                      Icons.cloud_done_rounded,
-                      size: 14,
-                      color: selectedSiteFilter == chunk.siteKey
-                          ? p.goldOnMedia
-                          : p.gold,
-                    )
-                  : null,
-              label: '${chunk.siteName} (${chunk.items.length})',
-              selected: selectedSiteFilter == chunk.siteKey,
+        itemCount: chunks.length + 1,
+        separatorBuilder: (_, _) => const SizedBox(width: 8),
+        itemBuilder: (_, idx) {
+          if (idx == 0) {
+            return KineoFocusPill(
+              key: const ValueKey('search_site_all'),
+              label: '全部 ($totalResultCount)',
+              selected: selectedSiteFilter.isEmpty,
               autoSelectOnFocus: true,
               fontSize: 12.5,
               padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 5),
-              onSelect: () => onSelectFilter(chunk.siteKey),
-            ),
-          ],
-        ],
+              onSelect: () => onSelectFilter(''),
+            );
+          }
+          final chunk = chunks[idx - 1];
+          return KineoFocusPill(
+            key: ValueKey('search_site_${chunk.siteKey}'),
+            leading: chunk.isPanSite
+                ? Icon(
+                    Icons.cloud_done_rounded,
+                    size: 14,
+                    color: selectedSiteFilter == chunk.siteKey
+                        ? p.goldOnMedia
+                        : p.gold,
+                  )
+                : null,
+            label: '${chunk.siteName} (${chunk.items.length})',
+            selected: selectedSiteFilter == chunk.siteKey,
+            autoSelectOnFocus: true,
+            fontSize: 12.5,
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 5),
+            onSelect: () => onSelectFilter(chunk.siteKey),
+          );
+        },
       ),
     );
   }

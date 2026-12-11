@@ -75,6 +75,10 @@ class DuanjuEngine {
   final PanSiteEngine panSiteEngine;
 
   List<DuanjuSourceInfo>? _memDetected;
+  Future<List<DuanjuSourceInfo>>? _inFlightDetect;
+
+  static final RegExp _normTitleStripRe =
+      RegExp(r'[\s\-_·•《》【】\[\]\(\)（）]+');
 
   static const List<String> _duanjuKeywords = [
     '短剧',
@@ -121,49 +125,67 @@ class DuanjuEngine {
         _memDetected = cached;
         return cached;
       }
+      if (allowNetworkProbe && _inFlightDetect != null) {
+        return _inFlightDetect!;
+      }
     }
 
-    final detected = <DuanjuSourceInfo>[];
-    var cursor = 0;
+    Future<List<DuanjuSourceInfo>> runProbe() async {
+      final detected = <DuanjuSourceInfo>[];
+      var cursor = 0;
 
-    Future<void> worker() async {
-      while (true) {
-        final idx = cursor++;
-        if (idx >= enabledSites.length) return;
-        final site = enabledSites[idx];
-        final found = await _probeSingleSite(
-          site,
-          forceRefresh: forceRefresh,
-          allowNetworkProbe: allowNetworkProbe,
-          timeout: perSiteTimeout,
-        );
-        if (found != null) {
-          detected.add(found);
+      Future<void> worker() async {
+        while (true) {
+          final idx = cursor++;
+          if (idx >= enabledSites.length) return;
+          final site = enabledSites[idx];
+          final found = await _probeSingleSite(
+            site,
+            forceRefresh: forceRefresh,
+            allowNetworkProbe: allowNetworkProbe,
+            timeout: perSiteTimeout,
+          );
+          if (found != null) {
+            detected.add(found);
+          }
         }
       }
-    }
 
-    final workerCount = min(concurrency.clamp(1, 8), enabledSites.length);
-    await Future.wait(List.generate(workerCount, (_) => worker()));
+      final workerCount = min(concurrency.clamp(1, 8), enabledSites.length);
+      await Future.wait(List.generate(workerCount, (_) => worker()));
 
-    // Preserve user's site ordering.
-    final orderIndex = {
-      for (var i = 0; i < enabledSites.length; i++) enabledSites[i].key: i,
-    };
-    detected.sort(
-      (a, b) => (orderIndex[a.siteKey] ?? 9999)
-          .compareTo(orderIndex[b.siteKey] ?? 9999),
-    );
+      // Preserve user's site ordering.
+      final orderIndex = {
+        for (var i = 0; i < enabledSites.length; i++) enabledSites[i].key: i,
+      };
+      detected.sort(
+        (a, b) => (orderIndex[a.siteKey] ?? 9999)
+            .compareTo(orderIndex[b.siteKey] ?? 9999),
+      );
 
-    if (allowNetworkProbe || detected.isNotEmpty) {
-      _memDetected = List<DuanjuSourceInfo>.unmodifiable(detected);
-      if (storage.isInitialized && (allowNetworkProbe || detected.isNotEmpty)) {
-        await storage.saveDuanjuSourcesCacheRaw(
-          jsonEncode(detected.map((d) => d.toJson()).toList()),
-        );
+      final result = List<DuanjuSourceInfo>.unmodifiable(detected);
+      if (allowNetworkProbe || detected.isNotEmpty) {
+        _memDetected = result;
+        if (storage.isInitialized) {
+          await storage.saveDuanjuSourcesCacheRaw(
+            jsonEncode(detected.map((d) => d.toJson()).toList()),
+          );
+        }
       }
+      return result;
     }
-    return List<DuanjuSourceInfo>.unmodifiable(detected);
+
+    if (!forceRefresh && allowNetworkProbe) {
+      late final Future<List<DuanjuSourceInfo>> task;
+      task = runProbe().whenComplete(() {
+        if (identical(_inFlightDetect, task)) {
+          _inFlightDetect = null;
+        }
+      });
+      _inFlightDetect = task;
+      return task;
+    }
+    return runProbe();
   }
 
   /// Fetches aggregated, title-deduplicated short-drama recommendations from
@@ -320,9 +342,6 @@ class DuanjuEngine {
   }
 
   static String _normalizeDuanjuTitle(String raw) {
-    return raw
-        .trim()
-        .toLowerCase()
-        .replaceAll(RegExp(r'[\s\-_·•《》【】\[\]\(\)（）]+'), '');
+    return raw.trim().toLowerCase().replaceAll(_normTitleStripRe, '');
   }
 }

@@ -241,11 +241,12 @@ class _KineoFocusPillState extends State<KineoFocusPill> {
         ? selectedFg
         : (_focused ? p.textEmphasis : p.textPrimary);
 
-    return Focus(
-      focusNode: widget.focusNode,
-      canRequestFocus: true,
-      skipTraversal: false,
-      onFocusChange: _handleFocusChange,
+    return RepaintBoundary(
+      child: Focus(
+        focusNode: widget.focusNode,
+        canRequestFocus: true,
+        skipTraversal: false,
+        onFocusChange: _handleFocusChange,
       onKeyEvent: (node, event) {
         KineoFocusNavigationTracker.recordKeyEvent(event);
         final customResult = widget.onKeyEvent?.call(node, event);
@@ -330,6 +331,7 @@ class _KineoFocusPillState extends State<KineoFocusPill> {
           ),
         ),
       ),
+    ),
     );
   }
 }

@@ -1,3 +1,5 @@
+import 'dart:async';
+import 'dart:collection';
 import 'dart:convert';
 import 'dart:math';
 import 'dart:typed_data';
@@ -99,10 +101,18 @@ class BaiduDriveEngine {
 
   static const String tempFolderName = 'Kineo_Temp';
   static const String tempFolderPath = '/Kineo_Temp';
+  static const String _subtitleTempSubfolder = '_subs';
   static const int _maxTempSeriesDirs = 4;
+  static const int _maxSubtitleTempDirs = 12;
   static const int _maxFilesPerSeries = 8;
+  static const int _transferredCacheTtlMs = 20 * 60 * 1000;
+  static const int _maxTransferredCacheEntries = 64;
   static const int _maxDirDepth = 6;
   static const int _maxVisitedDirs = 40;
+  static const int _maxParallelDirWalks = 4;
+  static const int _tokenCacheTtlMs = 60 * 1000;
+  static const int _accountCacheTtlMs = 60 * 1000;
+  static const int _shareListCacheTtlMs = 45 * 1000;
   static const String _diskReferer = 'https://pan.baidu.com/disk/home';
   static const String _panOrigin = 'https://pan.baidu.com';
   static const String netdiskUserAgent = 'netdisk;pan.baidu.com';
@@ -121,9 +131,69 @@ class BaiduDriveEngine {
     r'(?:[?&#]pwd=)([A-Za-z0-9]{4,8})',
     caseSensitive: false,
   );
+  static final RegExp _cookieNewlineRegex = RegExp(r'[\r\n]+');
+  static final RegExp _bdussRegex =
+      RegExp(r'(?:^|;\s*)BDUSS=[^;\s]+', caseSensitive: false);
+  static final RegExp _invalidFolderCharsRegex =
+      RegExp(r'[\\/:*?"<>|\r\n\t]+');
+  static final RegExp _nonAsciiFolderCharsRegex = RegExp(r'[^A-Za-z0-9_-]+');
+  static final RegExp _baiduCopySuffixRegex = RegExp(r'\s*\(\d+\)$');
+  static final RegExp _htmlBdstokenRegex =
+      RegExp(r'''"bdstoken"\s*:\s*"([A-Za-z0-9]+)"''');
+  static final List<RegExp> _inlineHtmlJsonPatterns = <RegExp>[
+    RegExp(r'locals\.mset\((\{[\s\S]*?\})\)\s*;'),
+    RegExp(r'yunData\.setData\((\{[\s\S]*?\})\)\s*;'),
+  ];
 
   final HttpClient _http;
   final Random _random = Random();
+
+  final LinkedHashMap<
+      String,
+      ({
+        String bdstoken,
+        String cookie,
+        int expiresAtMs,
+      })> _bdstokenCache = LinkedHashMap<
+      String,
+      ({
+        String bdstoken,
+        String cookie,
+        int expiresAtMs,
+      })>();
+  final Map<String, Future<({String bdstoken, String cookie})>>
+      _inFlightBdstoken =
+      <String, Future<({String bdstoken, String cookie})>>{};
+
+  final LinkedHashMap<String, ({CloudAccountInfo? info, int expiresAtMs})>
+      _accountCache =
+      LinkedHashMap<String, ({CloudAccountInfo? info, int expiresAtMs})>();
+  final Map<String, Future<CloudAccountInfo?>> _inFlightAccount =
+      <String, Future<CloudAccountInfo?>>{};
+
+  final LinkedHashMap<
+      String,
+      ({
+        BaiduShareListResult result,
+        String updatedCookie,
+        int expiresAtMs,
+      })> _shareListCache = LinkedHashMap<
+      String,
+      ({
+        BaiduShareListResult result,
+        String updatedCookie,
+        int expiresAtMs,
+      })>();
+  final Map<
+      String,
+      Future<({BaiduShareListResult result, String updatedCookie})>>
+      _inFlightShareList = <String,
+          Future<({BaiduShareListResult result, String updatedCookie})>>{};
+  final LinkedHashMap<
+      String,
+      ({BaiduShareFile file, String dirPath, int expiresAtMs})>
+      _transferredFileCache = LinkedHashMap<
+          String, ({BaiduShareFile file, String dirPath, int expiresAtMs})>();
 
   static ({String surl, String passcode})? parseShareUrl(String url) {
     final trimmed = url
@@ -305,23 +375,70 @@ class BaiduDriveEngine {
 
   /// Cleans user-pasted Cookie strings (strips `Cookie:` prefix and newlines).
   static String normalizeCookieInput(String raw) {
-    var cleaned = raw.replaceAll(RegExp(r'[\r\n]+'), '; ').trim();
-    if (cleaned.toLowerCase().startsWith('cookie:')) {
-      cleaned = cleaned.substring('cookie:'.length).trim();
+    var cleaned = raw.contains('\n') || raw.contains('\r')
+        ? raw.replaceAll(_cookieNewlineRegex, '; ').trim()
+        : raw.trim();
+    if (cleaned.length >= 7 &&
+        cleaned.substring(0, 7).toLowerCase() == 'cookie:') {
+      cleaned = cleaned.substring(7).trim();
     }
     return cleaned;
   }
 
-  static bool hasBduss(String cookie) =>
-      RegExp(r'(?:^|;\s*)BDUSS=[^;\s]+', caseSensitive: false)
-          .hasMatch(cookie);
+  static bool hasBduss(String cookie) => _bdussRegex.hasMatch(cookie);
 
   static String sanitizeSeriesFolderName(String raw) {
     final cleaned = TitleCleaner.cleanTitle(raw)
-        .replaceAll(RegExp(r'[\\/:*?"<>|\r\n\t]+'), '_')
+        .replaceAll(_invalidFolderCharsRegex, '_')
         .trim();
     if (cleaned.isEmpty) return 'default';
     return cleaned.length > 48 ? cleaned.substring(0, 48).trim() : cleaned;
+  }
+
+  /// Builds a collision-free ASCII `/Kineo_Temp` subfolder name scoped strictly
+  /// to a single cloud share file (`surl` + `fsId`), preventing different shows,
+  /// shares, or quality/season folders with generic filenames like `11.mkv` or
+  /// `01.mp4` from ever colliding and replaying a previously watched video.
+  static String buildScopedTempFolderName({
+    required String surl,
+    required String fsId,
+    String shareId = '',
+    bool isSubtitle = false,
+  }) {
+    final prefix = isSubtitle ? 'sub' : 'v';
+    final rawShare = shortSurlForApi(canonicalSurlForUrl(surl))
+        .replaceAll(_nonAsciiFolderCharsRegex, '');
+    final fallbackShare =
+        shareId.trim().replaceAll(_nonAsciiFolderCharsRegex, '');
+    final shareToken = rawShare.isNotEmpty
+        ? rawShare
+        : (fallbackShare.isNotEmpty ? fallbackShare : 'share');
+    final fileToken = fsId.trim().replaceAll(_nonAsciiFolderCharsRegex, '');
+    final rawName = fileToken.isNotEmpty
+        ? '${prefix}_${shareToken}_$fileToken'
+        : '${prefix}_$shareToken';
+    if (rawName.length <= 48) return rawName;
+    final digest = _stableHexHash('$shareToken|$fileToken');
+    if (fileToken.isEmpty) {
+      final maxShare = (48 - prefix.length - digest.length - 2).clamp(4, shareToken.length);
+      return '${prefix}_${shareToken.substring(0, maxShare)}_$digest';
+    }
+    final availableForShare = 48 - prefix.length - fileToken.length - digest.length - 3;
+    if (availableForShare >= 4) {
+      final trimmedShare = shareToken.substring(0, min(availableForShare, shareToken.length));
+      return '${prefix}_${trimmedShare}_${fileToken}_$digest';
+    }
+    final fallback = '${prefix}_${fileToken}_$digest';
+    return fallback.length <= 48 ? fallback : '${prefix}_$digest';
+  }
+
+  static String _stableHexHash(String input) {
+    var hash = 0x811c9dc5;
+    for (final unit in input.codeUnits) {
+      hash ^= unit;
+      hash = (hash * 0x01000193) & 0xffffffff;
+    }
+    return hash.toRadixString(16).padLeft(8, '0');
   }
 
   // ---------------------------------------------------------------------------
@@ -596,12 +713,63 @@ class BaiduDriveEngine {
     }
   }
 
-  Future<({String bdstoken, String cookie})> _fetchBdstokenAndCookie(
-    String cookie,
-  ) async {
-    var activeCookie = normalizeCookieInput(cookie);
-    if (activeCookie.isEmpty) return (bdstoken: '', cookie: activeCookie);
+  void _invalidateCookieCaches(String cookie) {
+    final clean = normalizeCookieInput(cookie);
+    _bdstokenCache.remove(clean);
+    _accountCache.remove(clean);
+  }
 
+  Future<({String bdstoken, String cookie})> _fetchBdstokenAndCookie(
+    String cookie, {
+    bool forceRefresh = false,
+  }) async {
+    final initialClean = normalizeCookieInput(cookie);
+    if (initialClean.isEmpty) return (bdstoken: '', cookie: initialClean);
+
+    if (forceRefresh) {
+      _bdstokenCache.remove(initialClean);
+    } else {
+      final hit = _bdstokenCache.remove(initialClean);
+      if (hit != null &&
+          hit.expiresAtMs > DateTime.now().millisecondsSinceEpoch) {
+        _bdstokenCache[initialClean] = hit;
+        return (bdstoken: hit.bdstoken, cookie: hit.cookie);
+      }
+      final inflight = _inFlightBdstoken[initialClean];
+      if (inflight != null) return inflight;
+    }
+
+    final future = _doFetchBdstokenAndCookie(initialClean);
+    _inFlightBdstoken[initialClean] = future;
+    try {
+      final res = await future;
+      if (res.bdstoken.isNotEmpty) {
+        final exp = DateTime.now().millisecondsSinceEpoch + _tokenCacheTtlMs;
+        while (_bdstokenCache.length >= 16) {
+          _bdstokenCache.remove(_bdstokenCache.keys.first);
+        }
+        _bdstokenCache[initialClean] = (
+          bdstoken: res.bdstoken,
+          cookie: res.cookie,
+          expiresAtMs: exp,
+        );
+        if (res.cookie != initialClean && res.cookie.isNotEmpty) {
+          _bdstokenCache[res.cookie] = (
+            bdstoken: res.bdstoken,
+            cookie: res.cookie,
+            expiresAtMs: exp,
+          );
+        }
+      }
+      return res;
+    } finally {
+      _inFlightBdstoken.remove(initialClean);
+    }
+  }
+
+  Future<({String bdstoken, String cookie})> _doFetchBdstokenAndCookie(
+    String activeCookie,
+  ) async {
     Future<(int errno, String token)> queryTemplate(String c) async {
       try {
         final json = await _http.getJson(
@@ -667,8 +835,7 @@ class BaiduDriveEngine {
         maxHops: 4,
       );
       activeCookie = page.cookie;
-      final match = RegExp(r'''"bdstoken"\s*:\s*"([A-Za-z0-9]+)"''')
-          .firstMatch(page.body);
+      final match = _htmlBdstokenRegex.firstMatch(page.body);
       if (match != null) {
         final token = (match.group(1) ?? '').trim();
         if (token.isNotEmpty) {
@@ -723,27 +890,57 @@ class BaiduDriveEngine {
   Future<CloudAccountInfo?> verifyCookie(String cookie) async {
     final clean = normalizeCookieInput(cookie);
     if (clean.isEmpty) return null;
-    try {
-      final uinfoJson = await _http.getJson(
-        'https://pan.baidu.com/rest/2.0/xpan/nas?method=uinfo',
-        headers: {
-          'Cookie': clean,
-          'Referer': _diskReferer,
-          'User-Agent': netdiskUserAgent,
-        },
-      );
-      dynamic quotaJson;
+
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final hit = _accountCache.remove(clean);
+    if (hit != null && hit.expiresAtMs > now) {
+      _accountCache[clean] = hit;
+      return hit.info;
+    }
+    final inflight = _inFlightAccount[clean];
+    if (inflight != null) return inflight;
+
+    final future = () async {
       try {
-        quotaJson = await _http.getJson(
-          'https://pan.baidu.com/api/quota?checkexpire=1&checkfree=1',
-          headers: hlsHeadersFor(clean),
-        );
+        // Fetch uinfo (`vip_type`) and quota concurrently instead of serially.
+        final results = await Future.wait<dynamic>([
+          _http.getJson(
+            'https://pan.baidu.com/rest/2.0/xpan/nas?method=uinfo',
+            headers: {
+              'Cookie': clean,
+              'Referer': _diskReferer,
+              'User-Agent': netdiskUserAgent,
+            },
+          ),
+          _http
+              .getJson(
+                'https://pan.baidu.com/api/quota?checkexpire=1&checkfree=1',
+                headers: hlsHeadersFor(clean),
+              )
+              .catchError((Object _) => null),
+        ]);
+        final info = parseUinfoResponse(results[0], quotaJson: results[1]);
+        if (info != null) {
+          if (_accountCache.length >= 16) {
+            _accountCache.remove(_accountCache.keys.first);
+          }
+          _accountCache[clean] = (
+            info: info,
+            expiresAtMs:
+                DateTime.now().millisecondsSinceEpoch + _accountCacheTtlMs,
+          );
+        }
+        return info;
       } catch (_) {
-        // Quota fetch is best-effort.
+        return null;
       }
-      return parseUinfoResponse(uinfoJson, quotaJson: quotaJson);
-    } catch (_) {
-      return null;
+    }();
+
+    _inFlightAccount[clean] = future;
+    try {
+      return await future;
+    } finally {
+      _inFlightAccount.remove(clean);
     }
   }
 
@@ -860,11 +1057,7 @@ class BaiduDriveEngine {
     final subtitles = <BaiduShareFile>[];
     final subDirs = <String>[];
 
-    final patterns = [
-      RegExp(r'locals\.mset\((\{[\s\S]*?\})\)\s*;'),
-      RegExp(r'yunData\.setData\((\{[\s\S]*?\})\)\s*;'),
-    ];
-    for (final pattern in patterns) {
+    for (final pattern in _inlineHtmlJsonPatterns) {
       for (final match in pattern.allMatches(html)) {
         final rawJson = match.group(1);
         if (rawJson == null || rawJson.isEmpty) continue;
@@ -1039,20 +1232,78 @@ class BaiduDriveEngine {
     Future<void> Function(String updatedCookie)? onCookieUpdated,
   }) async {
     final canonicalSurl = canonicalSurlForUrl(surl);
+    final cleanCookie = normalizeCookieInput(cookie);
+    final cleanPwd = passcode.trim();
+    final cacheKey = '$canonicalSurl|$cleanPwd|${cleanCookie.hashCode}';
+
+    final hit = _shareListCache.remove(cacheKey);
+    if (hit != null &&
+        hit.expiresAtMs > DateTime.now().millisecondsSinceEpoch) {
+      _shareListCache[cacheKey] = hit;
+      if (onCookieUpdated != null &&
+          hit.updatedCookie.isNotEmpty &&
+          hit.updatedCookie != cleanCookie) {
+        await onCookieUpdated(hit.updatedCookie);
+      }
+      return hit.result;
+    }
+
+    final inflight = _inFlightShareList[cacheKey];
+    if (inflight != null) {
+      final shared = await inflight;
+      if (onCookieUpdated != null &&
+          shared.updatedCookie.isNotEmpty &&
+          shared.updatedCookie != cleanCookie) {
+        await onCookieUpdated(shared.updatedCookie);
+      }
+      return shared.result;
+    }
+
+    final future = _doListShareVideos(
+      canonicalSurl: canonicalSurl,
+      passcode: cleanPwd,
+      initialCleanCookie: cleanCookie,
+    );
+    _inFlightShareList[cacheKey] = future;
+    try {
+      final out = await future;
+      if (_shareListCache.length >= 24) {
+        _shareListCache.remove(_shareListCache.keys.first);
+      }
+      _shareListCache[cacheKey] = (
+        result: out.result,
+        updatedCookie: out.updatedCookie,
+        expiresAtMs:
+            DateTime.now().millisecondsSinceEpoch + _shareListCacheTtlMs,
+      );
+      if (onCookieUpdated != null &&
+          out.updatedCookie.isNotEmpty &&
+          out.updatedCookie != cleanCookie) {
+        await onCookieUpdated(out.updatedCookie);
+      }
+      return out.result;
+    } finally {
+      _inFlightShareList.remove(cacheKey);
+    }
+  }
+
+  Future<({BaiduShareListResult result, String updatedCookie})>
+      _doListShareVideos({
+    required String canonicalSurl,
+    required String passcode,
+    required String initialCleanCookie,
+  }) async {
     final shortSurl = shortSurlForApi(canonicalSurl);
 
     // 1. Heal passport STOKEN -> pan.baidu.com STOKEN & resolve `bdstoken` up-front
     //    so share-list requests carry valid pan-scoped credentials.
-    var activeCookie = normalizeCookieInput(cookie);
+    var activeCookie = initialCleanCookie;
     var bdstoken = '';
     if (activeCookie.isNotEmpty && hasBduss(activeCookie)) {
       final tokenState = await _fetchBdstokenAndCookie(activeCookie);
       bdstoken = tokenState.bdstoken;
       if (tokenState.cookie.isNotEmpty && tokenState.cookie != activeCookie) {
         activeCookie = tokenState.cookie;
-        if (onCookieUpdated != null) {
-          await onCookieUpdated(activeCookie);
-        }
       }
     }
 
@@ -1131,6 +1382,7 @@ class BaiduDriveEngine {
       required bool useWxList,
       required String dirPath,
       required bool isRoot,
+      required int currentDepth,
       required int page,
       required int num,
       required bool anonymousMode,
@@ -1250,9 +1502,20 @@ class BaiduDriveEngine {
         }
       }
 
-      for (final subPath in subDirs) {
-        if (visitedDirs.length >= _maxVisitedDirs) break;
-        await walkDir(subPath, isRoot: false, depth: 1);
+      if (subDirs.isNotEmpty &&
+          currentDepth + 1 <= _maxDirDepth &&
+          visitedDirs.length < _maxVisitedDirs) {
+        var cursor = 0;
+        Future<void> worker() async {
+          while (cursor < subDirs.length) {
+            if (visitedDirs.length >= _maxVisitedDirs) break;
+            final subPath = subDirs[cursor++];
+            await walkDir(subPath, isRoot: false, depth: currentDepth + 1);
+          }
+        }
+
+        final workerCount = min(_maxParallelDirWalks, subDirs.length);
+        await Future.wait([for (var w = 0; w < workerCount; w++) worker()]);
       }
       return (ok: true, errno: 0, errMsg: '', itemCount: list.length);
     }
@@ -1275,6 +1538,7 @@ class BaiduDriveEngine {
             useWxList: false,
             dirPath: dirPath,
             isRoot: isRoot,
+            currentDepth: depth,
             page: page,
             num: num,
             anonymousMode: useAnonCookie,
@@ -1293,6 +1557,7 @@ class BaiduDriveEngine {
               useWxList: false,
               dirPath: dirPath,
               isRoot: isRoot,
+              currentDepth: depth,
               page: page,
               num: num,
               anonymousMode: true,
@@ -1308,6 +1573,7 @@ class BaiduDriveEngine {
               useWxList: true,
               dirPath: dirPath,
               isRoot: isRoot,
+              currentDepth: depth,
               page: page,
               num: num,
               anonymousMode: useAnonCookie,
@@ -1324,6 +1590,7 @@ class BaiduDriveEngine {
                 useWxList: true,
                 dirPath: dirPath,
                 isRoot: isRoot,
+                currentDepth: depth,
                 page: page,
                 num: num,
                 anonymousMode: true,
@@ -1410,13 +1677,16 @@ class BaiduDriveEngine {
     videos.sort(
       (a, b) => TitleCleaner.naturalEpisodeCompare(a.fileName, b.fileName),
     );
-    return BaiduShareListResult(
-      shareId: shareId,
-      uk: uk,
-      files: videos,
-      subtitles: subtitles,
-      shareCookie: useAnonCookie ? anonShareCookie : shareCookie,
-      sekey: sekey,
+    return (
+      result: BaiduShareListResult(
+        shareId: shareId,
+        uk: uk,
+        files: videos,
+        subtitles: subtitles,
+        shareCookie: useAnonCookie ? anonShareCookie : shareCookie,
+        sekey: sekey,
+      ),
+      updatedCookie: activeCookie,
     );
   }
 
@@ -1542,6 +1812,7 @@ class BaiduDriveEngine {
     String shareId = '',
     String uk = '',
     String seriesTitle = '',
+    int expectedSize = 0,
     String initialShareCookie = '',
     String initialSekey = '',
     Future<void> Function(String updatedCookie)? onCookieUpdated,
@@ -1662,22 +1933,72 @@ class BaiduDriveEngine {
       }
     }
 
-    final seriesFolder = sanitizeSeriesFolderName(
-      seriesTitle.isNotEmpty ? seriesTitle : fileName,
+    final scopedFolder = buildScopedTempFolderName(
+      surl: surl,
+      fsId: effectiveFsId,
+      shareId: effectiveShareId,
     );
-    final requestedSeriesDir = '$tempFolderPath/$seriesFolder';
+    final requestedSeriesDir = '$tempFolderPath/$scopedFolder';
 
-    final resolvedDestDir = await _ensureTempSeriesDirAndCleanup(
+    final dirInfo = await _ensureTempSeriesDirAndCleanup(
       seriesDirPath: requestedSeriesDir,
       cookie: activeCookie,
       bdstoken: bdstoken,
     );
+    final resolvedDestDir = dirInfo.dirPath;
+    final transferCacheKey = _transferredFileCacheKey(
+      cookie: activeCookie,
+      surl: surl,
+      fsId: effectiveFsId,
+    );
 
-    var transferred =
-        await _findFileInDir(resolvedDestDir, fileName, activeCookie);
+    BaiduShareFile? transferred;
+    if (dirInfo.isIsolated) {
+      transferred = _pickMatchingFile(
+        dirInfo.files,
+        fileName: fileName,
+        expectedSize: expectedSize,
+        allowSingleFileFallback: true,
+      );
+    } else {
+      transferred = _matchVerifiedCachedFileInDir(
+        cacheKey: transferCacheKey,
+        dirPath: resolvedDestDir,
+        files: dirInfo.files,
+        expectedSize: expectedSize,
+      );
+    }
+
     if (transferred == null) {
+      final preExistingConflictingFsIds = <String>{};
+      if (!dirInfo.isIsolated) {
+        final staleConflicts = dirInfo.files
+            .where(
+              (item) =>
+                  !item.isDir &&
+                  QuarkDriveEngine.matchesFileName(item.fileName, fileName),
+            )
+            .toList();
+        if (staleConflicts.isNotEmpty) {
+          for (final item in staleConflicts) {
+            preExistingConflictingFsIds.add(item.fsId);
+          }
+          try {
+            await _deletePaths(
+              staleConflicts
+                  .map((e) => e.path)
+                  .where((p) => p.isNotEmpty)
+                  .toList(),
+              activeCookie,
+              bdstoken,
+            );
+          } catch (_) {}
+        }
+      }
+
+      ({String? targetPath, String? targetFsId}) transferMeta;
       try {
-        await _transferShareFile(
+        transferMeta = await _transferShareFile(
           surl: surl,
           shareId: effectiveShareId,
           uk: effectiveUk,
@@ -1703,10 +2024,13 @@ class BaiduDriveEngine {
       } on BaiduDriveException catch (e) {
         // Auto-heal once if `-6` indicates `STOKEN` needs pan SSO refresh.
         if (e.message.contains('errno=-6') || e.message.contains('登录已失效')) {
+          _invalidateCookieCaches(activeCookie);
           final healed = await _refreshNetdiskAuthCookie(activeCookie);
           if (healed != activeCookie) {
             activeCookie = healed;
-            bdstoken = await fetchBdstoken(activeCookie);
+            final healedToken =
+                await _fetchBdstokenAndCookie(activeCookie, forceRefresh: true);
+            bdstoken = healedToken.bdstoken;
             shareCookie = HttpClient.mergeSetCookieHeaders(
               activeCookie
                   .split(';')
@@ -1718,7 +2042,7 @@ class BaiduDriveEngine {
             if (onCookieUpdated != null) {
               await onCookieUpdated(activeCookie);
             }
-            await _transferShareFile(
+            transferMeta = await _transferShareFile(
               surl: surl,
               shareId: effectiveShareId,
               uk: effectiveUk,
@@ -1735,8 +2059,29 @@ class BaiduDriveEngine {
           rethrow;
         }
       }
-      transferred =
-          await _findFileInDir(resolvedDestDir, fileName, activeCookie);
+      transferred = await _findFileInDir(
+        resolvedDestDir,
+        fileName,
+        activeCookie,
+        preferredPath: transferMeta.targetPath,
+        preferredFsId: transferMeta.targetFsId,
+        expectedSize: expectedSize,
+        excludedFsIds: preExistingConflictingFsIds,
+        allowSingleFileFallback: dirInfo.isIsolated,
+      );
+      if (transferred == null) {
+        await Future<void>.delayed(const Duration(milliseconds: 300));
+        transferred = await _findFileInDir(
+          resolvedDestDir,
+          fileName,
+          activeCookie,
+          preferredPath: transferMeta.targetPath,
+          preferredFsId: transferMeta.targetFsId,
+          expectedSize: expectedSize,
+          excludedFsIds: preExistingConflictingFsIds,
+          allowSingleFileFallback: dirInfo.isIsolated,
+        );
+      }
     }
 
     if (transferred == null || transferred.path.isEmpty) {
@@ -1744,6 +2089,15 @@ class BaiduDriveEngine {
         '[获取播放流] 转存后未能在 $resolvedDestDir 找到视频文件，请确认网盘空间是否充足',
       );
     }
+    _rememberTransferredFile(
+      cacheKey: _transferredFileCacheKey(
+        cookie: activeCookie,
+        surl: surl,
+        fsId: effectiveFsId,
+      ),
+      dirPath: resolvedDestDir,
+      file: transferred,
+    );
 
     // Detect membership level (`vip_type`: 2 = SVIP, 1 = VIP, 0 = Free) and
     // resolve original download link + official M3U8 streaming candidates.
@@ -1778,7 +2132,7 @@ class BaiduDriveEngine {
   }
 
   /// Lazily transfers (or reuses) a Baidu share subtitle file inside
-  /// `/Kineo_Temp/<series>` and downloads its raw bytes (max 32 MiB).
+  /// `/Kineo_Temp/_subs/<scoped>` and downloads its raw bytes (max 32 MiB).
   Future<Uint8List?> downloadShareSubtitle({
     required String surl,
     required String passcode,
@@ -1788,6 +2142,7 @@ class BaiduDriveEngine {
     String shareId = '',
     String uk = '',
     String seriesTitle = '',
+    int expectedSize = 0,
     String initialShareCookie = '',
     String initialSekey = '',
     Future<void> Function(String updatedCookie)? onCookieUpdated,
@@ -1834,18 +2189,70 @@ class BaiduDriveEngine {
       existingCookie: shareCookie,
     );
 
-    final seriesSlug = sanitizeSeriesFolderName(
-      seriesTitle.trim().isNotEmpty ? seriesTitle : fileName,
+    final scopedSubFolder = buildScopedTempFolderName(
+      surl: surl,
+      fsId: fsId.trim(),
+      shareId: effectiveShareId,
+      isSubtitle: true,
     );
-    final resolvedDestDir = await _ensureTempSeriesDirAndCleanup(
-      seriesDirPath: '$tempFolderPath/$seriesSlug',
+    final requestedSubDir =
+        '$tempFolderPath/$_subtitleTempSubfolder/$scopedSubFolder';
+    final dirInfo = await _ensureTempSeriesDirAndCleanup(
+      seriesDirPath: requestedSubDir,
       cookie: activeCookie,
       bdstoken: bdstoken,
+      isSubtitle: true,
+    );
+    final resolvedDestDir = dirInfo.dirPath;
+    final subCacheKey = _transferredFileCacheKey(
+      cookie: activeCookie,
+      surl: surl,
+      fsId: fsId.trim(),
     );
 
-    var transferred = await _findFileInDir(resolvedDestDir, fileName, activeCookie);
+    BaiduShareFile? transferred;
+    if (dirInfo.isIsolated) {
+      transferred = _pickMatchingFile(
+        dirInfo.files,
+        fileName: fileName,
+        expectedSize: expectedSize,
+        allowSingleFileFallback: true,
+      );
+    } else {
+      transferred = _matchVerifiedCachedFileInDir(
+        cacheKey: subCacheKey,
+        dirPath: resolvedDestDir,
+        files: dirInfo.files,
+        expectedSize: expectedSize,
+      );
+    }
     if (transferred == null) {
-      await _transferShareFile(
+      final preExistingConflictingFsIds = <String>{};
+      if (!dirInfo.isIsolated) {
+        final staleConflicts = dirInfo.files
+            .where(
+              (item) =>
+                  !item.isDir &&
+                  QuarkDriveEngine.matchesFileName(item.fileName, fileName),
+            )
+            .toList();
+        if (staleConflicts.isNotEmpty) {
+          for (final item in staleConflicts) {
+            preExistingConflictingFsIds.add(item.fsId);
+          }
+          try {
+            await _deletePaths(
+              staleConflicts
+                  .map((e) => e.path)
+                  .where((p) => p.isNotEmpty)
+                  .toList(),
+              activeCookie,
+              bdstoken,
+            );
+          } catch (_) {}
+        }
+      }
+      final transferMeta = await _transferShareFile(
         surl: surl,
         shareId: effectiveShareId,
         uk: effectiveUk,
@@ -1855,9 +2262,23 @@ class BaiduDriveEngine {
         sekey: sekey,
         bdstoken: bdstoken,
       );
-      transferred = await _findFileInDir(resolvedDestDir, fileName, activeCookie);
+      transferred = await _findFileInDir(
+        resolvedDestDir,
+        fileName,
+        activeCookie,
+        preferredPath: transferMeta.targetPath,
+        preferredFsId: transferMeta.targetFsId,
+        expectedSize: expectedSize,
+        excludedFsIds: preExistingConflictingFsIds,
+        allowSingleFileFallback: dirInfo.isIsolated,
+      );
     }
     if (transferred == null || transferred.path.isEmpty) return null;
+    _rememberTransferredFile(
+      cacheKey: subCacheKey,
+      dirPath: resolvedDestDir,
+      file: transferred,
+    );
 
     final orig = await _fetchOriginalDownloadUrls(
       fsId: transferred.fsId,
@@ -1892,6 +2313,8 @@ class BaiduDriveEngine {
     final tokenState = await _fetchBdstokenAndCookie(clean);
     clean = tokenState.cookie;
     final bdstoken = tokenState.bdstoken;
+    final accountPrefix = '${_accountScopeKey(clean)}|';
+    _transferredFileCache.removeWhere((k, _) => k.startsWith(accountPrefix));
     final items = await _listPersonalDir(tempFolderPath, clean);
     if (items.isEmpty) return 0;
     final paths = items.map((e) => e.path).where((p) => p.isNotEmpty).toList();
@@ -1900,12 +2323,18 @@ class BaiduDriveEngine {
     return paths.length;
   }
 
-  Future<String> _ensureTempSeriesDirAndCleanup({
+  Future<({String dirPath, bool isIsolated, List<BaiduShareFile> files})>
+      _ensureTempSeriesDirAndCleanup({
     required String seriesDirPath,
     required String cookie,
     required String bdstoken,
+    bool isSubtitle = false,
   }) async {
-    Future<bool> ensureDirVerified(String targetDir) async {
+    // Returns both existence confirmation AND the directory's listed files so
+    // callers never issue a duplicate back-to-back `api/list` HTTP roundtrip!
+    Future<({bool ok, List<BaiduShareFile> files})> ensureDirVerified(
+      String targetDir,
+    ) async {
       final probe = await _listPersonalDirWithStatus(targetDir, cookie);
       if (probe.errno == -6) {
         throw const BaiduDriveException(
@@ -1913,23 +2342,78 @@ class BaiduDriveEngine {
         );
       }
       if (probe.errno == 0) {
-        return true;
+        return (ok: true, files: probe.files);
       }
       await _createDir(targetDir, cookie, bdstoken);
       final verify = await _listPersonalDirWithStatus(targetDir, cookie);
-      return verify.errno == 0;
+      return (ok: verify.errno == 0, files: verify.files);
     }
 
     // 1. Ensure `/Kineo_Temp` exists (with honest errno check & cleanup).
-    final tempRootReady = await ensureDirVerified(tempFolderPath);
-    if (!tempRootReady) {
+    final rootState = await ensureDirVerified(tempFolderPath);
+    if (!rootState.ok) {
       // Fallback cleanly to `/` root so transfer never hits `-9` on nonexistent path.
-      return '/';
+      return (dirPath: '/', isIsolated: false, files: const <BaiduShareFile>[]);
     }
 
-    final rootProbe = await _listPersonalDirWithStatus(tempFolderPath, cookie);
-    if (rootProbe.files.length > _maxTempSeriesDirs) {
-      final stale = rootProbe.files
+    const subsRootPath = '$tempFolderPath/$_subtitleTempSubfolder';
+    if (isSubtitle) {
+      ({bool ok, List<BaiduShareFile> files}) subsRootState;
+      try {
+        subsRootState = await ensureDirVerified(subsRootPath);
+        if (!subsRootState.ok) {
+          return (
+            dirPath: tempFolderPath,
+            isIsolated: false,
+            files: rootState.files,
+          );
+        }
+      } catch (_) {
+        return (
+          dirPath: tempFolderPath,
+          isIsolated: false,
+          files: rootState.files,
+        );
+      }
+      if (subsRootState.files.length > _maxSubtitleTempDirs) {
+        final stale = subsRootState.files
+            .skip(_maxSubtitleTempDirs)
+            .map((e) => e.path)
+            .where((p) => p != seriesDirPath && p.isNotEmpty)
+            .toList();
+        if (stale.isNotEmpty) {
+          try {
+            await _deletePaths(stale, cookie, bdstoken);
+          } catch (_) {}
+        }
+      }
+      try {
+        final subState = await ensureDirVerified(seriesDirPath);
+        if (!subState.ok) {
+          return (
+            dirPath: subsRootPath,
+            isIsolated: false,
+            files: subsRootState.files,
+          );
+        }
+        return (
+          dirPath: seriesDirPath,
+          isIsolated: true,
+          files: subState.files,
+        );
+      } catch (_) {
+        return (
+          dirPath: subsRootPath,
+          isIsolated: false,
+          files: subsRootState.files,
+        );
+      }
+    }
+
+    final videoEntries =
+        rootState.files.where((e) => e.path != subsRootPath).toList();
+    if (videoEntries.length > _maxTempSeriesDirs) {
+      final stale = videoEntries
           .skip(_maxTempSeriesDirs)
           .map((e) => e.path)
           .where((p) => p != seriesDirPath && p.isNotEmpty)
@@ -1941,18 +2425,28 @@ class BaiduDriveEngine {
       }
     }
 
-    // 2. Ensure `/Kineo_Temp/<series>` exists and verify after creation;
+    // 2. Ensure `/Kineo_Temp/<scoped>` exists and verify after creation;
     //    if subfolder creation fails, safely fall back to `/Kineo_Temp`.
+    ({bool ok, List<BaiduShareFile> files}) seriesState;
     try {
-      final seriesReady = await ensureDirVerified(seriesDirPath);
-      if (!seriesReady) return tempFolderPath;
+      seriesState = await ensureDirVerified(seriesDirPath);
+      if (!seriesState.ok) {
+        return (
+          dirPath: tempFolderPath,
+          isIsolated: false,
+          files: rootState.files,
+        );
+      }
     } catch (_) {
-      return tempFolderPath;
+      return (
+        dirPath: tempFolderPath,
+        isIsolated: false,
+        files: rootState.files,
+      );
     }
 
-    final seriesProbe = await _listPersonalDirWithStatus(seriesDirPath, cookie);
-    if (seriesProbe.files.length > _maxFilesPerSeries) {
-      final stale = seriesProbe.files
+    if (seriesState.files.length > _maxFilesPerSeries) {
+      final stale = seriesState.files
           .skip(_maxFilesPerSeries)
           .map((e) => e.path)
           .where((p) => p.isNotEmpty)
@@ -1963,7 +2457,11 @@ class BaiduDriveEngine {
         } catch (_) {}
       }
     }
-    return seriesDirPath;
+    return (
+      dirPath: seriesDirPath,
+      isIsolated: true,
+      files: seriesState.files,
+    );
   }
 
   Future<({int errno, List<BaiduShareFile> files})> _listPersonalDirWithStatus(
@@ -2078,22 +2576,161 @@ class BaiduDriveEngine {
     );
   }
 
-  Future<BaiduShareFile?> _findFileInDir(
-    String dirPath,
-    String fileName,
-    String cookie,
-  ) async {
-    final items = await _listPersonalDir(dirPath, cookie);
-    for (final item in items) {
+  static String _accountScopeKey(String cookie) {
+    final bduss = _extractCookiePair(cookie, 'BDUSS');
+    return bduss.isNotEmpty ? bduss : '${cookie.trim().hashCode}';
+  }
+
+  static String _transferredFileCacheKey({
+    required String cookie,
+    required String surl,
+    required String fsId,
+  }) =>
+      '${_accountScopeKey(cookie)}|${canonicalSurlForUrl(surl)}|${fsId.trim()}';
+
+  BaiduShareFile? _matchVerifiedCachedFileInDir({
+    required String cacheKey,
+    required String dirPath,
+    required List<BaiduShareFile> files,
+    int expectedSize = 0,
+  }) {
+    final hit = _transferredFileCache.remove(cacheKey);
+    if (hit == null) return null;
+    if (hit.expiresAtMs <= DateTime.now().millisecondsSinceEpoch) return null;
+    _transferredFileCache[cacheKey] = hit;
+    if (hit.dirPath != dirPath) return null;
+    for (final item in files) {
       if (!item.isDir &&
-          QuarkDriveEngine.matchesFileName(item.fileName, fileName)) {
+          item.fsId == hit.file.fsId &&
+          item.path == hit.file.path &&
+          (expectedSize <= 0 || item.size <= 0 || item.size == expectedSize)) {
         return item;
       }
     }
     return null;
   }
 
-  Future<void> _transferShareFile({
+  void _rememberTransferredFile({
+    required String cacheKey,
+    required String dirPath,
+    required BaiduShareFile file,
+  }) {
+    _transferredFileCache.remove(cacheKey);
+    while (_transferredFileCache.length >= _maxTransferredCacheEntries) {
+      _transferredFileCache.remove(_transferredFileCache.keys.first);
+    }
+    _transferredFileCache[cacheKey] = (
+      file: file,
+      dirPath: dirPath,
+      expiresAtMs:
+          DateTime.now().millisecondsSinceEpoch + _transferredCacheTtlMs,
+    );
+  }
+
+  static ({String base, String ext}) _splitFileNameAndExt(String raw) {
+    final trimmed = raw.trim();
+    final dot = trimmed.lastIndexOf('.');
+    if (dot <= 0 || dot == trimmed.length - 1) {
+      return (base: trimmed, ext: '');
+    }
+    return (
+      base: trimmed.substring(0, dot),
+      ext: trimmed.substring(dot).toLowerCase(),
+    );
+  }
+
+  static BaiduShareFile? _pickMatchingFile(
+    List<BaiduShareFile> items, {
+    required String fileName,
+    String? preferredPath,
+    String? preferredFsId,
+    int expectedSize = 0,
+    Set<String> excludedFsIds = const {},
+    bool allowSingleFileFallback = false,
+  }) {
+    final candidates = items
+        .where((item) => !item.isDir && !excludedFsIds.contains(item.fsId))
+        .toList();
+    if (candidates.isEmpty) return null;
+
+    bool sizeMatches(BaiduShareFile f) =>
+        expectedSize <= 0 || f.size <= 0 || f.size == expectedSize;
+
+    final cleanPrefPath = (preferredPath ?? '').trim();
+    if (cleanPrefPath.isNotEmpty) {
+      for (final item in candidates) {
+        if (item.path == cleanPrefPath && sizeMatches(item)) return item;
+      }
+    }
+    final cleanPrefFsId = (preferredFsId ?? '').trim();
+    if (cleanPrefFsId.isNotEmpty) {
+      for (final item in candidates) {
+        if (item.fsId == cleanPrefFsId && sizeMatches(item)) return item;
+      }
+    }
+
+    final targetLower = fileName.trim().toLowerCase();
+    for (final item in candidates) {
+      if (item.fileName.trim().toLowerCase() == targetLower &&
+          sizeMatches(item)) {
+        return item;
+      }
+    }
+    for (final item in candidates) {
+      if (QuarkDriveEngine.matchesFileName(item.fileName, fileName) &&
+          sizeMatches(item)) {
+        return item;
+      }
+    }
+    if (excludedFsIds.isNotEmpty) {
+      final targetParts = _splitFileNameAndExt(fileName);
+      for (final item in candidates) {
+        final itemParts = _splitFileNameAndExt(item.fileName);
+        if (targetParts.ext.isNotEmpty &&
+            itemParts.ext.isNotEmpty &&
+            targetParts.ext != itemParts.ext) {
+          continue;
+        }
+        final strippedCopy =
+            itemParts.base.replaceFirst(_baiduCopySuffixRegex, '');
+        if (strippedCopy.isNotEmpty &&
+            strippedCopy.toLowerCase() == targetParts.base.toLowerCase() &&
+            sizeMatches(item)) {
+          return item;
+        }
+      }
+    }
+    if (allowSingleFileFallback &&
+        candidates.length == 1 &&
+        sizeMatches(candidates.first)) {
+      return candidates.first;
+    }
+    return null;
+  }
+
+  Future<BaiduShareFile?> _findFileInDir(
+    String dirPath,
+    String fileName,
+    String cookie, {
+    String? preferredPath,
+    String? preferredFsId,
+    int expectedSize = 0,
+    Set<String> excludedFsIds = const {},
+    bool allowSingleFileFallback = false,
+  }) async {
+    final items = await _listPersonalDir(dirPath, cookie);
+    return _pickMatchingFile(
+      items,
+      fileName: fileName,
+      preferredPath: preferredPath,
+      preferredFsId: preferredFsId,
+      expectedSize: expectedSize,
+      excludedFsIds: excludedFsIds,
+      allowSingleFileFallback: allowSingleFileFallback,
+    );
+  }
+
+  Future<({String? targetPath, String? targetFsId})> _transferShareFile({
     required String surl,
     required String shareId,
     required String uk,
@@ -2138,6 +2775,30 @@ class BaiduDriveEngine {
       };
       throw BaiduDriveException('[转存至网盘] $msg (errno=$errno)');
     }
+
+    String? targetPath;
+    String? targetFsId;
+    final extra = json['extra'];
+    if (extra is Map &&
+        extra['list'] is List &&
+        (extra['list'] as List).isNotEmpty) {
+      final first = (extra['list'] as List).first;
+      if (first is Map) {
+        final to = (first['to'] ?? '').toString().trim();
+        if (to.isNotEmpty) targetPath = to;
+      }
+    }
+    final info = json['info'];
+    if (info is List && info.isNotEmpty && info.first is Map) {
+      final first = info.first as Map;
+      final p = (first['path'] ?? '').toString().trim();
+      if (p.isNotEmpty && (targetPath == null || targetPath.isEmpty)) {
+        targetPath = p;
+      }
+      final f = (first['fsid'] ?? first['fs_id'] ?? '').toString().trim();
+      if (f.isNotEmpty && f != '0') targetFsId = f;
+    }
+    return (targetPath: targetPath, targetFsId: targetFsId);
   }
 
   Future<({List<String> urls, String userAgent})> _fetchOriginalDownloadUrls({

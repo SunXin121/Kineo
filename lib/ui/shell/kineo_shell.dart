@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:ui';
 
+import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -52,38 +53,88 @@ class _KineoShellTabsScope extends InheritedWidget {
   final Widget childBody;
 
   @override
-  bool updateShouldNotify(_KineoShellTabsScope oldWidget) => true;
+  bool updateShouldNotify(_KineoShellTabsScope oldWidget) =>
+      oldWidget.childBody != childBody;
 }
 
 class _ShellPageRouteObserver extends NavigatorObserver {
-  _ShellPageRouteObserver({required this.onDepthChanged});
+  _ShellPageRouteObserver({
+    required this.onCoveredChanged,
+    required this.onReturnToRoot,
+  });
 
-  final ValueChanged<int> onDepthChanged;
+  final ValueChanged<bool> onCoveredChanged;
+  final VoidCallback onReturnToRoot;
   int _pageDepth = 0;
+  final Map<PageRoute<dynamic>, AnimationStatusListener> _routeListeners = {};
 
-  void _notify() => onDepthChanged(_pageDepth);
+  int get pageDepth => _pageDepth;
+
+  void dispose() {
+    for (final entry in _routeListeners.entries) {
+      entry.key.animation?.removeStatusListener(entry.value);
+    }
+    _routeListeners.clear();
+  }
+
+  void _detachRoute(Route<dynamic> route) {
+    if (route is! PageRoute<dynamic>) return;
+    final listener = _routeListeners.remove(route);
+    if (listener != null) {
+      route.animation?.removeStatusListener(listener);
+    }
+  }
 
   @override
   void didPush(Route<dynamic> route, Route<dynamic>? previousRoute) {
-    if (previousRoute != null && route is PageRoute) {
+    if (previousRoute != null && route is PageRoute<dynamic>) {
       _pageDepth++;
-      _notify();
+      final anim = route.animation;
+      if (anim == null || anim.isCompleted) {
+        onCoveredChanged(true);
+      } else {
+        void listener(AnimationStatus status) {
+          if (status == AnimationStatus.completed) {
+            _detachRoute(route);
+            if (_pageDepth > 0) {
+              onCoveredChanged(true);
+            }
+          } else if (status == AnimationStatus.dismissed) {
+            _detachRoute(route);
+          }
+        }
+
+        _routeListeners[route] = listener;
+        anim.addStatusListener(listener);
+      }
     }
   }
 
   @override
   void didPop(Route<dynamic> route, Route<dynamic>? previousRoute) {
-    if (previousRoute != null && route is PageRoute && _pageDepth > 0) {
-      _pageDepth--;
-      _notify();
+    if (previousRoute != null && route is PageRoute<dynamic>) {
+      _detachRoute(route);
+      if (_pageDepth > 0) {
+        _pageDepth--;
+      }
+      if (_pageDepth == 0) {
+        onCoveredChanged(false);
+        onReturnToRoot();
+      }
     }
   }
 
   @override
   void didRemove(Route<dynamic> route, Route<dynamic>? previousRoute) {
-    if (previousRoute != null && route is PageRoute && _pageDepth > 0) {
-      _pageDepth--;
-      _notify();
+    if (previousRoute != null && route is PageRoute<dynamic>) {
+      _detachRoute(route);
+      if (_pageDepth > 0) {
+        _pageDepth--;
+      }
+      if (_pageDepth == 0) {
+        onCoveredChanged(false);
+        onReturnToRoot();
+      }
     }
   }
 }
@@ -175,17 +226,24 @@ class _KineoShellState extends State<KineoShell> {
       GlobalKey<BrowsePageState>();
   final GlobalKey<NavigatorState> _contentNavigatorKey =
       GlobalKey<NavigatorState>(debugLabel: 'KineoContentNavigator');
+  final ValueNotifier<bool> _nestedCoveredNotifier = ValueNotifier<bool>(false);
   late final _ShellPageRouteObserver _contentRouteObserver =
-      _ShellPageRouteObserver(onDepthChanged: _handleNestedPageDepthChanged);
-  int _nestedPageDepth = 0;
+      _ShellPageRouteObserver(
+    onCoveredChanged: _setNestedCovered,
+    onReturnToRoot: _handleReturnToRoot,
+  );
+  int get _nestedPageDepth => _contentRouteObserver.pageDepth;
   bool _isPlayerImmersive = false;
   int _selectedIndex = 0;
+  final Set<int> _visitedTabs = <int>{0};
   int? _searchReturnTab;
   bool _railHovered = false;
   bool _railFocused = false;
-  bool _isOpeningPlayer = false;
+  bool _railCollapseBlurActive = false;
+  Route<void>? _activePlayerRoute;
   String? _pendingSearchQuery;
   int _searchQueryNonce = 0;
+  String _lastActiveSiteSig = '';
 
   Timer? _tabFocusTimer;
   Timer? _exitPromptTimer;
@@ -196,7 +254,21 @@ class _KineoShellState extends State<KineoShell> {
   bool _initialContentFocused = false;
 
   bool get _railExpanded => _railHovered || _railFocused;
+  bool get _railBlurActive => _railExpanded || _railCollapseBlurActive;
   bool get _railFocusable => _railFocused || _railHovered;
+
+  void _updateRailExpansion({bool? hovered, bool? focused}) {
+    final wasExpanded = _railExpanded;
+    if (hovered != null) _railHovered = hovered;
+    if (focused != null) _railFocused = focused;
+    final nowExpanded = _railExpanded;
+    if (nowExpanded) {
+      _railCollapseBlurActive = true;
+    } else if (wasExpanded && !nowExpanded) {
+      _railCollapseBlurActive = true;
+    }
+    _syncRailFocusLock();
+  }
 
   List<FocusNode> get _railOrderNodes => [
         ..._railItemNodes,
@@ -208,11 +280,17 @@ class _KineoShellState extends State<KineoShell> {
   void initState() {
     super.initState();
     KineoFocusNavigationTracker.ensureInitialized();
+    _lastActiveSiteSig = _computeActiveSiteSig();
     _syncRailFocusLock();
     widget.sourceManager.addListener(_onManagerChanged);
     WidgetsBinding.instance.addPostFrameCallback((_) {
       _focusContentFirst();
     });
+  }
+
+  String _computeActiveSiteSig() {
+    final active = widget.sourceManager.activeSite;
+    return '${active?.key ?? ''}|${active?.name ?? ''}';
   }
 
   void _syncRailFocusLock() {
@@ -231,6 +309,8 @@ class _KineoShellState extends State<KineoShell> {
   void dispose() {
     _tabFocusTimer?.cancel();
     _exitPromptTimer?.cancel();
+    _contentRouteObserver.dispose();
+    _nestedCoveredNotifier.dispose();
     widget.sourceManager.removeListener(_onManagerChanged);
     for (final node in _railItemNodes) {
       node.dispose();
@@ -242,22 +322,26 @@ class _KineoShellState extends State<KineoShell> {
     super.dispose();
   }
 
-  void _handleNestedPageDepthChanged(int depth) {
-    if (!mounted) return;
-    void apply() {
-      if (!mounted) return;
-      final nextImmersive = depth == 0 ? false : _isPlayerImmersive;
-      if (_nestedPageDepth != depth || _isPlayerImmersive != nextImmersive) {
-        setState(() {
-          _nestedPageDepth = depth;
-          _isPlayerImmersive = nextImmersive;
-        });
-      }
+  void _setNestedCovered(bool covered) {
+    if (!mounted || _nestedCoveredNotifier.value == covered) return;
+    if (SchedulerBinding.instance.schedulerPhase ==
+        SchedulerPhase.persistentCallbacks) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && _nestedCoveredNotifier.value != covered) {
+          _nestedCoveredNotifier.value = covered;
+        }
+      });
+    } else {
+      _nestedCoveredNotifier.value = covered;
     }
+  }
 
-    // NavigatorObserver callbacks can fire synchronously during build/pop;
-    // defer setState to post-frame to avoid mutating widgets mid-layout.
-    WidgetsBinding.instance.addPostFrameCallback((_) => apply());
+  void _handleReturnToRoot() {
+    if (!mounted || !_isPlayerImmersive) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || _nestedPageDepth > 0 || !_isPlayerImmersive) return;
+      setState(() => _isPlayerImmersive = false);
+    });
   }
 
   void _setPlayerImmersive(bool immersive) {
@@ -270,6 +354,7 @@ class _KineoShellState extends State<KineoShell> {
         if (immersive) {
           _railHovered = false;
           _railFocused = false;
+          _railCollapseBlurActive = false;
           _syncRailFocusLock();
         }
       });
@@ -288,7 +373,11 @@ class _KineoShellState extends State<KineoShell> {
 
   void _onManagerChanged() {
     if (!mounted) return;
-    setState(() {});
+    final nextSig = _computeActiveSiteSig();
+    if (nextSig != _lastActiveSiteSig) {
+      _lastActiveSiteSig = nextSig;
+      setState(() {});
+    }
     // During cold boot, HomePage initially renders only a loading spinner while
     // loadHome() fetches Douban / site posters. Pull initial focus onto the
     // first content CTA only once on boot; never re-pull focus later while the
@@ -377,8 +466,7 @@ class _KineoShellState extends State<KineoShell> {
 
     if (!_railFocused) {
       setState(() {
-        _railFocused = true;
-        _syncRailFocusLock();
+        _updateRailExpansion(focused: true);
       });
     } else {
       _syncRailFocusLock();
@@ -403,8 +491,7 @@ class _KineoShellState extends State<KineoShell> {
 
     if (_railFocused) {
       setState(() {
-        _railFocused = false;
-        _syncRailFocusLock();
+        _updateRailExpansion(focused: false);
       });
     } else {
       _syncRailFocusLock();
@@ -447,8 +534,7 @@ class _KineoShellState extends State<KineoShell> {
       _isPlayerImmersive = false;
       if (index != 2) _searchReturnTab = null;
       if (closeRail) {
-        _railFocused = false;
-        _syncRailFocusLock();
+        _updateRailExpansion(focused: false);
       }
     });
     if (closeRail && _railScopeNode.hasFocus) {
@@ -470,8 +556,7 @@ class _KineoShellState extends State<KineoShell> {
         _searchReturnTab = returnTab;
       }
       _selectedIndex = 2;
-      _railFocused = false;
-      _syncRailFocusLock();
+      _updateRailExpansion(focused: false);
     });
     _focusContentFirst();
   }
@@ -546,8 +631,7 @@ class _KineoShellState extends State<KineoShell> {
         _tabFocusTimer?.cancel();
         if (_railFocused) {
           setState(() {
-            _railFocused = false;
-            _syncRailFocusLock();
+            _updateRailExpansion(focused: false);
           });
         }
         _showSiteSwitcherDialog();
@@ -737,65 +821,93 @@ class _KineoShellState extends State<KineoShell> {
     }
   }
 
+  Future<void> _pushVodPlayer({
+    required VodItem vod,
+    int initialRouteIndex = 0,
+    int initialEpisodeIndex = 0,
+    int initialPositionMs = 0,
+    WatchHistoryItem? resumeHistory,
+    Future<VodItem> Function()? vodLoader,
+  }) async {
+    if (!mounted) return;
+    // Only deduplicate rapid double-taps while a PlayerPage is already the
+    // active top route; as soon as a pop starts `route.isCurrent` turns false
+    // synchronously so the very next click always responds immediately.
+    if (_activePlayerRoute != null && _activePlayerRoute!.isCurrent) {
+      return;
+    }
+    final originTab = _selectedIndex;
+    final nav = _contentNavigatorKey.currentState ?? Navigator.of(context);
+    final route = MaterialPageRoute<void>(
+      builder: (_) => PlayerPage.vod(
+        sourceManager: widget.sourceManager,
+        vod: vod,
+        initialRouteIndex: initialRouteIndex,
+        initialEpisodeIndex: initialEpisodeIndex,
+        initialPositionMs: initialPositionMs,
+        resumeHistory: resumeHistory,
+        vodLoader: vodLoader,
+        debugDisableNativePlayer: widget.debugDisableNativePlayer,
+        onOpenCloudSettings: () =>
+            _selectTab(5, closeRail: true, focusContent: true),
+        onSearchTitle: (q) => _searchTitle(q, returnTab: originTab),
+      ),
+    );
+    _activePlayerRoute = route;
+    try {
+      await nav.push(route);
+    } finally {
+      if (identical(_activePlayerRoute, route)) {
+        _activePlayerRoute = null;
+      }
+    }
+    if (mounted && _nestedPageDepth == 0) {
+      if (_railFocused || _isPlayerImmersive) {
+        setState(() {
+          _railFocused = false;
+          _isPlayerImmersive = false;
+        });
+      }
+      _focusContentFirst();
+    }
+  }
+
   Future<void> _playItemDirect(VodItem item) async {
     if (DoubanDiscoveryEngine.isDoubanSiteKey(item.siteKey)) {
       await _handleDoubanDiscoveryTap(item);
       return;
     }
-    if (_isOpeningPlayer) return;
-    _isOpeningPlayer = true;
-    try {
-      var target = item;
-      if (target.playSources.isEmpty) {
-        try {
-          target = await widget.sourceManager.loadDetail(
-            item,
-            expandPanShares: true,
-          );
-        } catch (_) {
-          // Fallback to detail page if fetch fails.
-        }
-      }
-      if (!mounted) return;
-      if (target.playSources.isEmpty) {
-        await _openDetail(target);
-        return;
-      }
-
-      final history = widget.sourceManager.storage.findWatchHistoryForVod(target);
+    final storage = widget.sourceManager.storage;
+    final history =
+        storage.isInitialized ? storage.findWatchHistoryForVod(item) : null;
+    if (item.playSources.isNotEmpty) {
       final synced = history != null
-          ? PlayRecordMatcher.resolveSyncedResume(history, target)
+          ? PlayRecordMatcher.resolveSyncedResume(history, item)
           : null;
-      final originTab = _selectedIndex;
-      final nav = _contentNavigatorKey.currentState ?? Navigator.of(context);
-      await nav.push(
-        MaterialPageRoute<void>(
-          builder: (_) => PlayerPage.vod(
-            sourceManager: widget.sourceManager,
-            vod: target,
-            initialRouteIndex: synced?.routeIndex ?? 0,
-            initialEpisodeIndex: synced?.episodeIndex ?? 0,
-            initialPositionMs: synced?.positionMs ?? 0,
-            debugDisableNativePlayer: widget.debugDisableNativePlayer,
-            onOpenCloudSettings: () =>
-                _selectTab(5, closeRail: true, focusContent: true),
-            onSearchTitle: (q) => _searchTitle(q, returnTab: originTab),
-          ),
-        ),
+      await _pushVodPlayer(
+        vod: item,
+        initialRouteIndex: synced?.routeIndex ?? 0,
+        initialEpisodeIndex: synced?.episodeIndex ?? 0,
+        initialPositionMs: synced?.positionMs ?? 0,
+        resumeHistory: history,
       );
-      if (mounted) {
-        setState(() {
-          _railFocused = false;
-          _isPlayerImmersive = false;
-        });
-        _focusContentFirst();
-      }
-    } finally {
-      _isOpeningPlayer = false;
+      return;
     }
+
+    await _pushVodPlayer(
+      vod: item,
+      initialRouteIndex: history?.routeIndex ?? 0,
+      initialEpisodeIndex: history?.episodeIndex ?? 0,
+      initialPositionMs: history?.positionMs ?? 0,
+      resumeHistory: history,
+      vodLoader: () => widget.sourceManager.loadDetail(
+        item,
+        expandPanShares: true,
+      ),
+    );
   }
 
-  Future<void> _resumeHistory(WatchHistoryItem history) async {
+  Future<VodItem> _resolveVodForHistory(WatchHistoryItem history) async {
     // Direct cloud-drive / PanSou history record: reconstruct playable share VodItem
     if (history.shareUrl.isNotEmpty &&
         (history.siteKey == 'pansou' ||
@@ -806,7 +918,9 @@ class _KineoShellState extends State<KineoShell> {
           : (PanResolver.detectProvider(history.shareUrl)?.id ?? '');
       if (provider.isNotEmpty) {
         final shareEp = PlayEpisode(
-          name: history.episodeName.isNotEmpty ? history.episodeName : history.title,
+          name: history.episodeName.isNotEmpty
+              ? history.episodeName
+              : history.title,
           url: history.shareUrl,
           passcode: history.passcode,
           panProvider: provider,
@@ -837,7 +951,7 @@ class _KineoShellState extends State<KineoShell> {
         } catch (_) {
           // Keep unexpanded share link so PlayerPage surfaces clear error/auth prompt.
         }
-        final vod = VodItem(
+        return VodItem(
           id: history.vodId,
           siteKey: history.siteKey,
           siteName: history.siteName,
@@ -846,8 +960,6 @@ class _KineoShellState extends State<KineoShell> {
           year: history.year,
           playSources: playSources,
         );
-        await _playItemDirect(vod);
-        return;
       }
     }
 
@@ -859,7 +971,29 @@ class _KineoShellState extends State<KineoShell> {
       posterUrl: history.posterUrl,
       year: history.year,
     );
-    await _playItemDirect(stub);
+    return widget.sourceManager.loadDetail(
+      stub,
+      expandPanShares: true,
+    );
+  }
+
+  Future<void> _resumeHistory(WatchHistoryItem history) async {
+    final initialVod = VodItem(
+      id: history.vodId,
+      siteKey: history.siteKey,
+      siteName: history.siteName,
+      title: history.title,
+      posterUrl: history.posterUrl,
+      year: history.year,
+    );
+    await _pushVodPlayer(
+      vod: initialVod,
+      initialRouteIndex: history.routeIndex,
+      initialEpisodeIndex: history.episodeIndex,
+      initialPositionMs: history.positionMs,
+      resumeHistory: history,
+      vodLoader: () => _resolveVodForHistory(history),
+    );
   }
 
   void _toggleThemeMode() {
@@ -967,13 +1101,14 @@ class _KineoShellState extends State<KineoShell> {
                                       : FontWeight.w500,
                                 ),
                               ),
-                              Text(
-                                isDouban ? '内置影院发现 · 点击聚搜播放' : s.type.name,
-                                style: TextStyle(
-                                  color: p.textMuted,
-                                  fontSize: 11,
+                              if (!isDouban)
+                                Text(
+                                  s.type.name,
+                                  style: TextStyle(
+                                    color: p.textMuted,
+                                    fontSize: 11,
+                                  ),
                                 ),
-                              ),
                             ],
                           ),
                         ),
@@ -1020,55 +1155,84 @@ class _KineoShellState extends State<KineoShell> {
     }
   }
 
+  Widget _buildTabPage(int index) {
+    return switch (index) {
+      0 => HomePage(
+          sourceManager: widget.sourceManager,
+          onOpenDetail: _openDetail,
+          onPlayItem: _playItemDirect,
+          onResumeHistory: _resumeHistory,
+          onGoSettings: () =>
+              _selectTab(5, closeRail: true, focusContent: true),
+          onOpenDuanju: _openDuanjuHub,
+        ),
+      1 => BrowsePage(
+          key: _browsePageKey,
+          sourceManager: widget.sourceManager,
+          onOpenDetail: _openDetail,
+        ),
+      2 => SearchPage(
+          sourceManager: widget.sourceManager,
+          onOpenDetail: _openDetail,
+          onPlayVod: _playItemDirect,
+          onOpenSettings: () =>
+              _selectTab(5, closeRail: true, focusContent: true),
+          externalQuery: _pendingSearchQuery,
+          externalQueryNonce: _searchQueryNonce,
+        ),
+      3 => LibraryPage(
+          sourceManager: widget.sourceManager,
+          onResumeHistory: _resumeHistory,
+          onOpenDetail: _openDetail,
+        ),
+      4 => LivePage(
+          sourceManager: widget.sourceManager,
+          onGoSettings: () =>
+              _selectTab(5, closeRail: true, focusContent: true),
+        ),
+      _ => SettingsPage(
+          sourceManager: widget.sourceManager,
+        ),
+    };
+  }
+
   @override
   Widget build(BuildContext context) {
+    _visitedTabs.add(_selectedIndex);
     final isWide = KineoBreakpoints.isWide(context);
-    final rawPages = <Widget>[
-      HomePage(
-        sourceManager: widget.sourceManager,
-        onOpenDetail: _openDetail,
-        onPlayItem: _playItemDirect,
-        onResumeHistory: _resumeHistory,
-        onGoSettings: () => _selectTab(5, closeRail: true, focusContent: true),
-        onOpenDuanju: _openDuanjuHub,
-      ),
-      BrowsePage(
-        key: _browsePageKey,
-        sourceManager: widget.sourceManager,
-        onOpenDetail: _openDetail,
-      ),
-      SearchPage(
-        sourceManager: widget.sourceManager,
-        onOpenDetail: _openDetail,
-        onPlayVod: _playItemDirect,
-        onOpenSettings: () => _selectTab(5, closeRail: true, focusContent: true),
-        externalQuery: _pendingSearchQuery,
-        externalQueryNonce: _searchQueryNonce,
-      ),
-      LibraryPage(
-        sourceManager: widget.sourceManager,
-        onResumeHistory: _resumeHistory,
-        onOpenDetail: _openDetail,
-      ),
-      LivePage(
-        sourceManager: widget.sourceManager,
-        onGoSettings: () => _selectTab(5, closeRail: true, focusContent: true),
-      ),
-      SettingsPage(
-        sourceManager: widget.sourceManager,
-      ),
-    ];
 
-    // Strictly isolate hidden IndexedStack tabs so their offstage FocusNodes
-    // can never steal or receive directional focus.
+    // Strictly isolate hidden IndexedStack tabs (and backgrounded tabs once a
+    // nested DetailPage / PlayerPage route finishes covering them) without
+    // rebuilding tab subtrees mid-transition.
     final pages = <Widget>[
-      for (var i = 0; i < rawPages.length; i++)
-        Focus(
-          canRequestFocus: false,
-          skipTraversal: true,
-          descendantsAreFocusable: i == _selectedIndex,
-          descendantsAreTraversable: i == _selectedIndex,
-          child: rawPages[i],
+      for (var i = 0; i < _destinations.length; i++)
+        Builder(
+          builder: (_) {
+            final isTabSelected = i == _selectedIndex;
+            final tabChild = Focus(
+              canRequestFocus: false,
+              skipTraversal: true,
+              descendantsAreFocusable: isTabSelected,
+              descendantsAreTraversable: isTabSelected,
+              child: _visitedTabs.contains(i)
+                  ? RepaintBoundary(child: _buildTabPage(i))
+                  : const SizedBox.shrink(),
+            );
+            return ValueListenableBuilder<bool>(
+              valueListenable: _nestedCoveredNotifier,
+              child: tabChild,
+              builder: (_, covered, child) {
+                final isTabActive = isTabSelected && !covered;
+                return TickerMode(
+                  enabled: isTabActive,
+                  child: ExcludeSemantics(
+                    excluding: !isTabActive,
+                    child: child!,
+                  ),
+                );
+              },
+            );
+          },
         ),
     ];
 
@@ -1077,8 +1241,14 @@ class _KineoShellState extends State<KineoShell> {
       children: pages,
     );
 
+    // On mobile, embed the top cinema bar & frosted bottom bar inside the root
+    // `/` tab route so pushing DetailPage / PlayerPage covers the full viewport
+    // smoothly with zero mid-transition Navigator resize or chrome pop-out.
+    final rootRouteBody =
+        isWide ? bodyContent : _buildMobileTabsScaffold(bodyContent);
+
     final nestedContent = _KineoShellTabsScope(
-      childBody: bodyContent,
+      childBody: rootRouteBody,
       child: Navigator(
         key: _contentNavigatorKey,
         observers: [_contentRouteObserver],
@@ -1155,13 +1325,11 @@ class _KineoShellState extends State<KineoShell> {
             left: 0,
             child: MouseRegion(
               onEnter: (_) => setState(() {
-                _railHovered = true;
-                _syncRailFocusLock();
+                _updateRailExpansion(hovered: true);
               }),
               onExit: (_) {
                 setState(() {
-                  _railHovered = false;
-                  _syncRailFocusLock();
+                  _updateRailExpansion(hovered: false);
                 });
                 if (!_railFocused && _railScopeNode.hasFocus) {
                   _railScopeNode.unfocus();
@@ -1181,36 +1349,59 @@ class _KineoShellState extends State<KineoShell> {
                   if (!hasFocus && _railFocused) {
                     _tabFocusTimer?.cancel();
                     setState(() {
-                      _railFocused = false;
-                      _syncRailFocusLock();
+                      _updateRailExpansion(focused: false);
                     });
                   }
                 },
-                child: ClipRect(
-                  child: BackdropFilter(
-                    filter: ImageFilter.blur(sigmaX: 22, sigmaY: 22),
-                    child: AnimatedContainer(
-                      key: const ValueKey('kineo_wide_rail'),
-                      duration: const Duration(milliseconds: 220),
-                      curve: Curves.easeOutCubic,
-                      width: (_railExpanded
-                              ? expandedRailWidth
-                              : collapsedRailWidth) +
-                          leftInset,
-                      decoration: BoxDecoration(
-                        color: p.surfaceGlass,
-                        border: Border(
-                          right: BorderSide(color: p.hairline),
-                        ),
-                        boxShadow: _railExpanded
-                            ? [
-                                BoxShadow(
-                                  color: p.shadowColor,
-                                  blurRadius: 28,
-                                ),
-                              ]
-                            : const [],
-                      ),
+                child: RepaintBoundary(
+                  child: ClipRect(
+                    child: Stack(
+                      children: [
+                        // Only run GPU BackdropFilter blur when the rail is
+                        // expanded/collapsing over content (> 72px); at rest
+                        // (72px), content starts at 72px so behind the rail is
+                        // solid p.canvas — skipping BackdropFilter saves a full
+                        // GPU framebuffer readback + sigma-22 blur every frame!
+                        if (_railBlurActive)
+                          Positioned.fill(
+                            child: BackdropFilter(
+                              filter: ImageFilter.blur(sigmaX: 22, sigmaY: 22),
+                              child: const ColoredBox(
+                                color: Colors.transparent,
+                              ),
+                            ),
+                          ),
+                        AnimatedContainer(
+                          key: const ValueKey('kineo_wide_rail'),
+                          duration: const Duration(milliseconds: 220),
+                          curve: Curves.easeOutCubic,
+                          onEnd: () {
+                            if (mounted &&
+                                !_railExpanded &&
+                                _railCollapseBlurActive) {
+                              setState(() => _railCollapseBlurActive = false);
+                            }
+                          },
+                          width: (_railExpanded
+                                  ? expandedRailWidth
+                                  : collapsedRailWidth) +
+                              leftInset,
+                          decoration: BoxDecoration(
+                            color: _railBlurActive
+                                ? p.surfaceGlass
+                                : Color.alphaBlend(p.surfaceGlass, p.canvas),
+                            border: Border(
+                              right: BorderSide(color: p.hairline),
+                            ),
+                            boxShadow: _railExpanded
+                                ? [
+                                    BoxShadow(
+                                      color: p.shadowColor,
+                                      blurRadius: 28,
+                                    ),
+                                  ]
+                                : const [],
+                          ),
                       child: Padding(
                         padding: EdgeInsets.only(
                           left: leftInset,
@@ -1310,7 +1501,9 @@ class _KineoShellState extends State<KineoShell> {
                                 onTap: () {
                                   _tabFocusTimer?.cancel();
                                   if (_railFocused) {
-                                    setState(() => _railFocused = false);
+                                    setState(() {
+                                      _updateRailExpansion(focused: false);
+                                    });
                                   }
                                   _showSiteSwitcherDialog();
                                 },
@@ -1319,6 +1512,8 @@ class _KineoShellState extends State<KineoShell> {
                           ],
                         ),
                       ),
+                        ),
+                      ],
                     ),
                   ),
                 ),
@@ -1332,12 +1527,18 @@ class _KineoShellState extends State<KineoShell> {
 
   Widget _buildMobileLayout(Widget content) {
     final p = context.kineo;
+    return Scaffold(
+      backgroundColor: p.canvas,
+      body: content,
+    );
+  }
+
+  Widget _buildMobileTabsScaffold(Widget bodyContent) {
+    final p = context.kineo;
     final activeSiteName = widget.sourceManager.activeSite?.name ?? '导入站源';
-    final hideChrome = _nestedPageDepth > 0 || _isPlayerImmersive;
     // Only Home (0) and Browse (1) keep the top cinema brand + site switcher bar;
-    // Search / Library / Live / Settings and nested detail/player pages reclaim it.
-    final showMobileTopBar =
-        !hideChrome && (_selectedIndex == 0 || _selectedIndex == 1);
+    // Search / Library / Live / Settings reclaim that vertical space.
+    final showMobileTopBar = _selectedIndex == 0 || _selectedIndex == 1;
 
     return Scaffold(
       backgroundColor: p.canvas,
@@ -1424,40 +1625,35 @@ class _KineoShellState extends State<KineoShell> {
             child: MediaQuery.removePadding(
               context: context,
               removeTop: showMobileTopBar,
-              removeBottom: !hideChrome,
-              child: content,
+              removeBottom: true,
+              child: bodyContent,
             ),
           ),
         ],
       ),
-      bottomNavigationBar: hideChrome
-          ? null
-          : ClipRect(
-        child: BackdropFilter(
-          filter: ImageFilter.blur(sigmaX: 20, sigmaY: 20),
-          child: Container(
-            decoration: BoxDecoration(
-              color: p.bottomBarGlass,
-              border: Border(top: BorderSide(color: p.hairline)),
-            ),
-            child: SafeArea(
-              top: false,
-              child: SizedBox(
-                height: 60,
-                child: Row(
-                  mainAxisAlignment: MainAxisAlignment.spaceAround,
-                  children: [
-                    for (var i = 0; i < _destinations.length; i++)
-                      _MobileBottomItem(
-                        icon: i == _selectedIndex
-                            ? _destinations[i].activeIcon
-                            : _destinations[i].icon,
-                        label: _destinations[i].label,
-                        selected: i == _selectedIndex,
-                        onTap: () => _selectTab(i),
-                      ),
-                  ],
-                ),
+      bottomNavigationBar: RepaintBoundary(
+        child: Container(
+          decoration: BoxDecoration(
+            color: Color.alphaBlend(p.bottomBarGlass, p.canvas),
+            border: Border(top: BorderSide(color: p.hairline)),
+          ),
+          child: SafeArea(
+            top: false,
+            child: SizedBox(
+              height: 60,
+              child: Row(
+                mainAxisAlignment: MainAxisAlignment.spaceAround,
+                children: [
+                  for (var i = 0; i < _destinations.length; i++)
+                    _MobileBottomItem(
+                      icon: i == _selectedIndex
+                          ? _destinations[i].activeIcon
+                          : _destinations[i].icon,
+                      label: _destinations[i].label,
+                      selected: i == _selectedIndex,
+                      onTap: () => _selectTab(i),
+                    ),
+                ],
               ),
             ),
           ),

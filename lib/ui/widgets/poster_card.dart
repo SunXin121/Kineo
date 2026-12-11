@@ -8,6 +8,7 @@ import '../../core/models/vod_item.dart';
 import '../../core/utils/poster_url_sanitizer.dart';
 import '../../core/utils/title_cleaner.dart';
 import '../theme/kineo_theme.dart';
+import 'tv_focusable.dart';
 
 /// Standard 2:3 cinema poster card supporting mouse hover (macOS/Windows),
 /// keyboard/D-pad focus (Android TV / desktop), and tap (iOS/Android).
@@ -56,6 +57,23 @@ class PosterCard extends StatefulWidget {
   /// 4x8 transparent GIF returned with HTTP 200).
   static bool isSuspiciousTinyImage(int width, int height) =>
       width <= 16 || height <= 16;
+
+  /// Computes a device-pixel-aware decoded bitmap width for a 2:3 poster card,
+  /// preventing 2000x3000 source posters (24 MB RGBA each) from bloating RAM.
+  static int resolveMemCacheWidth({
+    double? logicalWidth,
+    required double devicePixelRatio,
+  }) {
+    final baseWidth = (logicalWidth != null &&
+            logicalWidth.isFinite &&
+            logicalWidth > 0)
+        ? logicalWidth
+        : 185.0;
+    final safeDpr = devicePixelRatio.isFinite && devicePixelRatio > 0
+        ? devicePixelRatio
+        : 1.0;
+    return (baseWidth * safeDpr).round().clamp(200, 540);
+  }
 
   /// Builds a concise corner badge distinguishing `直连` vs `网盘` (including
   /// concrete drive names like `网盘 · 夸克 / 百度` when [playSources] are known).
@@ -116,11 +134,35 @@ class PosterCard extends StatefulWidget {
 }
 
 class _PosterCardState extends State<PosterCard> {
+  static const int _maxPosterDiskCacheWidth = 640;
+
   bool _hovered = false;
   bool _focused = false;
+  bool _pressed = false;
   String? _reportedInvalidUrl;
 
+  late String _displayTitle;
+  late String _cleanRemark;
+  double? _parsedScore;
+  ({String text, bool isPan})? _sourceBadge;
+
   bool get _active => _hovered || _focused;
+
+  @override
+  void initState() {
+    super.initState();
+    _recomputeDerivedMetadata();
+  }
+
+  void _recomputeDerivedMetadata() {
+    _displayTitle = TitleCleaner.cleanTitle(widget.title);
+    _cleanRemark = TitleCleaner.cleanRemarks(widget.remarks);
+    _parsedScore = TitleCleaner.extractScore(widget.score);
+    _sourceBadge = PosterCard.resolveSourceBadge(
+      playSources: widget.playSources,
+      isPanSource: widget.isPanSource,
+    );
+  }
 
   void _notifyPosterInvalid(String url) {
     final trimmed = url.trim();
@@ -140,6 +182,13 @@ class _PosterCardState extends State<PosterCard> {
     if (oldWidget.posterUrl.trim() != widget.posterUrl.trim()) {
       _reportedInvalidUrl = null;
     }
+    if (oldWidget.title != widget.title ||
+        oldWidget.remarks != widget.remarks ||
+        oldWidget.score != widget.score ||
+        oldWidget.isPanSource != widget.isPanSource ||
+        !identical(oldWidget.playSources, widget.playSources)) {
+      _recomputeDerivedMetadata();
+    }
   }
 
   void _setHovered(bool value) {
@@ -154,28 +203,32 @@ class _PosterCardState extends State<PosterCard> {
     if (value) widget.onHighlight?.call();
   }
 
+  void _setPressed(bool value) {
+    if (_pressed == value) return;
+    setState(() => _pressed = value);
+  }
+
   @override
   Widget build(BuildContext context) {
     final p = context.kineo;
-    final displayTitle = TitleCleaner.cleanTitle(widget.title);
-    final cleanRemark = TitleCleaner.cleanRemarks(widget.remarks);
-    final parsedScore = TitleCleaner.extractScore(widget.score);
+    final displayTitle = _displayTitle;
+    final cleanRemark = _cleanRemark;
+    final parsedScore = _parsedScore;
     final hasProgress = widget.progress != null && widget.progress! > 0;
-    final sourceBadge = PosterCard.resolveSourceBadge(
-      playSources: widget.playSources,
-      isPanSource: widget.isPanSource,
+    final sourceBadge = _sourceBadge;
+    final cacheWidth = PosterCard.resolveMemCacheWidth(
+      logicalWidth: widget.width,
+      devicePixelRatio: MediaQuery.devicePixelRatioOf(context),
     );
 
-    return Focus(
+    return RepaintBoundary(
+      child: Focus(
       focusNode: widget.focusNode,
       canRequestFocus: true,
       skipTraversal: false,
       onFocusChange: _setFocused,
       onKeyEvent: (_, event) {
-        if (event is KeyDownEvent &&
-            (event.logicalKey == LogicalKeyboardKey.select ||
-                event.logicalKey == LogicalKeyboardKey.enter ||
-                event.logicalKey == LogicalKeyboardKey.gameButtonA)) {
+        if (event is KeyDownEvent && isTvActivateKey(event.logicalKey)) {
           widget.onTap?.call();
           return KeyEventResult.handled;
         }
@@ -186,13 +239,17 @@ class _PosterCardState extends State<PosterCard> {
         onEnter: (_) => _setHovered(true),
         onExit: (_) => _setHovered(false),
         child: GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          onTapDown: widget.onTap == null ? null : (_) => _setPressed(true),
+          onTapUp: widget.onTap == null ? null : (_) => _setPressed(false),
+          onTapCancel: widget.onTap == null ? null : () => _setPressed(false),
           onTap: widget.onTap,
           onLongPress: widget.onLongPress,
           child: SizedBox(
             width: widget.width,
             child: AnimatedScale(
-              scale: _active ? 1.04 : 1.0,
-              duration: const Duration(milliseconds: 180),
+              scale: _pressed ? 0.97 : (_active ? 1.04 : 1.0),
+              duration: Duration(milliseconds: _pressed ? 80 : 180),
               curve: Curves.easeOutCubic,
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
@@ -234,7 +291,7 @@ class _PosterCardState extends State<PosterCard> {
                         child: Stack(
                           fit: StackFit.expand,
                           children: [
-                            _buildPosterImage(p),
+                            _buildPosterImage(p, cacheWidth),
                             // Subtle bottom vignette for crisp badge readability
                             const IgnorePointer(
                               child: DecoratedBox(
@@ -440,14 +497,19 @@ class _PosterCardState extends State<PosterCard> {
           ),
         ),
       ),
+    ),
     );
   }
 
-  Widget _buildPosterImage(KineoPalette p) {
+  Widget _buildPosterImage(KineoPalette p, int cacheWidth) {
     final url = widget.posterUrl.trim();
     if (widget.debugImageProvider != null) {
       return _GuardedPosterImage(
-        imageProvider: widget.debugImageProvider!,
+        imageProvider: ResizeImage.resizeIfNeeded(
+          cacheWidth,
+          null,
+          widget.debugImageProvider!,
+        ),
         placeholder: _buildPlaceholder(p),
         onInvalidImage: () => _notifyPosterInvalid(
           url.isNotEmpty ? url : 'debug://poster',
@@ -460,10 +522,16 @@ class _PosterCardState extends State<PosterCard> {
     return CachedNetworkImage(
       imageUrl: url,
       httpHeaders: MediaMetaService.imageHeadersFor(url),
+      memCacheWidth: cacheWidth,
+      maxWidthDiskCache: _maxPosterDiskCacheWidth,
       fit: BoxFit.cover,
       fadeInDuration: const Duration(milliseconds: 180),
       imageBuilder: (_, imageProvider) => _GuardedPosterImage(
-        imageProvider: imageProvider,
+        imageProvider: ResizeImage.resizeIfNeeded(
+          cacheWidth,
+          null,
+          imageProvider,
+        ),
         placeholder: _buildPlaceholder(p),
         onInvalidImage: () => _notifyPosterInvalid(url),
       ),
@@ -496,7 +564,7 @@ class _PosterCardState extends State<PosterCard> {
           ),
           const SizedBox(height: 6),
           Text(
-            TitleCleaner.cleanTitle(widget.title),
+            _displayTitle.isNotEmpty ? _displayTitle : widget.title,
             maxLines: 2,
             textAlign: TextAlign.center,
             overflow: TextOverflow.ellipsis,

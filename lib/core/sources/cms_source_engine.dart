@@ -1,3 +1,6 @@
+import 'dart:isolate';
+
+import 'package:dio/dio.dart';
 import 'package:xml/xml.dart';
 
 import '../cloud/pan_resolver.dart';
@@ -9,27 +12,50 @@ import '../utils/title_cleaner.dart';
 
 /// Apple CMS v10 JSON (`ac=list` / `ac=detail` / `ac=videolist` / `wd=` / `t=` / `pg=`)
 /// and XML (`<rss><list>`) source engine with `vod_play_from` / `vod_play_url`
-/// parsing and automatic Quark / UC cloud share link recognition.
+/// parsing, `CancelToken` cancellation, and background-isolate decoding for
+/// large catalog/episode responses.
 class CmsSourceEngine {
   CmsSourceEngine({HttpClient? httpClient})
       : _http = httpClient ?? HttpClient();
 
+  static const int isolateXmlThresholdChars = 32768;
+  static const int isolateJsonItemsThreshold = 60;
+
   static final RegExp _htmlTagRegex = RegExp(r'<[^>]*>');
   static final RegExp _multiWhitespace = RegExp(r'\s+');
+  static final RegExp _cdataRegex = RegExp(r'<!\[CDATA\[[\s\S]*?\]\]>');
+  static final RegExp _unescapedAmpRegex = RegExp(
+    r'&(?!amp;|lt;|gt;|quot;|apos;|#\d+;|#x[0-9a-fA-F]+;)',
+  );
 
   final HttpClient _http;
+
+  Future<HomePageData> _parseXmlHomeAsync(String xml, SiteConfig site) {
+    if (xml.length >= isolateXmlThresholdChars) {
+      return Isolate.run(() => _parseXmlHomeStatic(xml, site));
+    }
+    return Future<HomePageData>.value(_parseXmlHomeStatic(xml, site));
+  }
+
+  Future<HomePageData> _parseJsonHomeAsync(dynamic decoded, SiteConfig site) {
+    final rawList = decoded is Map ? decoded['list'] : null;
+    if (rawList is List && rawList.length >= isolateJsonItemsThreshold) {
+      return Isolate.run(() => _parseJsonHomeStatic(decoded, site));
+    }
+    return Future<HomePageData>.value(_parseJsonHomeStatic(decoded, site));
+  }
 
   Future<HomePageData> fetchHome(SiteConfig site) async {
     if (site.type == SiteType.cmsXml) {
       final listXml = await _http.getTextWithVpnOrDirectFallback(
         _buildUrl(site.apiUrl, {'ac': 'list'}),
       );
-      final baseHome = parseXmlHome(listXml, site);
+      final baseHome = await _parseXmlHomeAsync(listXml, site);
       try {
         final detailXml = await _http.getTextWithVpnOrDirectFallback(
           _buildUrl(site.apiUrl, {'ac': 'videolist', 'pg': '1'}),
         );
-        final detailHome = parseXmlHome(detailXml, site);
+        final detailHome = await _parseXmlHomeAsync(detailXml, site);
         if (detailHome.items.isNotEmpty) {
           return HomePageData(
             categories: baseHome.categories.isNotEmpty
@@ -47,7 +73,7 @@ class CmsSourceEngine {
     final listData = await _http.getJsonWithVpnOrDirectFallback(
       _buildUrl(site.apiUrl, {'ac': 'list'}),
     );
-    final baseHome = parseJsonHome(listData, site);
+    final baseHome = await _parseJsonHomeAsync(listData, site);
     final hasPosters = baseHome.items.any((e) => e.posterUrl.isNotEmpty);
     if (hasPosters && baseHome.items.isNotEmpty) {
       return baseHome;
@@ -57,7 +83,7 @@ class CmsSourceEngine {
       final detailData = await _http.getJsonWithVpnOrDirectFallback(
         _buildUrl(site.apiUrl, {'ac': 'detail', 'pg': '1'}),
       );
-      final detailHome = parseJsonHome(detailData, site);
+      final detailHome = await _parseJsonHomeAsync(detailData, site);
       if (detailHome.items.isNotEmpty) {
         return HomePageData(
           categories: baseHome.categories.isNotEmpty
@@ -94,7 +120,7 @@ class CmsSourceEngine {
             ...extraParams,
           }),
         );
-        return parseXmlHome(xml, site).items;
+        return (await _parseXmlHomeAsync(xml, site)).items;
       }
 
       final json = await _http.getJsonWithVpnOrDirectFallback(
@@ -105,7 +131,7 @@ class CmsSourceEngine {
           ...extraParams,
         }),
       );
-      return parseJsonHome(json, site).items;
+      return (await _parseJsonHomeAsync(json, site)).items;
     }
 
     final firstPageItems = await fetchSinglePage(page);
@@ -147,6 +173,34 @@ class CmsSourceEngine {
     SiteConfig site,
     String keyword, {
     int page = 1,
+  }) {
+    return _searchInternal(site, keyword, page: page);
+  }
+
+  /// Cancellation-aware companion to [search] that delegates to [search] on
+  /// subclasses so test overrides remain 100% compatible.
+  Future<List<VodItem>> searchCancelable(
+    SiteConfig site,
+    String keyword, {
+    int page = 1,
+    CancelToken? cancelToken,
+  }) {
+    if (runtimeType != CmsSourceEngine || cancelToken == null) {
+      return search(site, keyword, page: page);
+    }
+    return _searchInternal(
+      site,
+      keyword,
+      page: page,
+      cancelToken: cancelToken,
+    );
+  }
+
+  Future<List<VodItem>> _searchInternal(
+    SiteConfig site,
+    String keyword, {
+    int page = 1,
+    CancelToken? cancelToken,
   }) async {
     final kw = keyword.trim();
     if (kw.isEmpty) return const [];
@@ -158,8 +212,9 @@ class CmsSourceEngine {
           'wd': kw,
           'pg': '$page',
         }),
+        cancelToken: cancelToken,
       );
-      return parseXmlHome(xml, site).items;
+      return (await _parseXmlHomeAsync(xml, site)).items;
     }
 
     final json = await _http.getJsonWithVpnOrDirectFallback(
@@ -168,8 +223,9 @@ class CmsSourceEngine {
         'wd': kw,
         'pg': '$page',
       }),
+      cancelToken: cancelToken,
     );
-    return parseJsonHome(json, site).items;
+    return (await _parseJsonHomeAsync(json, site)).items;
   }
 
   Future<VodItem?> fetchDetail(SiteConfig site, String vodId) async {
@@ -179,22 +235,25 @@ class CmsSourceEngine {
       final xml = await _http.getTextWithVpnOrDirectFallback(
         _buildUrl(site.apiUrl, {'ac': 'videolist', 'ids': vodId}),
       );
-      final items = parseXmlHome(xml, site).items;
+      final items = (await _parseXmlHomeAsync(xml, site)).items;
       return items.isNotEmpty ? items.first : null;
     }
 
     final json = await _http.getJsonWithVpnOrDirectFallback(
       _buildUrl(site.apiUrl, {'ac': 'detail', 'ids': vodId}),
     );
-    final items = parseJsonHome(json, site).items;
+    final items = (await _parseJsonHomeAsync(json, site)).items;
     return items.isNotEmpty ? items.first : null;
   }
 
   // ---------------------------------------------------------------------------
-  // Pure Parsers (exposed for offline unit testing)
+  // Pure Parsers (exposed for offline unit testing & isolate offload)
   // ---------------------------------------------------------------------------
 
-  HomePageData parseJsonHome(dynamic decoded, SiteConfig site) {
+  HomePageData parseJsonHome(dynamic decoded, SiteConfig site) =>
+      _parseJsonHomeStatic(decoded, site);
+
+  static HomePageData _parseJsonHomeStatic(dynamic decoded, SiteConfig site) {
     if (decoded is! Map) return const HomePageData();
 
     final categories = <VodCategory>[];
@@ -215,7 +274,7 @@ class CmsSourceEngine {
     if (rawList is List) {
       for (final entry in rawList) {
         if (entry is! Map) continue;
-        final item = _parseJsonVod(Map<String, dynamic>.from(entry), site);
+        final item = _parseJsonVod(entry, site);
         if (item != null) items.add(item);
       }
     }
@@ -223,11 +282,10 @@ class CmsSourceEngine {
     return HomePageData(categories: categories, items: items);
   }
 
-  static final RegExp _unescapedAmpRegex = RegExp(
-    r'&(?!amp;|lt;|gt;|quot;|apos;|#\d+;|#x[0-9a-fA-F]+;)',
-  );
+  HomePageData parseXmlHome(String xmlText, SiteConfig site) =>
+      _parseXmlHomeStatic(xmlText, site);
 
-  HomePageData parseXmlHome(String xmlText, SiteConfig site) {
+  static HomePageData _parseXmlHomeStatic(String xmlText, SiteConfig site) {
     var cleaned = xmlText;
     if (cleaned.startsWith('\uFEFF')) {
       cleaned = cleaned.substring(1);
@@ -248,12 +306,19 @@ class CmsSourceEngine {
       cleaned = cleaned.substring(startIdx);
     }
 
-    // Escape bare `&` outside CDATA blocks and valid XML entities so malformed CMS XML still parses.
-    cleaned = cleaned.splitMapJoin(
-      RegExp(r'<!\[CDATA\[[\s\S]*?\]\]>'),
-      onMatch: (m) => m.group(0)!,
-      onNonMatch: (nonCdata) => nonCdata.replaceAll(_unescapedAmpRegex, '&amp;'),
-    );
+    // Escape bare `&` outside CDATA blocks and valid XML entities only when `&` is present.
+    if (cleaned.contains('&')) {
+      if (cleaned.contains('<![CDATA[')) {
+        cleaned = cleaned.splitMapJoin(
+          _cdataRegex,
+          onMatch: (m) => m.group(0)!,
+          onNonMatch: (nonCdata) =>
+              nonCdata.replaceAll(_unescapedAmpRegex, '&amp;'),
+        );
+      } else {
+        cleaned = cleaned.replaceAll(_unescapedAmpRegex, '&amp;');
+      }
+    }
 
     final XmlDocument document;
     try {
@@ -327,7 +392,7 @@ class CmsSourceEngine {
   }
 
   /// Splits Apple CMS `vod_play_from` and `vod_play_url` using `$$$`, `#`, `$`
-  /// and automatically identifies embedded Quark / UC share links.
+  /// and automatically identifies embedded Quark / UC / Baidu share links.
   static List<PlaySource> parsePlaySources(
     String playFrom,
     String playUrl,
@@ -387,7 +452,7 @@ class CmsSourceEngine {
     return sources;
   }
 
-  VodItem? _parseJsonVod(Map<String, dynamic> map, SiteConfig site) {
+  static VodItem? _parseJsonVod(Map<dynamic, dynamic> map, SiteConfig site) {
     final id = (map['vod_id'] ?? '').toString().trim();
     final title = (map['vod_name'] ?? '').toString().trim();
     if (id.isEmpty || title.isEmpty) return null;
@@ -404,7 +469,8 @@ class CmsSourceEngine {
     final director = (map['vod_director'] ?? '').toString().trim();
     final content = _cleanHtmlContent((map['vod_content'] ?? '').toString());
 
-    final rawScore = (map['vod_douban_score'] ?? map['vod_score'] ?? '').toString();
+    final rawScore =
+        (map['vod_douban_score'] ?? map['vod_score'] ?? '').toString();
     final scoreVal = TitleCleaner.extractScore(rawScore);
 
     final playFrom = (map['vod_play_from'] ?? '').toString();
@@ -440,8 +506,9 @@ class CmsSourceEngine {
   }
 
   static String _cleanHtmlContent(String raw) {
-    if (raw.trim().isEmpty) return '';
-    return raw
+    final trimmed = raw.trim();
+    if (trimmed.isEmpty) return '';
+    return trimmed
         .replaceAll(_htmlTagRegex, ' ')
         .replaceAll('&nbsp;', ' ')
         .replaceAll('&amp;', '&')

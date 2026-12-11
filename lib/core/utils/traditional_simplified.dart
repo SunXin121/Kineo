@@ -1,8 +1,13 @@
+import 'dart:typed_data';
+
 /// Fast built-in Traditional-to-Simplified Chinese converter ported from
 /// `moontv-desktop` (`src-tauri/src/danmaku.rs`).
 ///
 /// Shared by Danmaku T2S conversion, PanSou keyword relevance scoring, and
 /// cross-source Watch History title matching.
+///
+/// Backed by zero-allocation `Uint16List(65536)` direct BMP lookup tables with
+/// a zero-heap-churn fast-path return when [input] requires no conversion.
 abstract final class TraditionalSimplifiedConverter {
   static const String _trad =
       '萬與專業叢東絲丟兩嚴喪個丬豐臨為麗舉麼義烏樂喬習鄉書買亂爭於虧雲亙亞產畝親褻嚲億僅從侖倉儀們價眾優夥會伛傘偉傳傷倀倫傖偽佇體餘佛作傭僉俠侶僥偵側僑儈儕儂俁儔儼倆儷儉債傾傴僂償儲儺兒兌兗黨蘭關興茲養獸囅內岡冊寫軍農冢馮沖決況凍凈凄涼凌減湊凜幾鳳憑凱擊函鑿芻劃劉則剛創刪別剄剎劊劑剮劍剝劇勸辦務勵勁勞勢勳猛勱勻匭匯匱區協南單賣盧衛卻廳廁壓厭厙厲叄參對雙發變敘疊台號葉嘆聽啟吳吶嘔員咼嗆嗚詠呵啞噠曉嗶噦嘩嘰嘲嘴嘶嘸嘹嘻嘿噅噥嚌嚕嚙嚥嚳嚴囉囈蘇囑國圖團圓圍園國圇圈聖壓壘壙壞壟壩壯壺壽夠夢夥夾奪奮獎奧妝婦媽姍婭娛婁嬰嬸孫學孿寧寶實寵審憲宮寬賓寢對尋導壽將專尊層屆屬岡岩嶺嶽岸峽島峰嶠崢嶧嶺嶼嶽巋巒巔巰帥師帳帶幀幫幬幣幹並廣莊慶廬庫應廟龐廢廩開異棄張彌彎彈強歸當錄彥徹徑復從憶應懷態慍慘慚慟慢慣慼慮慰慶慷憂憊憐憑憲憶懇懈應懊懍懲懶懷懸懺懼懾戀戔戲戶拋挾捨掃授掉掌排掛採探接控推掩措揀揚換揮援損搖搜搞搬搭搶攜攝擺攤攪攢敵數斂斃斕斬斷無時晉晝暈暉暫暢曆曉曖曠書會朧東機殺雜權條來楊傑極構槍楓櫃檸柵標棧棟欄樹棲樣檢橢樓樂樞樣樸樹橋機橫櫻欄權次歡歐欲歎歸歲歷殘殞殤殺毀畢斃氣漢沒沖沙溝沒淪滬瀝瀟灑灘灣滅燈靈災爐爛爭為爺爾牆片版牘牽犧犛狀猶狂獨狹獅獄獎獸獵獻現理瑣瑤環璽瓊電畫暢疇疊療癒癡發皚監蓋盤盧睜瞞矚矯磚磯礙礦碼礎禮社視禍禦禪禱離種稱穀積穎穩競筆筍筑策籌簽簡算管節範築篋籃籩籟籠籤籌續繼纖細終組結絕絞絡給統絲經綁綜綠維綱網綴綸綻綺緊緒線締編緩緯練縛縣縫縮縱總績繁繃繆織繞繪繩繪繳繹繼繽續纏紅約級紀純綱納縱紛紙紋紡紐紓線紺紇練組紳細織終縐絆紼絀紹繹經給絢絨結絝繞絎繪給綻綜綠綴緇緬纜緹緲緝縕繅總縱繁繃織繕繚繞繡繒繳繹繼繽罌罰罵罷羅羈羊義群羨義羽習翹翻老聖聞聯聰聲職聽肅脅脈腳脫臉臘膩騰臥臨興舉舊艙艦艱艷藝節範薦草莊莖華萬落葉著葛葦蒼蘇蘋果蕩榮藥蘭蘿處虛號虧蟲蝦蝕蝸螞螢融蟲蟻蠅蠍衛衝補裝裡製複褲襲見觀規視覽覺親觸言訂計訊討訓託記訛訝訟訣訥訪設許訴診註證評詛識詐訴詞詢試詩話該詳誇認誕誘語誠誤說誦請諸諾讀課誰調諒論諺諱謀諜謊諧諤謂諷諭諮諳諺諦謎謝謠謗謙講謊謝謹證識譚譜警譯議護譽讀變讓讒讚谷豈豎豐貝貞負財貢貧貨販貪貫責貯貰貴貶買貸費貼賀貽貿賀賃賄資賈賊賑賓賜賞賠賢賣賤賦質賬賭賴賺購賽贊贈贏贛趙趕趨躍躒躑踴踐踏蹤躍車軌軒轉輪軟轟輕載較輔輛輩輝輟輥輜輸入辭農運近這進遠違連遲還適選遺遙遞邊邏鄧鄭鄰醫醬釀釋裡重野量金針釣鈍鈔鐘鋼欽鈞鉤鈕錢鉗鑽鐵鈴鉛鉚銘銳銷鋁鋅鋒鋤鋪鎖鋰鍋銹錯錦錫錮錄錐鍵鋸錳錢鍛鍍鎮鎳鎮鏡鐘鐵鑄鑒礦長門閃閉問闖閏閑間悶閘鬧閨聞閩閥閣閱閹閻闡闊隊陽陰陣階際陸陳險隨隱隸隻雄雅集雇雙雜雞離難雲電霧靈靜響頁頂頃項順須頑顧頓頒頌預顱領頗頸頡頰頭頻顆題額顏願類顧顯風飄飛食飢飯飲飾飽飼餅養餌餓餘館饒馬馭駝駐駕驗騎騙騷驅驕驗驚骨體高髮鬆鬥鬧鬱鬼魅魔魚魯鮮鯉鯨鳥鳴鴉鴨鴻鵝鶴鷹鹿麥麻黃點黨齊齋齒齡龍龜';
@@ -52,7 +57,7 @@ abstract final class TraditionalSimplifiedConverter {
     '賞': '赏', '幣': '币', '訂': '订', '閱': '阅', '絲': '丝',
     '鐵': '铁', '桿': '杆', '壓': '压', '歲': '岁', '歷': '历',
     '紀': '纪', '錄': '录', '創': '创', '藝': '艺', '術': '术',
-    '設': '设', '計': '计', '節': '节', '響': '响', '確': '确',
+    '設': '设', '計': '计', '節': '节', '響': '响', '確': '确', '測': '测',
     '簡': '简', '單': '单', '嚴': '严', '肅': '肃', '謹': '谨',
     '專': '专', '業': '业', '殘': '残', '溫': '温', '療': '疗',
     '癒': '愈', '鬱': '郁', '臺': '台', '灣': '湾', '東': '东',
@@ -150,53 +155,93 @@ abstract final class TraditionalSimplifiedConverter {
     '齒': '齿', '齡': '龄', '慶': '庆', '蓮': '莲', '蒼': '苍',
   };
 
-  static Map<int, int>? _codePointMap;
+  static final ({Uint16List t2s, Uint16List s2t}) _tables = _buildTables();
 
-  static Map<int, int> get _map {
-    final existing = _codePointMap;
-    if (existing != null) return existing;
+  @pragma('vm:prefer-inline')
+  static Uint16List get _t2s => _tables.t2s;
 
-    final out = <int, int>{};
-    final tradRunes = _trad.runes.toList();
-    final simpRunes = _simp.runes.toList();
-    final len = tradRunes.length < simpRunes.length
-        ? tradRunes.length
-        : simpRunes.length;
-    for (var i = 0; i < len; i++) {
-      final t = tradRunes[i];
-      final s = simpRunes[i];
-      if (t != s) {
-        out[t] = s;
+  @pragma('vm:prefer-inline')
+  static Uint16List get _s2t => _tables.s2t;
+
+  static ({Uint16List t2s, Uint16List s2t}) _buildTables() {
+    final t2s = Uint16List(65536);
+    final s2t = Uint16List(65536);
+    for (var i = 0; i < 65536; i++) {
+      t2s[i] = i;
+      s2t[i] = i;
+    }
+
+    final seenTrad = Uint8List(65536);
+    final insertionOrder = <int>[];
+
+    void put(int t, int s) {
+      if (t != s && t <= 0xFFFF && s <= 0xFFFF) {
+        if (seenTrad[t] == 0) {
+          seenTrad[t] = 1;
+          insertionOrder.add(t);
+        }
+        t2s[t] = s;
       }
     }
+
+    final len = _trad.length < _simp.length ? _trad.length : _simp.length;
+    for (var i = 0; i < len; i++) {
+      put(_trad.codeUnitAt(i), _simp.codeUnitAt(i));
+    }
     _extraPairs.forEach((k, v) {
-      final t = k.runes.first;
-      final s = v.runes.first;
-      if (t != s) {
-        out[t] = s;
+      if (k.isNotEmpty && v.isNotEmpty) {
+        put(k.codeUnitAt(0), v.codeUnitAt(0));
       }
     });
     // Fix exact mapping for 飼 -> 饲
-    out['飼'.runes.first] = '饲'.runes.first;
-    _codePointMap = out;
-    return out;
+    put(0x98DF, 0x9972);
+
+    final seenSimp = Uint8List(65536);
+    for (var i = 0; i < insertionOrder.length; i++) {
+      final trad = insertionOrder[i];
+      final simp = t2s[trad];
+      if (simp != trad && seenSimp[simp] == 0) {
+        seenSimp[simp] = 1;
+        s2t[simp] = trad;
+      }
+    }
+
+    return (t2s: t2s, s2t: s2t);
+  }
+
+  static String _convert(String input, Uint16List table) {
+    final len = input.length;
+    if (len == 0) return input;
+
+    // Fast zero-allocation scan: returns [input] untouched with 0 heap churn
+    // whenever no character requires conversion.
+    var firstDiff = -1;
+    for (var i = 0; i < len; i++) {
+      final cu = input.codeUnitAt(i);
+      if (table[cu & 0xFFFF] != cu) {
+        firstDiff = i;
+        break;
+      }
+    }
+    if (firstDiff < 0) return input;
+
+    final out = Uint16List(len);
+    for (var i = 0; i < firstDiff; i++) {
+      out[i] = input.codeUnitAt(i);
+    }
+    out[firstDiff] = table[input.codeUnitAt(firstDiff) & 0xFFFF];
+    for (var i = firstDiff + 1; i < len; i++) {
+      out[i] = table[input.codeUnitAt(i) & 0xFFFF];
+    }
+    return String.fromCharCodes(out);
   }
 
   /// Converts Traditional Chinese characters in [input] to Simplified Chinese.
-  static String toSimplified(String input) {
-    if (input.isEmpty) return input;
-    final map = _map;
-    final sb = StringBuffer();
-    var changed = false;
-    for (final rune in input.runes) {
-      final mapped = map[rune];
-      if (mapped != null) {
-        sb.writeCharCode(mapped);
-        changed = true;
-      } else {
-        sb.writeCharCode(rune);
-      }
-    }
-    return changed ? sb.toString() : input;
-  }
+  @pragma('vm:prefer-inline')
+  static String toSimplified(String input) => _convert(input, _t2s);
+
+  /// Converts Simplified Chinese characters in [input] to Traditional Chinese
+  /// (used for Bahamut AniGamer search queries).
+  @pragma('vm:prefer-inline')
+  static String toTraditional(String input) => _convert(input, _s2t);
 }

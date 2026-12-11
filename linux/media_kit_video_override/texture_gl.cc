@@ -77,10 +77,60 @@ struct _TextureGL {
   guint32 fbo;
   guint32 mpv_texture;
   EGLImageKHR egl_image;
+  EGLContext flutter_context;
   guint32 current_width;
   guint32 current_height;
   VideoOutput* video_output;
 };
+
+typedef struct {
+  EGLContext context;
+  guint32 texture_id;
+} RetiredFlutterTexture;
+
+static GMutex g_retired_mutex;
+static GArray* g_retired_textures = nullptr;
+static gint g_retired_count = 0;
+
+static void retire_flutter_texture(EGLContext ctx, guint32 tex_id) {
+  if (ctx == EGL_NO_CONTEXT || tex_id == 0) {
+    return;
+  }
+  g_mutex_lock(&g_retired_mutex);
+  if (g_retired_textures == nullptr) {
+    g_retired_textures =
+        g_array_new(FALSE, FALSE, sizeof(RetiredFlutterTexture));
+  }
+  RetiredFlutterTexture entry{ctx, tex_id};
+  g_array_append_val(g_retired_textures, entry);
+  g_atomic_int_set(&g_retired_count, (gint)g_retired_textures->len);
+  g_mutex_unlock(&g_retired_mutex);
+}
+
+static void drain_retired_flutter_textures(EGLContext current_ctx) {
+  if (current_ctx == EGL_NO_CONTEXT ||
+      g_atomic_int_get(&g_retired_count) == 0) {
+    return;
+  }
+  g_mutex_lock(&g_retired_mutex);
+  if (g_retired_textures != nullptr && g_retired_textures->len > 0) {
+    guint i = 0;
+    while (i < g_retired_textures->len) {
+      RetiredFlutterTexture entry =
+          g_array_index(g_retired_textures, RetiredFlutterTexture, i);
+      if (entry.context == current_ctx) {
+        if (entry.texture_id != 0) {
+          glDeleteTextures(1, &entry.texture_id);
+        }
+        g_array_remove_index_fast(g_retired_textures, i);
+      } else {
+        i++;
+      }
+    }
+    g_atomic_int_set(&g_retired_count, (gint)g_retired_textures->len);
+  }
+  g_mutex_unlock(&g_retired_mutex);
+}
 
 G_DEFINE_TYPE(TextureGL, texture_gl, fl_texture_gl_get_type())
 
@@ -90,6 +140,7 @@ static void texture_gl_init(TextureGL* self) {
   self->fbo = 0;
   self->mpv_texture = 0;
   self->egl_image = EGL_NO_IMAGE_KHR;
+  self->flutter_context = EGL_NO_CONTEXT;
   self->current_width = 1;
   self->current_height = 1;
   self->video_output = nullptr;
@@ -120,7 +171,9 @@ void texture_gl_cleanup_mpv_resources(TextureGL* self) {
 
 static void texture_gl_dispose(GObject* object) {
   TextureGL* self = TEXTURE_GL(object);
-  if (eglGetCurrentContext() != EGL_NO_CONTEXT) {
+  EGLContext current_ctx = eglGetCurrentContext();
+  if (self->flutter_context != EGL_NO_CONTEXT &&
+      current_ctx == self->flutter_context) {
     if (self->name != 0) {
       glDeleteTextures(1, &self->name);
       self->name = 0;
@@ -130,9 +183,16 @@ static void texture_gl_dispose(GObject* object) {
       self->dummy_name = 0;
     }
   } else {
+    // Disposed on GTK Platform Thread while `flutter_context` belongs to
+    // Flutter's Raster Thread: queue texture IDs for Raster-Thread reclamation
+    // so 33.2 MB 4K EGLImage sibling storage is never leaked nor deleted in the
+    // wrong EGLContext.
+    retire_flutter_texture(self->flutter_context, self->name);
+    retire_flutter_texture(self->flutter_context, self->dummy_name);
     self->name = 0;
     self->dummy_name = 0;
   }
+  self->flutter_context = EGL_NO_CONTEXT;
   self->current_width = 1;
   self->current_height = 1;
   self->video_output = nullptr;
@@ -155,6 +215,10 @@ static void ensure_dummy_texture(TextureGL* self) {
   if (self->dummy_name != 0) {
     return;
   }
+  EGLContext cur_ctx = eglGetCurrentContext();
+  if (cur_ctx != EGL_NO_CONTEXT) {
+    self->flutter_context = cur_ctx;
+  }
   GLint prev_tex = 0;
   glGetIntegerv(GL_TEXTURE_BINDING_2D, &prev_tex);
   glGenTextures(1, &self->dummy_name);
@@ -176,6 +240,8 @@ gboolean texture_gl_populate_texture(FlTextureGL* texture,
   (void)error;
   TextureGL* self = TEXTURE_GL(texture);
   VideoOutput* video_output = self->video_output;
+  EGLContext flutter_context = eglGetCurrentContext();
+  drain_retired_flutter_textures(flutter_context);
 
   if (video_output == nullptr || video_output_is_destroyed(video_output)) {
     ensure_dummy_texture(self);
@@ -199,24 +265,37 @@ gboolean texture_gl_populate_texture(FlTextureGL* texture,
     return TRUE;
   }
 
-  gint64 raw_w = video_output_get_width(video_output);
-  gint64 raw_h = video_output_get_height(video_output);
+  gboolean has_new_frame = video_output_consume_new_frame(video_output);
+  gboolean first_frame =
+      (self->name == 0 || self->fbo == 0 || self->mpv_texture == 0);
+
+  // Fast path: 60-144Hz UI / Danmaku repaint when neither mpv nor `set_size`
+  // produced a new frame. Zero mpv property IPC, zero EGL context switches,
+  // zero redundant 4K FBO renders, and 100% race-free against `dispose`.
+  if (!first_frame && !has_new_frame) {
+    *target = GL_TEXTURE_2D;
+    *name = self->name;
+    *width = self->current_width;
+    *height = self->current_height;
+    video_output_unlock_gl(video_output);
+    return TRUE;
+  }
+
+  gint64 raw_w = 0;
+  gint64 raw_h = 0;
+  video_output_get_dimensions(video_output, &raw_w, &raw_h, TRUE);
 
   gboolean notify_resize = FALSE;
 
-  if (raw_w > 0 && raw_h > 0 && pfn_eglCreateImageKHR != nullptr &&
+  if (pfn_eglCreateImageKHR != nullptr &&
       pfn_glEGLImageTargetTexture2DOES != nullptr) {
-    guint32 required_width = (guint32)raw_w;
-    guint32 required_height = (guint32)raw_h;
+    guint32 required_width = raw_w > 0 ? (guint32)raw_w : 0;
+    guint32 required_height = raw_h > 0 ? (guint32)raw_h : 0;
+    gboolean resize =
+        (required_width > 0 && required_height > 0) &&
+        (self->current_width != required_width ||
+         self->current_height != required_height);
 
-    gboolean first_frame =
-        (self->name == 0 || self->fbo == 0 || self->mpv_texture == 0);
-    gboolean resize = (self->current_width != required_width ||
-                       self->current_height != required_height);
-    gboolean has_new_frame = video_output_consume_new_frame(video_output);
-
-    // Fast path: UI / Danmaku repainted at 60-144Hz while no new video frame
-    // arrived from mpv. Return the existing shared texture immediately!
     if (!first_frame && !resize && !has_new_frame) {
       *target = GL_TEXTURE_2D;
       *name = self->name;
@@ -227,7 +306,6 @@ gboolean texture_gl_populate_texture(FlTextureGL* texture,
     }
 
     EGLDisplay flutter_display = eglGetCurrentDisplay();
-    EGLContext flutter_context = eglGetCurrentContext();
     EGLSurface flutter_draw = eglGetCurrentSurface(EGL_DRAW);
     EGLSurface flutter_read = eglGetCurrentSurface(EGL_READ);
 
@@ -237,11 +315,27 @@ gboolean texture_gl_populate_texture(FlTextureGL* texture,
     mpv_render_context* render_context =
         video_output_get_render_context(video_output);
 
-    if (first_frame || resize) {
-      GLint prev_flutter_tex = 0;
-      glGetIntegerv(GL_TEXTURE_BINDING_2D, &prev_flutter_tex);
+    // Single `Flutter -> mpv -> Flutter` context switch pair (even on
+    // first_frame / resize, cutting EGL context switches and flushes in half).
+    if (eglMakeCurrent(egl_display, egl_surface, egl_surface, egl_context)) {
+      uint64_t flags = mpv_render_context_update(render_context);
+      gboolean mpv_has_frame = (flags & MPV_RENDER_UPDATE_FRAME) != 0;
 
-      if (eglMakeCurrent(egl_display, egl_surface, egl_surface, egl_context)) {
+      // If `video-out-params` became valid inside `mpv_render_context_update`,
+      // refresh dimensions before allocating the FBO.
+      if ((required_width == 0 || required_height == 0) && mpv_has_frame) {
+        video_output_get_dimensions(video_output, &raw_w, &raw_h, TRUE);
+        if (raw_w > 0 && raw_h > 0) {
+          required_width = (guint32)raw_w;
+          required_height = (guint32)raw_h;
+          resize = (self->current_width != required_width ||
+                    self->current_height != required_height);
+        }
+      }
+
+      gboolean rebind_flutter_target = FALSE;
+      if ((first_frame || resize) && required_width > 0 &&
+          required_height > 0) {
         if (!first_frame) {
           texture_gl_cleanup_mpv_resources(self);
         }
@@ -261,47 +355,31 @@ gboolean texture_gl_populate_texture(FlTextureGL* texture,
 
         glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
                                GL_TEXTURE_2D, self->mpv_texture, 0);
-
-        const EGLint egl_image_attribs[] = {EGL_NONE};
-        self->egl_image = pfn_eglCreateImageKHR(
-            egl_display, egl_context, EGL_GL_TEXTURE_2D_KHR,
-            (EGLClientBuffer)(guintptr)self->mpv_texture, egl_image_attribs);
-
-        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        GLenum fb_status = glCheckFramebufferStatus(GL_FRAMEBUFFER);
         glBindTexture(GL_TEXTURE_2D, 0);
-        glFlush();
 
-        eglMakeCurrent(flutter_display, flutter_draw, flutter_read,
-                       flutter_context);
+        if (fb_status == GL_FRAMEBUFFER_COMPLETE) {
+          const EGLint egl_image_attribs[] = {EGL_NONE};
+          self->egl_image = pfn_eglCreateImageKHR(
+              egl_display, egl_context, EGL_GL_TEXTURE_2D_KHR,
+              (EGLClientBuffer)(guintptr)self->mpv_texture, egl_image_attribs);
+        }
 
         if (self->egl_image != EGL_NO_IMAGE_KHR) {
-          if (self->name != 0) {
-            glDeleteTextures(1, &self->name);
-            self->name = 0;
-          }
-          glGenTextures(1, &self->name);
-          glBindTexture(GL_TEXTURE_2D, self->name);
-          glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-          glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-          glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-          glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-          pfn_glEGLImageTargetTexture2DOES(GL_TEXTURE_2D, self->egl_image);
-
           self->current_width = required_width;
           self->current_height = required_height;
-          notify_resize = TRUE;
+          rebind_flutter_target = TRUE;
+        } else {
+          glBindFramebuffer(GL_FRAMEBUFFER, 0);
+          texture_gl_cleanup_mpv_resources(self);
         }
       }
-      glBindTexture(GL_TEXTURE_2D, (GLuint)prev_flutter_tex);
-    }
 
-    if (self->fbo != 0 && self->name != 0 &&
-        eglMakeCurrent(egl_display, egl_surface, egl_surface, egl_context)) {
-      uint64_t flags = mpv_render_context_update(render_context);
       EGLSyncKHR fence = EGL_NO_SYNC_KHR;
-
-      if (first_frame || resize || has_new_frame ||
-          (flags & MPV_RENDER_UPDATE_FRAME) != 0) {
+      // Only invoke 4K `mpv_render_context_render` when an actual frame update
+      // or FBO allocation/resize occurred — never on non-frame mpv notifications!
+      if (self->fbo != 0 && self->egl_image != EGL_NO_IMAGE_KHR &&
+          (rebind_flutter_target || mpv_has_frame)) {
         glBindFramebuffer(GL_FRAMEBUFFER, self->fbo);
         glViewport(0, 0, (GLsizei)self->current_width,
                    (GLsizei)self->current_height);
@@ -326,10 +404,31 @@ gboolean texture_gl_populate_texture(FlTextureGL* texture,
               pfn_eglCreateSyncKHR(egl_display, EGL_SYNC_FENCE_KHR, nullptr);
         }
         glFlush();
+      } else {
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
       }
 
       eglMakeCurrent(flutter_display, flutter_draw, flutter_read,
                      flutter_context);
+
+      if (rebind_flutter_target && self->egl_image != EGL_NO_IMAGE_KHR) {
+        self->flutter_context = flutter_context;
+        GLint prev_flutter_tex = 0;
+        glGetIntegerv(GL_TEXTURE_BINDING_2D, &prev_flutter_tex);
+        if (self->name == 0) {
+          glGenTextures(1, &self->name);
+          glBindTexture(GL_TEXTURE_2D, self->name);
+          glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+          glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+          glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+          glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        } else {
+          glBindTexture(GL_TEXTURE_2D, self->name);
+        }
+        pfn_glEGLImageTargetTexture2DOES(GL_TEXTURE_2D, self->egl_image);
+        glBindTexture(GL_TEXTURE_2D, (GLuint)prev_flutter_tex);
+        notify_resize = TRUE;
+      }
 
       if (fence != EGL_NO_SYNC_KHR) {
         pfn_eglWaitSyncKHR(flutter_display, fence, 0);

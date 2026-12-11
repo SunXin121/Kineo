@@ -1,4 +1,6 @@
 import 'dart:async';
+import 'dart:collection';
+import 'dart:typed_data';
 
 import '../utils/http_client.dart';
 import '../utils/title_cleaner.dart';
@@ -17,11 +19,18 @@ class PinyinSuggestService {
       : _http = httpClient ?? HttpClient();
 
   final HttpClient _http;
-  final Map<String, List<String>> _onlineCache = {};
+  final LinkedHashMap<String, List<String>> _onlineCache = LinkedHashMap();
+  final Map<String, Future<List<String>>> _onlineInFlight = {};
 
+  static const int _maxOnlineCache = 256;
+  static const int _maxInitialsCache = 4096;
   static const Duration _onlineTimeout = Duration(milliseconds: 2500);
   static final RegExp _initialQueryPattern = RegExp(r'^[a-zA-Z0-9]{2,24}$');
   static final RegExp _cjkPattern = RegExp(r'[\u4e00-\u9fff]');
+  static final RegExp _multiSpaceRe = RegExp(r'\s+');
+
+  static final LinkedHashMap<String, ({String primary, String alt})>
+      _initialsLru = LinkedHashMap();
 
   static const List<String> _noiseKeywords = [
     '免费全集',
@@ -220,24 +229,95 @@ class PinyinSuggestService {
     '盛': 'sc',
   };
 
-  static Map<int, String>? _charIndex;
+  static Map<int, int>? _charCodeUnitIndex;
+  static Map<int, int>? _polyphoneAltCodeUnits;
 
-  static Map<int, String> _ensureIndex() {
-    final existing = _charIndex;
+  static Map<int, int> _ensureCodeUnitIndex() {
+    final existing = _charCodeUnitIndex;
     if (existing != null) return existing;
-    final map = <int, String>{};
+    final map = <int, int>{};
     _gb2312Buckets.forEach((initial, chars) {
+      final cu = initial.codeUnitAt(0);
       for (final rune in chars.runes) {
-        map[rune] = initial;
+        map[rune] = cu;
       }
     });
     _extraInitials.forEach((char, initial) {
+      final cu = initial.codeUnitAt(0);
       for (final rune in char.runes) {
-        map[rune] = initial;
+        map[rune] = cu;
       }
     });
-    _charIndex = map;
+    _charCodeUnitIndex = map;
     return map;
+  }
+
+  static Map<int, int> _ensurePolyphoneIndex() {
+    final existing = _polyphoneAltCodeUnits;
+    if (existing != null) return existing;
+    final map = <int, int>{};
+    _polyphones.forEach((ch, poly) {
+      if (poly.length > 1) {
+        map[ch.runes.first] = poly.codeUnitAt(1);
+      }
+    });
+    _polyphoneAltCodeUnits = map;
+    return map;
+  }
+
+  static ({String primary, String alt}) _computeBothInitialsCached(String text) {
+    final cached = _initialsLru.remove(text);
+    if (cached != null) {
+      _initialsLru[text] = cached;
+      return cached;
+    }
+
+    final index = _ensureCodeUnitIndex();
+    final polyMap = _ensurePolyphoneIndex();
+    final len = text.length;
+    final pOut = Uint8List(len);
+    final aOut = Uint8List(len);
+    var outLen = 0;
+    var hasDiff = false;
+
+    for (final rune in text.runes) {
+      if (rune >= 0x41 && rune <= 0x5A) {
+        final low = rune + 0x20;
+        pOut[outLen] = low;
+        aOut[outLen] = low;
+        outLen++;
+      } else if ((rune >= 0x61 && rune <= 0x7A) ||
+          (rune >= 0x30 && rune <= 0x39)) {
+        pOut[outLen] = rune;
+        aOut[outLen] = rune;
+        outLen++;
+      } else {
+        final primaryCu = index[rune];
+        final altCu = polyMap[rune] ?? primaryCu;
+        if (primaryCu != null) {
+          pOut[outLen] = primaryCu;
+          aOut[outLen] = altCu!;
+          if (altCu != primaryCu) hasDiff = true;
+          outLen++;
+        } else if (altCu != null) {
+          pOut[outLen] = altCu;
+          aOut[outLen] = altCu;
+          outLen++;
+        }
+      }
+    }
+
+    final primaryStr =
+        String.fromCharCodes(Uint8List.sublistView(pOut, 0, outLen));
+    final altStr = hasDiff
+        ? String.fromCharCodes(Uint8List.sublistView(aOut, 0, outLen))
+        : primaryStr;
+    final pair = (primary: primaryStr, alt: altStr);
+    _initialsLru[text] = pair;
+    if (_initialsLru.length > _maxInitialsCache) {
+      _initialsLru.remove(_initialsLru.keys.first);
+    }
+    return pair;
   }
 
   /// Returns true when [input] looks like 2+ pure ASCII letters/digits
@@ -250,21 +330,8 @@ class PinyinSuggestService {
   /// Converts a mixed Chinese / alphanumeric title into lowercase Pinyin
   /// initials (e.g. `'庆余年第二季'` -> `'qyndej'`, `'流浪地球2'` -> `'lldq2'`).
   static String toInitials(String text) {
-    final index = _ensureIndex();
-    final buf = StringBuffer();
-    for (final rune in text.runes) {
-      if ((rune >= 0x41 && rune <= 0x5A) ||
-          (rune >= 0x61 && rune <= 0x7A) ||
-          (rune >= 0x30 && rune <= 0x39)) {
-        buf.write(String.fromCharCode(rune).toLowerCase());
-      } else {
-        final mapped = index[rune];
-        if (mapped != null) {
-          buf.write(mapped);
-        }
-      }
-    }
-    return buf.toString();
+    if (text.isEmpty) return '';
+    return _computeBothInitialsCached(text).primary;
   }
 
   /// Returns true if [title] matches [query] either by primary Pinyin initials,
@@ -276,34 +343,19 @@ class PinyinSuggestService {
     final target = clean.isNotEmpty ? clean : title.trim();
     if (target.toLowerCase().contains(q)) return true;
 
-    final primary = toInitials(target);
-    if (primary.startsWith(q)) return true;
-    if (primary.contains(q) && q.length >= 3) return true;
+    final pair = _computeBothInitialsCached(target);
+    if (pair.primary.startsWith(q)) return true;
+    if (pair.primary.contains(q) && q.length >= 3) return true;
 
-    // Polyphone fallback check for short prefixes (e.g. `cqsl` vs `zqsl`).
-    final alt = _toAlternateInitials(target);
-    if (alt != primary && alt.startsWith(q)) return true;
+    if (!identical(pair.alt, pair.primary) && pair.alt.startsWith(q)) {
+      return true;
+    }
     return false;
   }
 
   static String _toAlternateInitials(String text) {
-    final index = _ensureIndex();
-    final buf = StringBuffer();
-    for (final rune in text.runes) {
-      final ch = String.fromCharCode(rune);
-      final poly = _polyphones[ch];
-      if (poly != null && poly.length > 1) {
-        buf.write(poly[1]);
-      } else if ((rune >= 0x41 && rune <= 0x5A) ||
-          (rune >= 0x61 && rune <= 0x7A) ||
-          (rune >= 0x30 && rune <= 0x39)) {
-        buf.write(ch.toLowerCase());
-      } else {
-        final mapped = index[rune];
-        if (mapped != null) buf.write(mapped);
-      }
-    }
-    return buf.toString();
+    if (text.isEmpty) return '';
+    return _computeBothInitialsCached(text).alt;
   }
 
   /// Matches local candidate titles against [query], ranking prefix initial
@@ -361,21 +413,42 @@ class PinyinSuggestService {
       limit: limit,
     );
 
-    List<String>? onlineMatches = _onlineCache[key];
-    if (onlineMatches == null) {
-      final results = await Future.wait<List<String>>([
-        _fetchIqiyi(trimmed),
-        _fetchBilibili(trimmed),
-      ]);
-      final mergedOnline = _mergeUnique(
-        [...results[0], ...results[1]],
-        query: key,
-        limit: limit * 2,
-      );
-      if (mergedOnline.isNotEmpty) {
-        _onlineCache[key] = mergedOnline;
+    List<String>? onlineMatches = _onlineCache.remove(key);
+    if (onlineMatches != null) {
+      _onlineCache[key] = onlineMatches;
+    } else {
+      final inflight = _onlineInFlight[key];
+      if (inflight != null) {
+        onlineMatches = await inflight;
+      } else {
+        final future = () async {
+          final results = await Future.wait<List<String>>([
+            _fetchIqiyi(trimmed),
+            _fetchBilibili(trimmed),
+          ]);
+          final mergedOnline = _mergeUnique(
+            [...results[0], ...results[1]],
+            query: key,
+            limit: limit * 2,
+          );
+          if (mergedOnline.isNotEmpty) {
+            _onlineCache.remove(key);
+            _onlineCache[key] = mergedOnline;
+            while (_onlineCache.length > _maxOnlineCache) {
+              _onlineCache.remove(_onlineCache.keys.first);
+            }
+          }
+          return mergedOnline;
+        }();
+        _onlineInFlight[key] = future;
+        try {
+          onlineMatches = await future;
+        } finally {
+          if (identical(_onlineInFlight[key], future)) {
+            _onlineInFlight.remove(key);
+          }
+        }
       }
-      onlineMatches = mergedOnline;
     }
 
     // Prioritize local catalog hits that match exact initials first, then
@@ -489,7 +562,7 @@ class PinyinSuggestService {
   }
 
   static String _normalizeSuggestionTitle(String raw) {
-    var s = raw.replaceAll(RegExp(r'\s+'), ' ').trim();
+    var s = raw.replaceAll(_multiSpaceRe, ' ').trim();
     if (s.isEmpty) return '';
     // Strip trailing promotional punctuation / brackets while keeping season info.
     s = TitleCleaner.cleanTitle(s);
