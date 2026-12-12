@@ -174,6 +174,35 @@ class PlayerChapter {
   int get hashCode => Object.hash(index, title, start, end);
 }
 
+/// Allowed FFmpeg / `libmpv` protocols passed to `media_kit`'s
+/// `PlayerConfiguration.protocolWhitelist`.
+///
+/// Includes `'httpproxy'` alongside `media_kit`'s default protocol list so
+/// `libavformat`'s HLS demuxer can open `#EXT-X-KEY:METHOD=AES-128` keys,
+/// sub-playlists, and encrypted `crypto+https://` segments when desktop
+/// `HTTP_PROXY` / `HTTPS_PROXY` environment variables are set (instead of
+/// failing `avformat_open_input()` with `Protocol 'httpproxy' not on whitelist`
+/// and falling back to plain playlist parsing -> `Failed to recognize file format`).
+const List<String> kMpvProtocolWhitelist = [
+  'udp',
+  'rtp',
+  'tcp',
+  'tls',
+  'data',
+  'file',
+  'http',
+  'https',
+  'httpproxy',
+  'crypto',
+];
+
+/// Default FFmpeg HTTP stream options passed to `libmpv`'s `stream-lavf-o`.
+///
+/// Intentionally omits `reconnect_streamed=1`, which causes FFmpeg 6.x to enter
+/// an EOF reconnect loop on `Transfer-Encoding: chunked` HLS sub-playlists
+/// served without `Content-Length` (e.g. 360高清 Express/nginx origins).
+const String kMpvStreamLavfOptions = 'reconnect=1,reconnect_delay_max=5';
+
 /// Property keys queried by [collectMpvStats].
 const List<String> kMpvTechStatProperties = [
   'video-codec',

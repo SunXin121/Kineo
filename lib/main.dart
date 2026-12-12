@@ -14,6 +14,7 @@ import 'core/sources/default_subscription_bootstrap.dart';
 import 'core/sources/source_manager.dart';
 import 'core/storage/storage_service.dart';
 import 'core/utils/http_client.dart';
+import 'core/utils/loopback_no_proxy.dart';
 import 'ui/shell/kineo_shell.dart';
 import 'ui/theme/kineo_theme.dart';
 
@@ -29,6 +30,7 @@ void configureKineoImageCache() {
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
   configureKineoImageCache();
+  ensureLoopbackNoProxy();
   MediaKit.ensureInitialized();
 
   final storage = StorageService();

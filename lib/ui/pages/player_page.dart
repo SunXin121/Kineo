@@ -30,6 +30,7 @@ import '../../core/player/player_preferences.dart';
 import '../../core/player/player_utils.dart';
 import '../../core/player/subtitle_service.dart';
 import '../../core/sources/source_manager.dart';
+import '../../core/utils/loopback_no_proxy.dart';
 import '../../core/utils/poster_url_sanitizer.dart';
 import '../../core/utils/title_cleaner.dart';
 import '../shell/kineo_shell.dart';
@@ -497,11 +498,13 @@ class _PlayerPageState extends State<PlayerPage> {
   void _ensureNativePlayerInitialized() {
     if (_nativePlayerInitialized || widget.debugDisableNativePlayer) return;
     _nativePlayerInitialized = true;
+    ensureLoopbackNoProxy();
     final storage = widget.sourceManager.storage;
     final hwDecode = storage.isInitialized ? storage.hardwareDecode : true;
     final player = Player(
       configuration: const PlayerConfiguration(
         bufferSize: 64 * 1024 * 1024,
+        protocolWhitelist: kMpvProtocolWhitelist,
       ),
     );
     _player = player;
@@ -1310,8 +1313,7 @@ class _PlayerPageState extends State<PlayerPage> {
         'demuxer-max-back-bytes': '33554432',
         'demuxer-readahead-secs': '60',
         'network-timeout': '20',
-        'stream-lavf-o':
-            'reconnect=1,reconnect_streamed=1,reconnect_delay_max=5',
+        'stream-lavf-o': kMpvStreamLavfOptions,
         'hwdec': hwdec,
         'hr-seek': 'no',
         'vd-lavc-threads': '0',
