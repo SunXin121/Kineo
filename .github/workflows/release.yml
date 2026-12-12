@@ -26,6 +26,29 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Ensure unzip is available on Windows
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (-not (Get-Command unzip -ErrorAction SilentlyContinue)) {
+            choco install -y unzip --no-progress
+            if ($LASTEXITCODE -ne 0) {
+              throw "choco install unzip failed with exit code $LASTEXITCODE"
+            }
+          }
+          $unzipCmd = Get-Command unzip -ErrorAction SilentlyContinue
+          if (-not $unzipCmd) {
+            $chocoBin = Join-Path $env:ProgramData 'chocolatey\bin'
+            if (Test-Path (Join-Path $chocoBin 'unzip.exe')) {
+              Add-Content -Path $env:GITHUB_PATH -Value $chocoBin
+              $env:PATH = "$chocoBin;$env:PATH"
+              $unzipCmd = Get-Command unzip -ErrorAction Stop
+            } else {
+              throw 'unzip command is still unavailable after installation'
+            }
+          }
+          Write-Host "Using unzip at $($unzipCmd.Source)"
+
       - name: Setup Flutter (stable)
         uses: subosito/flutter-action@v2
         with:
