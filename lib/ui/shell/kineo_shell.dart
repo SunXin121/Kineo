@@ -174,6 +174,14 @@ class KineoShell extends StatefulWidget {
 }
 
 class _KineoShellState extends State<KineoShell> {
+  static const int _homeTabIndex = 0;
+  static const int _browseTabIndex = 1;
+  static const int _duanjuTabIndex = 2;
+  static const int _searchTabIndex = 3;
+  static const int _libraryTabIndex = 4;
+  static const int _liveTabIndex = 5;
+  static const int _settingsTabIndex = 6;
+
   static const List<_NavDestination> _destinations = [
     _NavDestination(
       label: '首页',
@@ -184,6 +192,11 @@ class _KineoShellState extends State<KineoShell> {
       label: '片库',
       icon: Icons.grid_view_outlined,
       activeIcon: Icons.grid_view_rounded,
+    ),
+    _NavDestination(
+      label: '短剧',
+      icon: Icons.bolt_outlined,
+      activeIcon: Icons.bolt_rounded,
     ),
     _NavDestination(
       label: '搜索',
@@ -234,8 +247,8 @@ class _KineoShellState extends State<KineoShell> {
   );
   int get _nestedPageDepth => _contentRouteObserver.pageDepth;
   bool _isPlayerImmersive = false;
-  int _selectedIndex = 0;
-  final Set<int> _visitedTabs = <int>{0};
+  int _selectedIndex = _homeTabIndex;
+  final Set<int> _visitedTabs = <int>{_homeTabIndex};
   int? _searchReturnTab;
   bool _railHovered = false;
   bool _railFocused = false;
@@ -248,7 +261,7 @@ class _KineoShellState extends State<KineoShell> {
   Timer? _tabFocusTimer;
   Timer? _exitPromptTimer;
   FocusNode? _lastContentFocusNode;
-  int _railOpenedFromTab = 0;
+  int _railOpenedFromTab = _homeTabIndex;
   bool _backHandledThisFrame = false;
   bool _exitArmed = false;
   bool _initialContentFocused = false;
@@ -511,7 +524,7 @@ class _KineoShellState extends State<KineoShell> {
       if (_railItemNodes[index].hasFocus && _selectedIndex != index) {
         setState(() {
           _selectedIndex = index;
-          if (index != 2) _searchReturnTab = null;
+          if (index != _searchTabIndex) _searchReturnTab = null;
         });
       }
     });
@@ -532,7 +545,7 @@ class _KineoShellState extends State<KineoShell> {
     setState(() {
       _selectedIndex = index;
       _isPlayerImmersive = false;
-      if (index != 2) _searchReturnTab = null;
+      if (index != _searchTabIndex) _searchReturnTab = null;
       if (closeRail) {
         _updateRailExpansion(focused: false);
       }
@@ -552,10 +565,10 @@ class _KineoShellState extends State<KineoShell> {
       _pendingSearchQuery = query;
       _searchQueryNonce++;
       _isPlayerImmersive = false;
-      if (returnTab != null && returnTab != 2) {
+      if (returnTab != null && returnTab != _searchTabIndex) {
         _searchReturnTab = returnTab;
       }
-      _selectedIndex = 2;
+      _selectedIndex = _searchTabIndex;
       _updateRailExpansion(focused: false);
     });
     _focusContentFirst();
@@ -656,7 +669,7 @@ class _KineoShellState extends State<KineoShell> {
     if (key == LogicalKeyboardKey.keyK &&
         (HardwareKeyboard.instance.isMetaPressed ||
             HardwareKeyboard.instance.isControlPressed)) {
-      _selectTab(2, closeRail: true, focusContent: true);
+      _selectTab(_searchTabIndex, closeRail: true, focusContent: true);
       return KeyEventResult.handled;
     }
 
@@ -711,13 +724,13 @@ class _KineoShellState extends State<KineoShell> {
     }
 
     // Layer 1.5: In BrowsePage with filter drawer open, Back closes drawer & focuses poster #1.
-    if (_selectedIndex == 1 &&
+    if (_selectedIndex == _browseTabIndex &&
         (_browsePageKey.currentState?.handleBackPressed() ?? false)) {
       return;
     }
 
     // Layer 2: Douban-triggered SearchPage returns to its origin tab (Home/Browse).
-    if (_selectedIndex == 2 && _searchReturnTab != null) {
+    if (_selectedIndex == _searchTabIndex && _searchReturnTab != null) {
       final targetTab = _searchReturnTab!;
       setState(() {
         _searchReturnTab = null;
@@ -728,10 +741,10 @@ class _KineoShellState extends State<KineoShell> {
     }
 
     // Layer 4a: Non-Home primary tab returns to Home with rail collapsed.
-    if (_selectedIndex != 0) {
+    if (_selectedIndex != _homeTabIndex) {
       setState(() {
         _searchReturnTab = null;
-        _selectedIndex = 0;
+        _selectedIndex = _homeTabIndex;
       });
       _focusContentFirst();
       return;
@@ -777,7 +790,7 @@ class _KineoShellState extends State<KineoShell> {
             FilledButton.icon(
               onPressed: () {
                 Navigator.of(ctx).pop();
-                _selectTab(5, closeRail: true, focusContent: true);
+                _selectTab(_settingsTabIndex, closeRail: true, focusContent: true);
               },
               icon: const Icon(Icons.settings_rounded, size: 17),
               label: const Text('前往设置导入站源'),
@@ -811,7 +824,7 @@ class _KineoShellState extends State<KineoShell> {
           initialItem: item,
           onSearchSameTitle: (q) => _searchTitle(q, returnTab: originTab),
           onOpenCloudSettings: () =>
-              _selectTab(5, closeRail: true, focusContent: true),
+              _selectTab(_settingsTabIndex, closeRail: true, focusContent: true),
         ),
       ),
     );
@@ -828,6 +841,9 @@ class _KineoShellState extends State<KineoShell> {
     int initialPositionMs = 0,
     WatchHistoryItem? resumeHistory,
     Future<VodItem> Function()? vodLoader,
+    bool isShortDrama = false,
+    List<VodItem> shortDramaQueue = const [],
+    int initialShortDramaQueueIndex = 0,
   }) async {
     if (!mounted) return;
     // Only deduplicate rapid double-taps while a PlayerPage is already the
@@ -847,9 +863,12 @@ class _KineoShellState extends State<KineoShell> {
         initialPositionMs: initialPositionMs,
         resumeHistory: resumeHistory,
         vodLoader: vodLoader,
+        isShortDrama: isShortDrama,
+        shortDramaQueue: shortDramaQueue,
+        initialShortDramaQueueIndex: initialShortDramaQueueIndex,
         debugDisableNativePlayer: widget.debugDisableNativePlayer,
         onOpenCloudSettings: () =>
-            _selectTab(5, closeRail: true, focusContent: true),
+            _selectTab(_settingsTabIndex, closeRail: true, focusContent: true),
         onSearchTitle: (q) => _searchTitle(q, returnTab: originTab),
       ),
     );
@@ -872,7 +891,12 @@ class _KineoShellState extends State<KineoShell> {
     }
   }
 
-  Future<void> _playItemDirect(VodItem item) async {
+  Future<void> _playItemDirect(
+    VodItem item, {
+    bool isShortDrama = false,
+    List<VodItem> shortDramaQueue = const [],
+    int initialShortDramaQueueIndex = 0,
+  }) async {
     if (DoubanDiscoveryEngine.isDoubanSiteKey(item.siteKey)) {
       await _handleDoubanDiscoveryTap(item);
       return;
@@ -880,6 +904,7 @@ class _KineoShellState extends State<KineoShell> {
     final storage = widget.sourceManager.storage;
     final history =
         storage.isInitialized ? storage.findWatchHistoryForVod(item) : null;
+    final effectiveShortDrama = isShortDrama || (history?.isShortDrama ?? false);
     if (item.playSources.isNotEmpty) {
       final synced = history != null
           ? PlayRecordMatcher.resolveSyncedResume(history, item)
@@ -890,6 +915,9 @@ class _KineoShellState extends State<KineoShell> {
         initialEpisodeIndex: synced?.episodeIndex ?? 0,
         initialPositionMs: synced?.positionMs ?? 0,
         resumeHistory: history,
+        isShortDrama: effectiveShortDrama,
+        shortDramaQueue: shortDramaQueue,
+        initialShortDramaQueueIndex: initialShortDramaQueueIndex,
       );
       return;
     }
@@ -900,10 +928,27 @@ class _KineoShellState extends State<KineoShell> {
       initialEpisodeIndex: history?.episodeIndex ?? 0,
       initialPositionMs: history?.positionMs ?? 0,
       resumeHistory: history,
+      isShortDrama: effectiveShortDrama,
+      shortDramaQueue: shortDramaQueue,
+      initialShortDramaQueueIndex: initialShortDramaQueueIndex,
       vodLoader: () => widget.sourceManager.loadDetail(
         item,
         expandPanShares: true,
       ),
+    );
+  }
+
+  Future<void> _playShortDramaQueue(
+    List<VodItem> queue,
+    int initialIndex,
+  ) async {
+    if (queue.isEmpty) return;
+    final safeIdx = initialIndex.clamp(0, queue.length - 1);
+    await _playItemDirect(
+      queue[safeIdx],
+      isShortDrama: true,
+      shortDramaQueue: queue,
+      initialShortDramaQueueIndex: safeIdx,
     );
   }
 
@@ -992,6 +1037,7 @@ class _KineoShellState extends State<KineoShell> {
       initialEpisodeIndex: history.episodeIndex,
       initialPositionMs: history.positionMs,
       resumeHistory: history,
+      isShortDrama: history.isShortDrama,
       vodLoader: () => _resolveVodForHistory(history),
     );
   }
@@ -1003,22 +1049,12 @@ class _KineoShellState extends State<KineoShell> {
     );
   }
 
-  Future<void> _openDuanjuHub() async {
-    final nav = _contentNavigatorKey.currentState ?? Navigator.of(context);
-    await nav.push(
-      MaterialPageRoute<void>(
-        builder: (_) => DuanjuPage(
-          sourceManager: widget.sourceManager,
-          onOpenDetail: _openDetail,
-          onGoSettings: () =>
-              _selectTab(5, closeRail: true, focusContent: true),
-        ),
-      ),
-    );
-    if (mounted) {
-      setState(() => _railFocused = false);
-      _focusContentFirst();
-    }
+  void _openBrowseTab() {
+    _selectTab(_browseTabIndex, closeRail: true, focusContent: true);
+  }
+
+  void _openDuanjuTab() {
+    _selectTab(_duanjuTabIndex, closeRail: true, focusContent: true);
   }
 
   Future<void> _showSiteSwitcherDialog() async {
@@ -1130,7 +1166,7 @@ class _KineoShellState extends State<KineoShell> {
           TextButton.icon(
             onPressed: () {
               Navigator.of(ctx).pop();
-              unawaited(_openDuanjuHub());
+              _openDuanjuTab();
             },
             icon: const Icon(Icons.bolt_rounded, size: 16),
             label: const Text('短剧聚合'),
@@ -1138,7 +1174,7 @@ class _KineoShellState extends State<KineoShell> {
           TextButton(
             onPressed: () {
               Navigator.of(ctx).pop();
-              _selectTab(5, closeRail: true, focusContent: true);
+              _selectTab(_settingsTabIndex, closeRail: true, focusContent: true);
             },
             child: const Text('管理站源'),
           ),
@@ -1157,38 +1193,49 @@ class _KineoShellState extends State<KineoShell> {
 
   Widget _buildTabPage(int index) {
     return switch (index) {
-      0 => HomePage(
+      _homeTabIndex => HomePage(
           sourceManager: widget.sourceManager,
           onOpenDetail: _openDetail,
           onPlayItem: _playItemDirect,
           onResumeHistory: _resumeHistory,
           onGoSettings: () =>
-              _selectTab(5, closeRail: true, focusContent: true),
-          onOpenDuanju: _openDuanjuHub,
+              _selectTab(_settingsTabIndex, closeRail: true, focusContent: true),
+          onOpenBrowse: _openBrowseTab,
+          onOpenDuanju: _openDuanjuTab,
+          onPlayShortDrama: (item) => _playItemDirect(item, isShortDrama: true),
+          onPlayShortDramaQueue: _playShortDramaQueue,
         ),
-      1 => BrowsePage(
+      _browseTabIndex => BrowsePage(
           key: _browsePageKey,
           sourceManager: widget.sourceManager,
           onOpenDetail: _openDetail,
         ),
-      2 => SearchPage(
+      _duanjuTabIndex => DuanjuPage(
+          sourceManager: widget.sourceManager,
+          onOpenDetail: _openDetail,
+          onPlayShortDrama: (item) => _playItemDirect(item, isShortDrama: true),
+          onPlayShortDramaQueue: _playShortDramaQueue,
+          onGoSettings: () =>
+              _selectTab(_settingsTabIndex, closeRail: true, focusContent: true),
+        ),
+      _searchTabIndex => SearchPage(
           sourceManager: widget.sourceManager,
           onOpenDetail: _openDetail,
           onPlayVod: _playItemDirect,
           onOpenSettings: () =>
-              _selectTab(5, closeRail: true, focusContent: true),
+              _selectTab(_settingsTabIndex, closeRail: true, focusContent: true),
           externalQuery: _pendingSearchQuery,
           externalQueryNonce: _searchQueryNonce,
         ),
-      3 => LibraryPage(
+      _libraryTabIndex => LibraryPage(
           sourceManager: widget.sourceManager,
           onResumeHistory: _resumeHistory,
           onOpenDetail: _openDetail,
         ),
-      4 => LivePage(
+      _liveTabIndex => LivePage(
           sourceManager: widget.sourceManager,
           onGoSettings: () =>
-              _selectTab(5, closeRail: true, focusContent: true),
+              _selectTab(_settingsTabIndex, closeRail: true, focusContent: true),
         ),
       _ => SettingsPage(
           sourceManager: widget.sourceManager,
@@ -1429,7 +1476,7 @@ class _KineoShellState extends State<KineoShell> {
                               ),
                             ),
 
-                            // 6 Nav Destinations (focus-to-switch 120ms debounced)
+                            // 7 Nav Destinations (focus-to-switch 120ms debounced)
                             Expanded(
                               child: ListView.separated(
                                 padding: const EdgeInsets.symmetric(
@@ -1536,9 +1583,10 @@ class _KineoShellState extends State<KineoShell> {
   Widget _buildMobileTabsScaffold(Widget bodyContent) {
     final p = context.kineo;
     final activeSiteName = widget.sourceManager.activeSite?.name ?? '导入站源';
-    // Only Home (0) and Browse (1) keep the top cinema brand + site switcher bar;
-    // Search / Library / Live / Settings reclaim that vertical space.
-    final showMobileTopBar = _selectedIndex == 0 || _selectedIndex == 1;
+    // Only Home and Browse keep the top cinema brand + site switcher bar;
+    // Duanju / Search / Library / Live / Settings reclaim that vertical space.
+    final showMobileTopBar =
+        _selectedIndex == _homeTabIndex || _selectedIndex == _browseTabIndex;
 
     return Scaffold(
       backgroundColor: p.canvas,

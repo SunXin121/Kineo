@@ -1,5 +1,5 @@
 import 'dart:async';
-import 'dart:io' show Directory, File, Platform;
+import 'dart:io' show Directory, File, Platform, Process, ProcessStartMode;
 
 import 'package:flutter/foundation.dart' show immutable, kIsWeb, visibleForTesting;
 import 'package:flutter/services.dart';
@@ -275,6 +275,7 @@ class PlatformMediaBridge {
     this._isDesktopOverride,
     this._isLinuxOverride,
     this._isAppleOverride,
+    this._externalUrlLauncher,
   })  : _channel = channel ?? const MethodChannel(channelName),
         _edrChannel = edrChannel ?? const MethodChannel(edrChannelName),
         _desktopWindow = desktopWindowAdapter ?? _NativeDesktopWindowAdapter(),
@@ -291,6 +292,7 @@ class PlatformMediaBridge {
     bool? isDesktopOverride,
     bool? isLinuxOverride,
     bool? isAppleOverride,
+    Future<bool> Function(String url)? externalUrlLauncher,
   }) {
     return PlatformMediaBridge._(
       channel: channel,
@@ -300,6 +302,7 @@ class PlatformMediaBridge {
       isDesktopOverride: isDesktopOverride,
       isLinuxOverride: isLinuxOverride,
       isAppleOverride: isAppleOverride,
+      externalUrlLauncher: externalUrlLauncher,
     );
   }
 
@@ -329,6 +332,7 @@ class PlatformMediaBridge {
   final bool? _isDesktopOverride;
   final bool? _isLinuxOverride;
   final bool? _isAppleOverride;
+  final Future<bool> Function(String url)? _externalUrlLauncher;
 
   final StreamController<bool> _pipModeController =
       StreamController<bool>.broadcast();
@@ -852,6 +856,67 @@ class PlatformMediaBridge {
     } catch (_) {
       return false;
     }
+  }
+
+  /// Opens an external `http` / `https` URL in the host OS default browser.
+  ///
+  /// Uses the native `com.kineo.app/platform_media` channel on Android, iOS,
+  /// and macOS, with detached desktop OS launchers on Linux / Windows / macOS
+  /// fallback. Returns `false` gracefully if launching is unavailable.
+  Future<bool> openExternalUrl(String url) async {
+    final trimmed = url.trim();
+    final uri = Uri.tryParse(trimmed);
+    if (uri == null ||
+        !(uri.scheme == 'http' || uri.scheme == 'https') ||
+        uri.host.isEmpty) {
+      return false;
+    }
+    if (_externalUrlLauncher != null) {
+      try {
+        return await _externalUrlLauncher(trimmed);
+      } catch (_) {
+        return false;
+      }
+    }
+    if (kIsWeb) return false;
+
+    if (Platform.isAndroid || Platform.isIOS || Platform.isMacOS) {
+      final opened = await _invoke<bool>('openUrl', <String, Object>{
+        'url': trimmed,
+      });
+      if (opened != null) return opened;
+      if (!Platform.isMacOS) return false;
+    }
+
+    try {
+      if (Platform.isMacOS) {
+        await Process.start(
+          'open',
+          [trimmed],
+          mode: ProcessStartMode.detached,
+        );
+        return true;
+      }
+      if (Platform.isLinux) {
+        await Process.start(
+          'xdg-open',
+          [trimmed],
+          mode: ProcessStartMode.detached,
+        );
+        return true;
+      }
+      if (Platform.isWindows) {
+        await Process.start(
+          'rundll32',
+          ['url.dll,FileProtocolHandler', trimmed],
+          mode: ProcessStartMode.detached,
+        );
+        return true;
+      }
+    } catch (_) {
+      return false;
+    }
+    return false;
   }
 
   /// Releases stream controllers for isolated test instances.

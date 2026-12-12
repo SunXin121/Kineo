@@ -843,6 +843,7 @@ class _GroupBuilder {
       name,
       () => _ChannelBuilder(name: name, groupName: this.name),
     );
+    final isPrimaryLine = builder.urls.isEmpty;
     builder.addUrl(url);
     if (builder.logoUrl.isEmpty && logoUrl.isNotEmpty) {
       builder.logoUrl = logoUrl;
@@ -854,14 +855,27 @@ class _GroupBuilder {
         headers.isNotEmpty) {
       builder.headers = Map<String, String>.unmodifiable(headers);
     }
-    if (builder.catchup.isEmpty && catchup.isNotEmpty) {
-      builder.catchup = catchup;
+    var effCatchup = catchup;
+    var effCatchupSource = catchupSource;
+    var effCatchupDays = catchupDays;
+    if (isPrimaryLine &&
+        effCatchup.isEmpty &&
+        effCatchupSource.isEmpty &&
+        isPltvCatchupUrl(url)) {
+      effCatchup = 'append';
+      effCatchupSource = kDefaultPltvCatchupSource;
+      if (effCatchupDays <= 0) {
+        effCatchupDays = kDefaultPltvCatchupDays;
+      }
     }
-    if (builder.catchupSource.isEmpty && catchupSource.isNotEmpty) {
-      builder.catchupSource = catchupSource;
+    if (builder.catchup.isEmpty && effCatchup.isNotEmpty) {
+      builder.catchup = effCatchup;
     }
-    if (builder.catchupDays == 0 && catchupDays > 0) {
-      builder.catchupDays = catchupDays;
+    if (builder.catchupSource.isEmpty && effCatchupSource.isNotEmpty) {
+      builder.catchupSource = effCatchupSource;
+    }
+    if (builder.catchupDays == 0 && effCatchupDays > 0) {
+      builder.catchupDays = effCatchupDays;
     }
   }
 

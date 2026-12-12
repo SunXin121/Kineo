@@ -672,9 +672,6 @@ class BrowsePageState extends State<BrowsePage> {
     final categories = widget.sourceManager.homeData.categories;
     final hasPreviewCandidate =
         (_previewItem ?? (_items.isNotEmpty ? _items.first : null)) != null;
-    final columns = isWide
-        ? (MediaQuery.sizeOf(context).width >= 1240 ? 6 : 5)
-        : 3;
 
     // Tighten hero backdrop height when the filter drawer is open so at least
     // an entire row of live-updated posters remains visible simultaneously!
@@ -1030,61 +1027,67 @@ class BrowsePageState extends State<BrowsePage> {
               rightPad,
               32 + bottomInset,
             ),
-            sliver: SliverGrid(
-              gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
-                crossAxisCount: columns,
-                mainAxisSpacing: 18,
-                crossAxisSpacing: isWide ? 16 : 12,
-                childAspectRatio: 0.56,
-              ),
-              delegate: SliverChildBuilderDelegate(
-                (_, idx) {
-                  final item = _items[idx];
-                  final card = PosterCard(
-                    focusNode: idx == 0 ? _firstPosterNode : null,
-                    title: item.title,
-                    posterUrl: item.posterUrl,
-                    remarks: item.remarks,
-                    score: item.score,
-                    playSources: item.playSources,
-                    isPanSource:
-                        widget.sourceManager.isPanSiteKey(item.siteKey),
-                    onHighlight: () => _updatePreview(item),
-                    onTap: () => widget.onOpenDetail(item),
-                  );
-                  if (idx < columns) {
-                    return Focus(
-                      canRequestFocus: false,
-                      skipTraversal: true,
-                      onKeyEvent: (_, event) {
-                        if (event is KeyDownEvent &&
-                            event.logicalKey == LogicalKeyboardKey.arrowUp) {
-                          KineoFocusNavigationTracker
-                              .markDirectionalNavigation();
-                          if (_filterOpen) {
-                            _filterApplyNode.requestFocus();
-                            return KeyEventResult.handled;
-                          }
-                          if (_isCurrentFilterCategory || !_filters.isEmpty) {
-                            _openFilterDrawer(
-                              focusFirst: true,
-                              focusRow: _filterGroups.isNotEmpty
-                                  ? _filterGroups.length - 1
-                                  : 0,
-                            );
-                            return KeyEventResult.handled;
-                          }
-                        }
-                        return KeyEventResult.ignored;
-                      },
-                      child: card,
-                    );
-                  }
-                  return card;
-                },
-                childCount: _items.length,
-                addAutomaticKeepAlives: false,
-              ),
+            sliver: SliverLayoutBuilder(
+              builder: (_, constraints) {
+                final columns = PosterCard.gridColumnCount(
+                  constraints.crossAxisExtent,
+                  isWide: isWide,
+                );
+                return SliverGrid(
+                  gridDelegate: PosterCard.gridDelegate(
+                    isWide: isWide,
+                    childAspectRatio: 0.56,
+                  ),
+                  delegate: SliverChildBuilderDelegate(
+                    (_, idx) {
+                      final item = _items[idx];
+                      final card = PosterCard(
+                        focusNode: idx == 0 ? _firstPosterNode : null,
+                        title: item.title,
+                        posterUrl: item.posterUrl,
+                        remarks: item.remarks,
+                        score: item.score,
+                        playSources: item.playSources,
+                        isPanSource:
+                            widget.sourceManager.isPanSiteKey(item.siteKey),
+                        onHighlight: () => _updatePreview(item),
+                        onTap: () => widget.onOpenDetail(item),
+                      );
+                      if (idx < columns) {
+                        return Focus(
+                          canRequestFocus: false,
+                          skipTraversal: true,
+                          onKeyEvent: (_, event) {
+                            if (event is KeyDownEvent &&
+                                event.logicalKey == LogicalKeyboardKey.arrowUp) {
+                              KineoFocusNavigationTracker
+                                  .markDirectionalNavigation();
+                              if (_filterOpen) {
+                                _filterApplyNode.requestFocus();
+                                return KeyEventResult.handled;
+                              }
+                              if (_isCurrentFilterCategory || !_filters.isEmpty) {
+                                _openFilterDrawer(
+                                  focusFirst: true,
+                                  focusRow: _filterGroups.isNotEmpty
+                                      ? _filterGroups.length - 1
+                                      : 0,
+                                );
+                                return KeyEventResult.handled;
+                              }
+                            }
+                            return KeyEventResult.ignored;
+                          },
+                          child: card,
+                        );
+                      }
+                      return card;
+                    },
+                    childCount: _items.length,
+                    addAutomaticKeepAlives: false,
+                  ),
+                );
+              },
             ),
           ),
 

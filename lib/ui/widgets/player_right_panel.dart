@@ -1,21 +1,24 @@
 import 'dart:async';
 import 'dart:math' as math;
 
+import 'package:cached_network_image/cached_network_image.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../core/danmaku/danmaku_models.dart';
 import '../../core/history/play_record_matcher.dart';
+import '../../core/metadata/media_meta_service.dart';
 import '../../core/models/playback_models.dart' as kineo_models
     show EpisodeProgressEntry, SearchChunk, SubtitleTrack;
 import '../../core/models/vod_item.dart';
 import '../../core/sources/source_manager.dart';
+import '../../core/utils/poster_url_sanitizer.dart';
 import '../../core/utils/title_cleaner.dart';
 import '../pages/detail_page.dart';
 import '../theme/kineo_theme.dart';
 import 'danmaku_panel.dart';
 import 'pansou_panel.dart';
 
-enum PlayerRightTab { episodes, sources, danmaku }
+enum PlayerRightTab { episodes, recommends, sources, danmaku }
 
 /// MoonTV-Desktop style 3-tab right-hand player panel (`选集` | `换源` | `弹幕`).
 ///
@@ -54,6 +57,13 @@ class PlayerRightPanel extends StatefulWidget {
     required this.onDanmakuFiltersUpdated,
     this.onOpenCloudSettings,
     this.isLoadingEpisodes = false,
+    this.isShortDrama = false,
+    this.flatSurface = false,
+    this.shortDramaQueue = const [],
+    this.shortDramaQueueIndex = 0,
+    this.isLoadingShortDramaQueue = false,
+    this.onSelectShortDrama,
+    this.onRefreshShortDramaQueue,
   });
 
   final SourceManager sourceManager;
@@ -86,13 +96,25 @@ class PlayerRightPanel extends StatefulWidget {
   final Future<void> Function() onDanmakuFiltersUpdated;
   final VoidCallback? onOpenCloudSettings;
   final bool isLoadingEpisodes;
+  final bool isShortDrama;
+  final bool flatSurface;
+  final List<VodItem> shortDramaQueue;
+  final int shortDramaQueueIndex;
+  final bool isLoadingShortDramaQueue;
+  final ValueChanged<int>? onSelectShortDrama;
+  final VoidCallback? onRefreshShortDramaQueue;
 
   @override
   State<PlayerRightPanel> createState() => _PlayerRightPanelState();
 }
 
 class _PlayerRightPanelState extends State<PlayerRightPanel> {
-  static const int _episodesPerPage = 50;
+  static const int _defaultEpisodesPerPage = 50;
+  static const int _shortDramaEpisodesPerPage = 30;
+
+  int get _episodesPerPage => widget.isShortDrama
+      ? _shortDramaEpisodesPerPage
+      : _defaultEpisodesPerPage;
 
   bool _descending = false;
   late bool _gridView;
@@ -123,6 +145,7 @@ class _PlayerRightPanelState extends State<PlayerRightPanel> {
   }
 
   bool _defaultGridMode(List<PlayEpisode> eps) {
+    if (widget.isShortDrama && eps.length >= 2) return true;
     if (eps.length < 6) return false;
     // Sample up to 24 evenly spaced episodes instead of regex-parsing 2,000+
     // filenames synchronously on panel initialization.
@@ -336,25 +359,28 @@ class _PlayerRightPanelState extends State<PlayerRightPanel> {
         : (season: null, episode: null, isOva: false);
 
     return Container(
-      decoration: BoxDecoration(
-        color: p.surface.withValues(alpha: p.isDark ? 0.92 : 0.96),
-        borderRadius: BorderRadius.circular(14),
-        border: Border.all(color: p.hairlineStrong),
-        boxShadow: p.isDark
-            ? const []
-            : [
-                BoxShadow(
-                  color: p.shadowColor.withValues(alpha: 0.08),
-                  blurRadius: 16,
-                  offset: const Offset(0, 4),
-                ),
-              ],
-      ),
+      decoration: widget.flatSurface
+          ? null
+          : BoxDecoration(
+              color: p.surface.withValues(alpha: p.isDark ? 0.92 : 0.96),
+              borderRadius: BorderRadius.circular(14),
+              border: Border.all(color: p.hairlineStrong),
+              boxShadow: p.isDark
+                  ? const []
+                  : [
+                      BoxShadow(
+                        color: p.shadowColor.withValues(alpha: 0.08),
+                        blurRadius: 16,
+                        offset: const Offset(0, 4),
+                      ),
+                    ],
+            ),
       child: ClipRRect(
-        borderRadius: BorderRadius.circular(13),
+        borderRadius:
+            widget.flatSurface ? BorderRadius.zero : BorderRadius.circular(13),
         child: Column(
           children: [
-            // Seamless 3-Tab Header (选集 | 换源 | 弹幕)
+            // Seamless Tab Header (选集 | [连刷] | 换源 | 弹幕)
             Container(
               decoration: BoxDecoration(
                 border: Border(bottom: BorderSide(color: p.hairline)),
@@ -368,6 +394,17 @@ class _PlayerRightPanelState extends State<PlayerRightPanel> {
                     active: widget.activeTab == PlayerRightTab.episodes,
                     onTap: () => widget.onTabChange(PlayerRightTab.episodes),
                   ),
+                  if (widget.isShortDrama && widget.onSelectShortDrama != null)
+                    _TabHeaderButton(
+                      key: const ValueKey('player_tab_recommends'),
+                      label: '连刷',
+                      badge: widget.shortDramaQueue.length > 1
+                          ? '${widget.shortDramaQueue.length}'
+                          : null,
+                      active: widget.activeTab == PlayerRightTab.recommends,
+                      onTap: () =>
+                          widget.onTabChange(PlayerRightTab.recommends),
+                    ),
                   _TabHeaderButton(
                     key: const ValueKey('player_tab_sources'),
                     label: '换源',
@@ -394,6 +431,10 @@ class _PlayerRightPanelState extends State<PlayerRightPanel> {
             Expanded(
               child: switch (widget.activeTab) {
                 PlayerRightTab.episodes => _buildEpisodesTab(p, eps),
+                PlayerRightTab.recommends =>
+                  (widget.isShortDrama && widget.onSelectShortDrama != null)
+                      ? _buildShortDramaRecommendsTab(p)
+                      : _buildEpisodesTab(p, eps),
                 PlayerRightTab.sources => _buildSourcesTab(p),
                 PlayerRightTab.danmaku => Padding(
                     padding: const EdgeInsets.fromLTRB(12, 10, 12, 10),
@@ -430,6 +471,286 @@ class _PlayerRightPanelState extends State<PlayerRightPanel> {
           ],
         ),
       ),
+    );
+  }
+
+  Widget _buildShortDramaRecommendsTab(KineoPalette p) {
+    final queue = widget.shortDramaQueue;
+    final activeIdx = widget.shortDramaQueueIndex;
+    return Column(
+      children: [
+        Container(
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
+          decoration: BoxDecoration(
+            border: Border(bottom: BorderSide(color: p.hairline)),
+          ),
+          child: Row(
+            children: [
+              Icon(Icons.bolt_rounded, size: 15, color: p.red),
+              const SizedBox(width: 4),
+              Expanded(
+                child: Text(
+                  queue.length > 1
+                      ? '推荐连刷队列（共 ${queue.length} 部）'
+                      : '推荐连刷短剧',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    color: p.textSecondary,
+                    fontSize: 12,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+              ),
+              if (widget.isLoadingShortDramaQueue)
+                SizedBox(
+                  width: 14,
+                  height: 14,
+                  child: CircularProgressIndicator(
+                    strokeWidth: 2,
+                    color: p.red,
+                  ),
+                )
+              else if (widget.onRefreshShortDramaQueue != null)
+                InkWell(
+                  key: const ValueKey('short_drama_refresh_queue_btn'),
+                  borderRadius: BorderRadius.circular(8),
+                  onTap: widget.onRefreshShortDramaQueue,
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 6,
+                      vertical: 3,
+                    ),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Icon(
+                          Icons.refresh_rounded,
+                          size: 13.5,
+                          color: p.textSecondary,
+                        ),
+                        const SizedBox(width: 3),
+                        Text(
+                          '加载更多',
+                          style: TextStyle(
+                            color: p.textSecondary,
+                            fontSize: 11.5,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+            ],
+          ),
+        ),
+        Expanded(
+          child: queue.isEmpty
+              ? Center(
+                  child: widget.isLoadingShortDramaQueue
+                      ? CircularProgressIndicator(color: p.red)
+                      : Text(
+                          '暂无推荐短剧',
+                          style: TextStyle(color: p.textMuted, fontSize: 13),
+                        ),
+                )
+              : ListView.separated(
+                  padding: const EdgeInsets.all(10),
+                  addAutomaticKeepAlives: false,
+                  itemCount: queue.length,
+                  separatorBuilder: (_, _) => const SizedBox(height: 8),
+                  itemBuilder: (_, idx) {
+                    final item = queue[idx];
+                    final isCurrent = idx == activeIdx;
+                    final isUpNext = idx == activeIdx + 1;
+                    final cleanTitle = TitleCleaner.cleanTitle(item.title);
+                    final title =
+                        cleanTitle.isNotEmpty ? cleanTitle : item.title.trim();
+                    final posterUrl =
+                        PosterUrlSanitizer.sanitize(item.posterUrl);
+                    return InkWell(
+                      key: ValueKey('short_drama_queue_item_$idx'),
+                      borderRadius: BorderRadius.circular(10),
+                      onTap: () {
+                        if (!isCurrent) {
+                          widget.onSelectShortDrama?.call(idx);
+                        }
+                      },
+                      child: Container(
+                        padding: const EdgeInsets.all(8),
+                        decoration: BoxDecoration(
+                          color: isCurrent
+                              ? p.red.withValues(alpha: p.isDark ? 0.16 : 0.09)
+                              : p.surfaceElevated,
+                          borderRadius: BorderRadius.circular(10),
+                          border: Border.all(
+                            color: isCurrent
+                                ? p.red.withValues(alpha: 0.65)
+                                : (isUpNext
+                                    ? p.gold.withValues(alpha: 0.45)
+                                    : p.hairline),
+                          ),
+                        ),
+                        child: Row(
+                          children: [
+                            ClipRRect(
+                              borderRadius: BorderRadius.circular(7),
+                              child: SizedBox(
+                                width: 42,
+                                height: 58,
+                                child: posterUrl.isNotEmpty
+                                    ? CachedNetworkImage(
+                                        imageUrl: posterUrl,
+                                        httpHeaders:
+                                            MediaMetaService.imageHeadersFor(
+                                          posterUrl,
+                                        ),
+                                        memCacheWidth: 120,
+                                        fit: BoxFit.cover,
+                                        errorWidget: (_, _, _) => ColoredBox(
+                                          color: p.surface,
+                                          child: Icon(
+                                            Icons.bolt_rounded,
+                                            size: 18,
+                                            color: p.red.withValues(alpha: 0.7),
+                                          ),
+                                        ),
+                                      )
+                                    : ColoredBox(
+                                        color: p.surface,
+                                        child: Icon(
+                                          Icons.bolt_rounded,
+                                          size: 18,
+                                          color: p.red.withValues(alpha: 0.7),
+                                        ),
+                                      ),
+                              ),
+                            ),
+                            const SizedBox(width: 10),
+                            Expanded(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  Row(
+                                    children: [
+                                      if (isCurrent) ...[
+                                        Container(
+                                          padding: const EdgeInsets.symmetric(
+                                            horizontal: 5,
+                                            vertical: 1.5,
+                                          ),
+                                          decoration: BoxDecoration(
+                                            color: p.red,
+                                            borderRadius:
+                                                BorderRadius.circular(4),
+                                          ),
+                                          child: const Text(
+                                            '正在播放',
+                                            style: TextStyle(
+                                              color: Colors.white,
+                                              fontSize: 9.5,
+                                              fontWeight: FontWeight.w700,
+                                            ),
+                                          ),
+                                        ),
+                                        const SizedBox(width: 5),
+                                      ] else if (isUpNext) ...[
+                                        Container(
+                                          padding: const EdgeInsets.symmetric(
+                                            horizontal: 5,
+                                            vertical: 1.5,
+                                          ),
+                                          decoration: BoxDecoration(
+                                            color: p.gold
+                                                .withValues(alpha: 0.20),
+                                            borderRadius:
+                                                BorderRadius.circular(4),
+                                            border: Border.all(
+                                              color: p.gold
+                                                  .withValues(alpha: 0.5),
+                                            ),
+                                          ),
+                                          child: Text(
+                                            '下一部',
+                                            style: TextStyle(
+                                              color: p.gold,
+                                              fontSize: 9.5,
+                                              fontWeight: FontWeight.w700,
+                                            ),
+                                          ),
+                                        ),
+                                        const SizedBox(width: 5),
+                                      ],
+                                      Expanded(
+                                        child: Text(
+                                          title,
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: TextStyle(
+                                            color: isCurrent
+                                                ? (p.isDark
+                                                    ? Colors.white
+                                                    : p.red)
+                                                : p.textPrimary,
+                                            fontSize: 13,
+                                            fontWeight: isCurrent || isUpNext
+                                                ? FontWeight.w700
+                                                : FontWeight.w600,
+                                          ),
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                  const SizedBox(height: 5),
+                                  Row(
+                                    children: [
+                                      if (item.remarks.trim().isNotEmpty) ...[
+                                        Flexible(
+                                          child: Text(
+                                            item.remarks.trim(),
+                                            maxLines: 1,
+                                            overflow: TextOverflow.ellipsis,
+                                            style: TextStyle(
+                                              color: p.textSecondary,
+                                              fontSize: 11,
+                                            ),
+                                          ),
+                                        ),
+                                        const SizedBox(width: 6),
+                                      ],
+                                      if (item.siteName.trim().isNotEmpty)
+                                        Text(
+                                          item.siteName.trim(),
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: TextStyle(
+                                            color: p.textMuted,
+                                            fontSize: 10.5,
+                                          ),
+                                        ),
+                                    ],
+                                  ),
+                                ],
+                              ),
+                            ),
+                            const SizedBox(width: 6),
+                            Icon(
+                              isCurrent
+                                  ? Icons.graphic_eq_rounded
+                                  : Icons.play_circle_outline_rounded,
+                              size: 18,
+                              color: isCurrent ? p.red : p.textMuted,
+                            ),
+                          ],
+                        ),
+                      ),
+                    );
+                  },
+                ),
+        ),
+      ],
     );
   }
 
@@ -796,14 +1117,15 @@ class _PlayerRightPanelState extends State<PlayerRightPanel> {
     int endIdx,
     int visibleCount,
   ) {
+    final shortDrama = widget.isShortDrama;
     return GridView.builder(
       padding: const EdgeInsets.all(12),
       addAutomaticKeepAlives: false,
-      gridDelegate: const SliverGridDelegateWithMaxCrossAxisExtent(
-        maxCrossAxisExtent: 74,
+      gridDelegate: SliverGridDelegateWithMaxCrossAxisExtent(
+        maxCrossAxisExtent: shortDrama ? 66 : 74,
         mainAxisSpacing: 8,
         crossAxisSpacing: 8,
-        childAspectRatio: 1.55,
+        childAspectRatio: shortDrama ? 1.25 : 1.55,
       ),
       itemCount: visibleCount,
       itemBuilder: (_, i) {
@@ -857,19 +1179,25 @@ class _PlayerRightPanelState extends State<PlayerRightPanel> {
                       ),
                     ),
                     if (isActive)
-                      const Positioned(
-                        top: 4,
-                        right: 4,
-                        child: SizedBox(
-                          width: 5,
-                          height: 5,
-                          child: DecoratedBox(
-                            decoration: BoxDecoration(
-                              color: Colors.white,
-                              shape: BoxShape.circle,
-                            ),
-                          ),
-                        ),
+                      Positioned(
+                        top: shortDrama ? 3 : 4,
+                        right: shortDrama ? 3 : 4,
+                        child: shortDrama
+                            ? const Icon(
+                                Icons.graphic_eq_rounded,
+                                size: 12,
+                                color: Colors.white,
+                              )
+                            : const SizedBox(
+                                width: 5,
+                                height: 5,
+                                child: DecoratedBox(
+                                  decoration: BoxDecoration(
+                                    color: Colors.white,
+                                    shape: BoxShape.circle,
+                                  ),
+                                ),
+                              ),
                       )
                     else if (watched)
                       Positioned(

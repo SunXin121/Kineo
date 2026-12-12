@@ -90,10 +90,33 @@ class DuanjuEngine {
     '热剧',
   ];
 
+  static const List<String> _explicitVodDuanjuMarkers = [
+    '短剧',
+    '微短剧',
+    '竖屏剧',
+    '竖屏短剧',
+    '爽剧',
+    '全集短剧',
+  ];
+
   static bool isDuanjuCategoryName(String typeName) {
     final lower = typeName.trim().toLowerCase();
     if (lower.isEmpty) return false;
     return _duanjuKeywords.any(lower.contains);
+  }
+
+  /// Heuristic identifying whether [item] is a Short Drama (短剧) based on its
+  /// category name or explicit short-drama markers in title / remarks.
+  static bool isDuanjuVod(VodItem item) {
+    if (isDuanjuCategoryName(item.typeName)) return true;
+    final title = item.title.trim().toLowerCase();
+    final remarks = item.remarks.trim().toLowerCase();
+    for (final marker in _explicitVodDuanjuMarkers) {
+      if (title.contains(marker) || remarks.contains(marker)) {
+        return true;
+      }
+    }
+    return false;
   }
 
   /// Auto-detects enabled sites in [sites] that expose a short-drama category.

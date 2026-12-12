@@ -24,6 +24,7 @@ import 'package:kineo/ui/widgets/danmaku_canvas.dart';
 import 'package:kineo/ui/widgets/danmaku_heatmap.dart';
 import 'package:kineo/ui/widgets/danmaku_panel.dart';
 import 'package:kineo/ui/widgets/pansou_panel.dart';
+import 'package:kineo/ui/widgets/tv_focusable.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -113,6 +114,31 @@ class _FakePansouService extends PansouService {
     return PansouSearchResult(
       total: merged.values.fold<int>(0, (s, v) => s + v.length),
       mergedByType: merged,
+    );
+  }
+}
+
+class _FakePancheckService extends PancheckService {
+  _FakePancheckService({required super.storage});
+
+  final List<String> checkedUrls = <String>[];
+
+  @override
+  Future<PancheckLinkResult> checkOne(
+    PancheckLinkInput input, {
+    bool force = false,
+    PancheckCancellationToken? cancelToken,
+  }) async {
+    checkedUrls.add(input.url);
+    return PancheckLinkResult(
+      url: input.url,
+      cloudType: input.cloudType,
+      valid: true,
+      checkedAt: DateTime.now().millisecondsSinceEpoch ~/ 1000,
+      contentStatus: PancheckContentStatus.complete,
+      episodeCount: 1,
+      videoFileCount: 1,
+      versionCount: 1,
     );
   }
 }
@@ -813,6 +839,11 @@ void main() {
       await tester.pumpAndSettle();
 
       expect(find.text('PanSou 盘搜配置'), findsOneWidget);
+      // PanSou prioritize-bound & auto-check are always active (no Settings toggles)
+      expect(find.text('优先显示已绑定网盘'), findsNothing);
+      expect(find.text('自动测活过滤失效链接'), findsNothing);
+      // VOD M3U8 Ad Filter engine is always active (section removed from Settings)
+      expect(find.text('VOD M3U8 去广告引擎'), findsNothing);
       // Danmaku configuration was moved into the player menu
       expect(find.text('弹幕设置'), findsNothing);
       expect(find.byKey(const ValueKey('settings_danmaku_custom')), findsNothing);
@@ -915,23 +946,30 @@ void main() {
       addTearDown(() => tempDir.deleteSync(recursive: true));
 
       late _FakePansouService fakePansou;
+      late _FakePancheckService fakePancheck;
       final manager = (await tester.runAsync(() async {
         final storage = StorageService(supportDirectory: tempDir);
         await storage.init();
         // Configure ONLY Quark and Baidu (leave UC unbound)
         await storage.setQuarkCookie('__pus=q_ok');
         await storage.setBaiduCookie('BDUSS=bd_ok; STOKEN=s1');
-        await storage.savePansouSettings(
-          const PansouSettings(
-            enabled: true,
-            apiUrl: 'https://pansou.example.test',
-            autoCheck: false,
-          ),
-        );
+        // Legacy persisted false flags for prioritizeConfigured/autoCheck must
+        // normalize to enabled by default on reload.
+        final normalized = PansouSettings.fromJson(const {
+          'enabled': true,
+          'apiUrl': 'https://pansou.example.test',
+          'prioritizeConfigured': false,
+          'autoCheck': false,
+        });
+        expect(normalized.prioritizeConfigured, isTrue);
+        expect(normalized.autoCheck, isTrue);
+        await storage.savePansouSettings(normalized);
         fakePansou = _FakePansouService(storage: storage);
+        fakePancheck = _FakePancheckService(storage: storage);
         final m = SourceManager(
           storage: storage,
           pansouService: fakePansou,
+          pancheckService: fakePancheck,
         );
         await m.init();
         return m;
@@ -966,11 +1004,48 @@ void main() {
       );
       await tester.pumpAndSettle();
 
-      // Default search sent ONLY configured drives (quark + baidu) and shows both
+      // Default search sent ONLY configured drives (quark + baidu), runs
+      // auto-check automatically, shows uniform cloud labels without ★, and
+      // displays both healthy results.
       expect(fakePansou.requestedCloudSets, isNotEmpty);
       expect(
         fakePansou.requestedCloudSets.first.toSet(),
         equals({'quark', 'baidu'}),
+      );
+      expect(
+        fakePancheck.checkedUrls,
+        containsAll([
+          'https://pan.quark.cn/s/qfilter01',
+          'https://pan.baidu.com/s/bdfilter01',
+        ]),
+      );
+      expect(find.textContaining('★'), findsNothing);
+      expect(find.text('夸克(1)'), findsOneWidget);
+      expect(find.text('UC'), findsOneWidget);
+      expect(find.text('百度(1)'), findsOneWidget);
+      expect(
+        tester
+            .widget<KineoFocusPill>(
+              find.byKey(const ValueKey('pansou_filter_quark')),
+            )
+            .selected,
+        isTrue,
+      );
+      expect(
+        tester
+            .widget<KineoFocusPill>(
+              find.byKey(const ValueKey('pansou_filter_baidu')),
+            )
+            .selected,
+        isTrue,
+      );
+      expect(
+        tester
+            .widget<KineoFocusPill>(
+              find.byKey(const ValueKey('pansou_filter_uc')),
+            )
+            .selected,
+        isFalse,
       );
       expect(find.text('沙丘2 4K 夸克原画'), findsOneWidget);
       expect(find.text('沙丘2 4K 百度原画'), findsOneWidget);
@@ -984,12 +1059,16 @@ void main() {
       expect(find.text('沙丘2 4K 夸克原画'), findsOneWidget);
       expect(find.text('沙丘2 4K 百度原画'), findsNothing);
 
-      // Toggle UC ON -> triggers search including UC and displays UC result!
+      // Toggle UC ON -> triggers search including UC and displays UC result below bound Quark!
       await tester.tap(find.byKey(const ValueKey('pansou_filter_uc')));
       await tester.pumpAndSettle();
       expect(fakePansou.requestedCloudSets.length, greaterThan(countBefore));
       expect(fakePansou.requestedCloudSets.last.toSet(), contains('uc'));
       expect(find.text('沙丘2 4K UC原画'), findsOneWidget);
+      expect(
+        tester.getTopLeft(find.text('沙丘2 4K 夸克原画')).dy,
+        lessThan(tester.getTopLeft(find.text('沙丘2 4K UC原画')).dy),
+      );
       expect(tester.takeException(), isNull);
     });
 

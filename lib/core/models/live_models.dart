@@ -1,3 +1,21 @@
+/// Default M3U catch-up query template for China Mobile / carrier `/PLTV/` HLS
+/// timeshift streams (e.g. `http://ott.mobaibox.com/PLTV/.../index.m3u8`).
+const String kDefaultPltvCatchupSource =
+    r'?playseek=${(b)yyyyMMddHHmmss}-${(e)yyyyMMddHHmmss}';
+
+/// Default retention window (days) inferred for auto-detected `/PLTV/` streams.
+const int kDefaultPltvCatchupDays = 7;
+
+final RegExp _pltvCatchupUrlRegex = RegExp(
+  r'^https?://[^?\s]+/PLTV/[^?\s]+\.m3u8(?:\?|$)',
+  caseSensitive: false,
+);
+
+/// Returns true when [rawUrl] is an HTTP(S) carrier `/PLTV/...m3u8` live stream
+/// that natively supports `?playseek=YYYYMMDDHHmmss-YYYYMMDDHHmmss` catch-up.
+bool isPltvCatchupUrl(String rawUrl) =>
+    _pltvCatchupUrlRegex.hasMatch(rawUrl.trim());
+
 class LiveChannel {
   const LiveChannel({
     required this.name,
@@ -40,15 +58,44 @@ class LiveChannel {
     return catchupSource.trim().isNotEmpty;
   }
 
+  /// Whether the specific [lineIndex] supports catch-up (either via explicit
+  /// channel catch-up metadata or via auto-detected carrier `/PLTV/` HLS URL).
+  bool supportsCatchupForLine(int lineIndex) {
+    if (urls.isEmpty) return false;
+    final mode = catchup.trim().toLowerCase();
+    if (mode == 'none' || mode == 'off' || mode == 'false') return false;
+    if (supportsCatchup) return true;
+    final safeIdx = lineIndex.clamp(0, urls.length - 1);
+    return isPltvCatchupUrl(urls[safeIdx]);
+  }
+
+  /// Effective catch-up retention window in days for [lineIndex] (`0` = unlimited).
+  int effectiveCatchupDaysForLine(int lineIndex) {
+    if (catchupDays > 0) return catchupDays;
+    if (!supportsCatchup && supportsCatchupForLine(lineIndex)) {
+      return kDefaultPltvCatchupDays;
+    }
+    return 0;
+  }
+
   /// Whether a program starting at [start] falls within this channel's
-  /// catch-up retention window (requires [supportsCatchup] and past [start]).
-  bool isWithinCatchupWindow(DateTime start, {DateTime? now}) {
-    if (!supportsCatchup) return false;
+  /// catch-up retention window (requires catch-up support and past [start]).
+  bool isWithinCatchupWindow(
+    DateTime start, {
+    DateTime? now,
+    int? lineIndex,
+  }) {
+    final supported =
+        lineIndex != null ? supportsCatchupForLine(lineIndex) : supportsCatchup;
+    if (!supported) return false;
     final refNow = (now ?? DateTime.now()).toUtc();
     final startUtc = start.toUtc();
     if (startUtc.isAfter(refNow)) return false;
-    if (catchupDays > 0) {
-      return refNow.difference(startUtc) <= Duration(days: catchupDays);
+    final days = lineIndex != null
+        ? effectiveCatchupDaysForLine(lineIndex)
+        : catchupDays;
+    if (days > 0) {
+      return refNow.difference(startUtc) <= Duration(days: days);
     }
     return true;
   }
@@ -152,7 +199,9 @@ String? buildCatchupUrl(
   int lineIndex = 0,
   DateTime? now,
 }) {
-  if (!channel.supportsCatchup || channel.urls.isEmpty) return null;
+  if (!channel.supportsCatchupForLine(lineIndex) || channel.urls.isEmpty) {
+    return null;
+  }
   if (end.isBefore(start)) return null;
 
   final safeIndex = lineIndex.clamp(0, channel.urls.length - 1);
@@ -173,6 +222,8 @@ String? buildCatchupUrl(
   final source = channel.catchupSource.trim();
   if (mode.isEmpty && source.isNotEmpty) {
     mode = _isAbsoluteUrl(source) ? 'default' : 'append';
+  } else if (mode.isEmpty && source.isEmpty && isPltvCatchupUrl(baseUrl)) {
+    mode = 'append';
   }
 
   String render(String template) => _renderCatchupTemplate(
@@ -263,12 +314,18 @@ String _appendCatchupSuffix(String baseUrl, String suffix) {
   final frag = fragIdx >= 0 ? baseUrl.substring(fragIdx) : '';
 
   if (suffix.startsWith('?')) {
+    if (baseNoFrag.endsWith('?') || baseNoFrag.endsWith('&')) {
+      return '$baseNoFrag${suffix.substring(1)}$frag';
+    }
     if (baseNoFrag.contains('?')) {
       return '$baseNoFrag&${suffix.substring(1)}$frag';
     }
     return '$baseNoFrag$suffix$frag';
   }
   if (suffix.startsWith('&')) {
+    if (baseNoFrag.endsWith('?') || baseNoFrag.endsWith('&')) {
+      return '$baseNoFrag${suffix.substring(1)}$frag';
+    }
     if (baseNoFrag.contains('?')) {
       return '$baseNoFrag$suffix$frag';
     }
@@ -526,6 +583,15 @@ class EpgProgram {
 
   /// Epoch seconds (UTC) of program stop.
   final int endTs;
+
+  /// Date prefix (`YYYY-MM-DD`) extracted from [start], or empty if unavailable.
+  String get dateYmd {
+    final trimmed = start.trim();
+    if (trimmed.length >= 10 && trimmed[4] == '-' && trimmed[7] == '-') {
+      return trimmed.substring(0, 10);
+    }
+    return '';
+  }
 
   String get startTimeShort {
     final parts = start.split(' ');

@@ -263,6 +263,7 @@ class WatchHistoryItem {
     this.panProvider = '',
     this.routeName = '',
     this.episodeProgress = const {},
+    this.isShortDrama = false,
   });
 
   final String vodKey;
@@ -289,6 +290,7 @@ class WatchHistoryItem {
   final String panProvider;
   final String routeName;
   final Map<String, EpisodeProgressEntry> episodeProgress;
+  final bool isShortDrama;
 
   double get progress {
     if (durationMs <= 0) return 0.0;
@@ -317,6 +319,7 @@ class WatchHistoryItem {
     String? panProvider,
     String? routeName,
     Map<String, EpisodeProgressEntry>? episodeProgress,
+    bool? isShortDrama,
   }) {
     return WatchHistoryItem(
       vodKey: vodKey ?? this.vodKey,
@@ -340,6 +343,7 @@ class WatchHistoryItem {
       panProvider: panProvider ?? this.panProvider,
       routeName: routeName ?? this.routeName,
       episodeProgress: episodeProgress ?? this.episodeProgress,
+      isShortDrama: isShortDrama ?? this.isShortDrama,
     );
   }
 
@@ -367,6 +371,7 @@ class WatchHistoryItem {
         if (episodeProgress.isNotEmpty)
           'episodeProgress':
               episodeProgress.map((k, v) => MapEntry(k, v.toJson())),
+        if (isShortDrama) 'isShortDrama': true,
       };
 
   factory WatchHistoryItem.fromJson(Map<String, dynamic> json) {
@@ -413,6 +418,7 @@ class WatchHistoryItem {
       panProvider: (json['panProvider'] ?? '').toString(),
       routeName: (json['routeName'] ?? '').toString(),
       episodeProgress: epProgress,
+      isShortDrama: json['isShortDrama'] == true,
     );
   }
 }

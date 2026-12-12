@@ -6,6 +6,7 @@ import 'package:material_ui/material_ui.dart';
 import '../../core/metadata/media_meta_service.dart';
 import '../../core/models/media_meta.dart';
 import '../theme/kineo_theme.dart';
+import 'poster_card.dart';
 
 /// 1:1 Flutter replica of Kineo's signature top-right 16:9 cinema stage
 /// with 3-direction 100% cloud-mist canvas feathering and anti-stretch dual
@@ -321,10 +322,10 @@ class _ModeALandscapeStill extends StatelessWidget {
         imageUrl: url,
         httpHeaders: MediaMetaService.imageHeadersFor(url),
         memCacheWidth: cacheWidth,
-        maxWidthDiskCache: 1600,
         width: double.infinity,
         height: double.infinity,
         fit: BoxFit.cover,
+        filterQuality: FilterQuality.medium,
         alignment: const Alignment(0, -0.15),
         fadeInDuration: const Duration(milliseconds: 220),
         placeholder: (_, _) => const _AmbientFallbackGradient(),
@@ -354,10 +355,14 @@ class _ModeBVerticalPosterStage extends StatelessWidget {
 
     final p = context.kineo;
     final dpr = MediaQuery.devicePixelRatioOf(context);
-    final headers = MediaMetaService.imageHeadersFor(posterUrl);
+    final displayPosterUrl = PosterCard.resolveDisplayPosterUrl(posterUrl);
+    final headers = MediaMetaService.imageHeadersFor(displayPosterUrl);
     final posterHeight = compact ? 156.0 : (isWide ? 228.0 : 186.0);
     final posterWidth = posterHeight * 2 / 3;
-    final foregroundCacheWidth = (posterWidth * dpr).round().clamp(200, 480);
+    final foregroundCacheWidth = PosterCard.resolveMemCacheWidth(
+      logicalWidth: posterWidth,
+      devicePixelRatio: dpr,
+    );
 
     return Stack(
       fit: StackFit.expand,
@@ -370,10 +375,9 @@ class _ModeBVerticalPosterStage extends StatelessWidget {
             child: ImageFiltered(
               imageFilter: ImageFilter.blur(sigmaX: 28, sigmaY: 28),
               child: CachedNetworkImage(
-                imageUrl: posterUrl,
+                imageUrl: displayPosterUrl,
                 httpHeaders: headers,
                 memCacheWidth: 96,
-                maxWidthDiskCache: 640,
                 fit: BoxFit.cover,
                 color: Colors.white.withValues(alpha: p.isDark ? 0.42 : 0.24),
                 colorBlendMode: BlendMode.modulate,
@@ -409,11 +413,11 @@ class _ModeBVerticalPosterStage extends StatelessWidget {
               child: ClipRRect(
                 borderRadius: BorderRadius.circular(13),
                 child: CachedNetworkImage(
-                  imageUrl: posterUrl,
+                  imageUrl: displayPosterUrl,
                   httpHeaders: headers,
                   memCacheWidth: foregroundCacheWidth,
-                  maxWidthDiskCache: 640,
                   fit: BoxFit.cover,
+                  filterQuality: FilterQuality.medium,
                   placeholder: (_, _) => Container(color: p.surface),
                   errorWidget: (_, _, _) => Container(
                     color: p.surface,

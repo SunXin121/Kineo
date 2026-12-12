@@ -11,30 +11,34 @@ import '../../core/cloud/baidu_drive.dart';
 import '../../core/cloud/quark_drive.dart';
 import '../../core/models/site_config.dart';
 import '../../core/pansou/pansou_models.dart';
-import '../../core/player/download_manager.dart';
-import '../../core/player/m3u8_ad_filter.dart';
-import '../../core/player/player_preferences.dart';
+import '../../core/player/platform_media_bridge.dart';
 import '../../core/sources/lan_push_server.dart';
 import '../../core/sources/source_manager.dart';
 import '../../core/storage/config_backup_service.dart';
 import '../../core/storage/storage_service.dart';
+import '../../core/update/app_update_service.dart';
 import '../theme/kineo_theme.dart';
 import '../widgets/tv_focusable.dart';
 
 /// Complete Cinema Settings Page:
 /// 1. Subscription import, custom site creation (`panHtml`/`cmsJson`/`cmsXml`),
 ///    site & live source management.
-/// 2. Quark Drive official QR login (`qr_flutter` + 2s auto-polling), manual
-///    Cookie binding, UC Drive Cookie binding, and `/Kineo_Temp` cleanup.
+/// 2. Quark, UC & Baidu Drive binding and `/Kineo_Temp` cleanup.
 /// 3. Keyless Douban & optional TMDB metadata scraper settings & cache stats.
-/// 4. Native `libmpv` playback preferences & Kineo v1.0.0 about card.
+/// 4. Configuration backup & restore, followed by the About card with automatic
+///    GitHub Releases update checks.
 class SettingsPage extends StatefulWidget {
   const SettingsPage({
     super.key,
     required this.sourceManager,
+    this.onOpenExternalUrl,
   });
 
   final SourceManager sourceManager;
+
+  /// Optional external browser opener override (defaults to
+  /// [PlatformMediaBridge.openExternalUrl]).
+  final Future<bool> Function(String url)? onOpenExternalUrl;
 
   @override
   State<SettingsPage> createState() => _SettingsPageState();
@@ -52,8 +56,6 @@ class _SettingsPageState extends State<SettingsPage> {
       TextEditingController();
   final TextEditingController _defaultEpgUrlController =
       TextEditingController();
-  final TextEditingController _adFilterKeywordsController =
-      TextEditingController();
   final FocusNode _settingsRootFocus = FocusNode(debugLabel: 'SettingsRoot');
 
   bool _isImporting = false;
@@ -68,7 +70,6 @@ class _SettingsPageState extends State<SettingsPage> {
   bool _checkingUc = false;
   bool _checkingBaidu = false;
   int _metaCacheCount = 0;
-  int _offlineCacheBytes = 0;
 
   @override
   void initState() {
@@ -79,9 +80,32 @@ class _SettingsPageState extends State<SettingsPage> {
       _loadAsyncStatuses();
     }
     widget.sourceManager.addListener(_onManagerChanged);
-    widget.sourceManager.downloadManager.tasksListenable
-        .addListener(_onDownloadTasksChanged);
+    widget.sourceManager.appUpdateService.addListener(_onUpdateStateChanged);
     FocusManager.instance.addListener(_onGlobalFocusChanged);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      unawaited(widget.sourceManager.appUpdateService.checkForUpdates());
+    });
+  }
+
+  @override
+  void didUpdateWidget(covariant SettingsPage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.sourceManager != widget.sourceManager) {
+      oldWidget.sourceManager.removeListener(_onManagerChanged);
+      oldWidget.sourceManager.appUpdateService
+          .removeListener(_onUpdateStateChanged);
+      widget.sourceManager.addListener(_onManagerChanged);
+      widget.sourceManager.appUpdateService.addListener(_onUpdateStateChanged);
+      if (widget.sourceManager.storage.isInitialized) {
+        _syncControllersFromStorage();
+        unawaited(_loadAsyncStatuses());
+      }
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
+        unawaited(widget.sourceManager.appUpdateService.checkForUpdates());
+      });
+    }
   }
 
   void _syncControllersFromStorage() {
@@ -95,8 +119,6 @@ class _SettingsPageState extends State<SettingsPage> {
     _pansouPassController.text = ps.password;
     _pansouBlacklistController.text = ps.keywordBlacklist.join(', ');
     _defaultEpgUrlController.text = storage.defaultEpgUrl;
-    _adFilterKeywordsController.text =
-        storage.getAdFilterConfig().customKeywords.join(', ');
     if (storage.quarkCookie.trim().isEmpty) _quarkAccount = null;
     if (storage.ucCookie.trim().isEmpty) _ucAccount = null;
     if (storage.baiduCookie.trim().isEmpty) _baiduAccount = null;
@@ -105,8 +127,7 @@ class _SettingsPageState extends State<SettingsPage> {
   @override
   void dispose() {
     FocusManager.instance.removeListener(_onGlobalFocusChanged);
-    widget.sourceManager.downloadManager.tasksListenable
-        .removeListener(_onDownloadTasksChanged);
+    widget.sourceManager.appUpdateService.removeListener(_onUpdateStateChanged);
     widget.sourceManager.removeListener(_onManagerChanged);
     _settingsRootFocus.dispose();
     _subUrlController.dispose();
@@ -116,7 +137,6 @@ class _SettingsPageState extends State<SettingsPage> {
     _pansouPassController.dispose();
     _pansouBlacklistController.dispose();
     _defaultEpgUrlController.dispose();
-    _adFilterKeywordsController.dispose();
     super.dispose();
   }
 
@@ -153,69 +173,242 @@ class _SettingsPageState extends State<SettingsPage> {
     if (mounted) setState(() {});
   }
 
-  void _onDownloadTasksChanged() {
-    unawaited(_refreshOfflineCacheBytes());
-  }
-
-  Future<void> _refreshOfflineCacheBytes() async {
-    if (!widget.sourceManager.storage.isInitialized) return;
-    final bytes =
-        await widget.sourceManager.downloadManager.getTotalCacheBytes();
-    if (!mounted) return;
-    if (bytes != _offlineCacheBytes) {
-      setState(() => _offlineCacheBytes = bytes);
-    }
-  }
-
-  Future<void> _updatePlayerPreferences(PlayerPreferences next) async {
-    await widget.sourceManager.savePlayerPreferences(next);
+  void _onUpdateStateChanged() {
     if (mounted) setState(() {});
   }
 
-  Future<void> _clearOfflineCache() async {
-    final dm = widget.sourceManager.downloadManager;
-    final hasTasks = dm.tasks.isNotEmpty || _offlineCacheBytes > 0;
-    if (!hasTasks) {
-      _toast('当前暂无离线缓存');
-      return;
+  Future<void> _checkForUpdatesManually() async {
+    final result = await widget.sourceManager.appUpdateService
+        .checkForUpdates(force: true);
+    if (!mounted) return;
+    if (result.hasUpdate && result.latestRelease != null) {
+      _toast('发现新版本 ${result.latestRelease!.displayTag}');
+    } else if (result.isUpToDate) {
+      _toast('当前已是最新版本 (${result.currentVersionTag})');
+    } else if (result.hasError) {
+      _toast(
+        result.errorMessage.isNotEmpty
+            ? result.errorMessage
+            : '检查更新失败，请稍后重试',
+      );
     }
-    final ok = await showDialog<bool>(
+  }
+
+  Future<void> _openExternalUrl(String url) async {
+    final trimmed = url.trim();
+    if (trimmed.isEmpty) return;
+    final opener =
+        widget.onOpenExternalUrl ?? PlatformMediaBridge.instance.openExternalUrl;
+    var opened = false;
+    try {
+      opened = await opener(trimmed);
+    } catch (_) {
+      opened = false;
+    }
+    if (!mounted) return;
+    if (!opened) {
+      await Clipboard.setData(ClipboardData(text: trimmed));
+      if (mounted) _toast('已复制链接，请在浏览器中打开');
+    }
+  }
+
+  Future<void> _showReleaseNotesDialog(
+    AppReleaseInfo release,
+    String currentVersion,
+  ) async {
+    final preferredAsset = release.preferredAssetForPlatform();
+    final publishedDate = _formatReleaseDate(release.publishedAt);
+
+    await showDialog<void>(
       context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('清空离线缓存'),
-        content: Text(
-          '确认清空全部离线缓存（${DownloadManager.formatBytes(_offlineCacheBytes)}）吗？此操作不可撤销。',
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(ctx).pop(false),
-            child: const Text('取消'),
+      builder: (ctx) {
+        final dp = ctx.kineo;
+        return AlertDialog(
+          backgroundColor: dp.surface,
+          title: Row(
+            children: [
+              Icon(Icons.system_update_alt_rounded, color: dp.red, size: 22),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  release.title,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                    fontSize: 17,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+              ),
+            ],
           ),
-          FilledButton(
-            key: const ValueKey('settings_confirm_clear_offline_btn'),
-            onPressed: () => Navigator.of(ctx).pop(true),
-            child: const Text('确认清空'),
+          content: SizedBox(
+            width: 480,
+            child: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 6,
+                    crossAxisAlignment: WrapCrossAlignment.center,
+                    children: [
+                      Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 8,
+                          vertical: 3,
+                        ),
+                        decoration: BoxDecoration(
+                          color: dp.red.withValues(alpha: 0.14),
+                          borderRadius: BorderRadius.circular(6),
+                        ),
+                        child: Text(
+                          'v$currentVersion → ${release.displayTag}',
+                          style: TextStyle(
+                            color: dp.red,
+                            fontSize: 12,
+                            fontWeight: FontWeight.w700,
+                          ),
+                        ),
+                      ),
+                      if (publishedDate.isNotEmpty)
+                        Text(
+                          '发布于 $publishedDate',
+                          style: TextStyle(
+                            color: dp.textMuted,
+                            fontSize: 12,
+                          ),
+                        ),
+                    ],
+                  ),
+                  if (preferredAsset != null) ...[
+                    const SizedBox(height: 12),
+                    Container(
+                      width: double.infinity,
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 12,
+                        vertical: 10,
+                      ),
+                      decoration: BoxDecoration(
+                        color: dp.surfaceElevated,
+                        borderRadius: BorderRadius.circular(10),
+                        border: Border.all(color: dp.hairline),
+                      ),
+                      child: Row(
+                        children: [
+                          Icon(
+                            Icons.inventory_2_outlined,
+                            size: 16,
+                            color: dp.textSecondary,
+                          ),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(
+                                  preferredAsset.name,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(
+                                    color: dp.textPrimary,
+                                    fontSize: 12.5,
+                                    fontWeight: FontWeight.w600,
+                                  ),
+                                ),
+                                if (preferredAsset.formattedSize.isNotEmpty)
+                                  Text(
+                                    '当前平台推荐安装包 · ${preferredAsset.formattedSize}',
+                                    style: TextStyle(
+                                      color: dp.textMuted,
+                                      fontSize: 11.5,
+                                    ),
+                                  ),
+                              ],
+                            ),
+                          ),
+                          const SizedBox(width: 8),
+                          TextButton(
+                            onPressed: () {
+                              Navigator.of(ctx).pop();
+                              unawaited(
+                                _openExternalUrl(preferredAsset.downloadUrl),
+                              );
+                            },
+                            child: const Text('直接下载'),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
+                  const SizedBox(height: 12),
+                  Container(
+                    width: double.infinity,
+                    padding: const EdgeInsets.all(12),
+                    decoration: BoxDecoration(
+                      color: dp.surfaceElevated,
+                      borderRadius: BorderRadius.circular(10),
+                      border: Border.all(color: dp.hairline),
+                    ),
+                    child: SelectableText(
+                      release.body.isNotEmpty
+                          ? release.body
+                          : '暂无更新说明，请前往 GitHub Releases 查看完整发布详情。',
+                      style: TextStyle(
+                        color: dp.textPrimary,
+                        fontSize: 12.5,
+                        height: 1.5,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
           ),
-        ],
-      ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(ctx).pop(),
+              child: const Text('关闭'),
+            ),
+            OutlinedButton.icon(
+              onPressed: () async {
+                await Clipboard.setData(ClipboardData(text: release.htmlUrl));
+                if (ctx.mounted) Navigator.of(ctx).pop();
+                if (mounted) _toast('已复制发布页链接');
+              },
+              icon: const Icon(Icons.copy_rounded, size: 16),
+              label: const Text('复制链接'),
+            ),
+            FilledButton.icon(
+              onPressed: () {
+                Navigator.of(ctx).pop();
+                unawaited(_openExternalUrl(release.htmlUrl));
+              },
+              icon: const Icon(Icons.download_rounded, size: 16),
+              label: const Text('前往下载'),
+            ),
+          ],
+        );
+      },
     );
-    if (ok != true || !mounted) return;
-    await dm.clearAll();
-    if (mounted) {
-      setState(() => _offlineCacheBytes = 0);
-      _toast('已清空全部离线缓存');
-    }
+  }
+
+  static String _formatReleaseDate(DateTime? dt) {
+    if (dt == null) return '';
+    final local = dt.toLocal();
+    final y = local.year.toString().padLeft(4, '0');
+    final m = local.month.toString().padLeft(2, '0');
+    final d = local.day.toString().padLeft(2, '0');
+    return '$y-$m-$d';
   }
 
   Future<void> _loadAsyncStatuses() async {
     final storage = widget.sourceManager.storage;
     final count = await widget.sourceManager.mediaMetaService.getDiskCacheCount();
-    final offlineBytes =
-        await widget.sourceManager.downloadManager.getTotalCacheBytes();
     if (!mounted) return;
     setState(() {
       _metaCacheCount = count;
-      _offlineCacheBytes = offlineBytes;
     });
 
     if (storage.quarkCookie.trim().isNotEmpty) {
@@ -778,6 +971,8 @@ class _SettingsPageState extends State<SettingsPage> {
       username: _pansouUserController.text.trim(),
       password: _pansouPassController.text,
       keywordBlacklist: _parseBlacklistInput(_pansouBlacklistController.text),
+      prioritizeConfigured: true,
+      autoCheck: true,
     );
     await widget.sourceManager.savePansouSettings(next);
     if (mounted) {
@@ -1214,15 +1409,6 @@ class _SettingsPageState extends State<SettingsPage> {
 
               const SizedBox(height: 18),
 
-              // 2.6 VOD M3U8 Ad Filter Settings
-              _buildAdFilterSection(
-                p: p,
-                initialized: initialized,
-                storage: storage,
-              ),
-
-              const SizedBox(height: 18),
-
               // 3. Metadata Scraper
               _SettingsSection(
                 title: '剧照刮削与缓存',
@@ -1298,8 +1484,8 @@ class _SettingsPageState extends State<SettingsPage> {
 
               const SizedBox(height: 18),
 
-              // 4. Playback & About
-              _buildPlayerAndAboutSection(
+              // 4. Configuration Backup & Restore
+              _buildConfigBackupSection(
                 p: p,
                 initialized: initialized,
                 storage: storage,
@@ -1307,12 +1493,8 @@ class _SettingsPageState extends State<SettingsPage> {
 
               const SizedBox(height: 18),
 
-              // 5. Configuration Backup & Restore (bottom)
-              _buildConfigBackupSection(
-                p: p,
-                initialized: initialized,
-                storage: storage,
-              ),
+              // 5. About & GitHub Auto-Update (bottom)
+              _buildAboutSection(p: p),
             ],
           ),
         ),
@@ -1321,385 +1503,224 @@ class _SettingsPageState extends State<SettingsPage> {
     );
   }
 
-  Widget _buildPlayerAndAboutSection({
-    required KineoPalette p,
-    required bool initialized,
-    required StorageService storage,
-  }) {
-    final prefs =
-        initialized ? storage.getPlayerPreferences() : PlayerPreferences.defaults;
-    final subStyle = prefs.subtitleStyle;
-    const aspectOptions = [
-      ('fit', '适应'),
-      ('cover', '铺满'),
-      ('fill', '拉伸'),
-      ('crop21_9', '去黑边'),
-      ('16:9', '16:9'),
-      ('4:3', '4:3'),
-    ];
+  Widget _buildAboutSection({required KineoPalette p}) {
+    final updateService = widget.sourceManager.appUpdateService;
+    final updateState = updateService.state;
+    final release = updateState.latestRelease;
+    final publishedDate = _formatReleaseDate(release?.publishedAt);
+
+    final Color borderColor = switch (updateState.status) {
+      AppUpdateStatus.updateAvailable => p.red.withValues(alpha: 0.45),
+      AppUpdateStatus.upToDate => p.success.withValues(alpha: 0.45),
+      AppUpdateStatus.error => p.warning.withValues(alpha: 0.45),
+      AppUpdateStatus.checking || AppUpdateStatus.idle => p.hairline,
+    };
+
+    final String statusTitle = switch (updateState.status) {
+      AppUpdateStatus.checking => '正在从 GitHub 检查更新...',
+      AppUpdateStatus.updateAvailable =>
+        '发现新版本 ${release?.displayTag ?? ''}',
+      AppUpdateStatus.upToDate => '当前已是最新版本',
+      AppUpdateStatus.error => updateState.errorMessage.isNotEmpty
+          ? updateState.errorMessage
+          : '检查更新失败，请稍后重试',
+      AppUpdateStatus.idle => '自动从 GitHub 仓库检查更新',
+    };
+
+    final String statusSubtitle = switch (updateState.status) {
+      AppUpdateStatus.updateAvailable => [
+          if (publishedDate.isNotEmpty) '发布于 $publishedDate',
+          'GitHub: ${updateService.repoOwner}/${updateService.repoName}',
+        ].join(' · '),
+      AppUpdateStatus.upToDate => release != null
+          ? 'GitHub 最新版本：${release.displayTag} · ${updateService.repoOwner}/${updateService.repoName}'
+          : 'GitHub 仓库：${updateService.repoOwner}/${updateService.repoName}',
+      AppUpdateStatus.checking ||
+      AppUpdateStatus.error ||
+      AppUpdateStatus.idle =>
+        'GitHub 仓库：${updateService.repoOwner}/${updateService.repoName}',
+    };
+
+    final Widget statusLeading = switch (updateState.status) {
+      AppUpdateStatus.checking => SizedBox(
+          width: 16,
+          height: 16,
+          child: CircularProgressIndicator(
+            strokeWidth: 2,
+            color: p.red,
+          ),
+        ),
+      AppUpdateStatus.updateAvailable => Icon(
+          Icons.system_update_alt_rounded,
+          size: 18,
+          color: p.red,
+        ),
+      AppUpdateStatus.upToDate => Icon(
+          Icons.check_circle_outline_rounded,
+          size: 18,
+          color: p.success,
+        ),
+      AppUpdateStatus.error => Icon(
+          Icons.cloud_off_rounded,
+          size: 18,
+          color: p.warning,
+        ),
+      AppUpdateStatus.idle => Icon(
+          Icons.update_rounded,
+          size: 18,
+          color: p.textSecondary,
+        ),
+    };
 
     return _SettingsSection(
-      title: '播放器与关于',
+      key: const ValueKey('settings_about_section'),
+      title: '关于',
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          _TvSwitchTile(
-            key: const ValueKey('settings_hwdec_switch'),
-            title: '启用 GPU 硬件解码',
-            value: initialized ? storage.hardwareDecode : true,
-            onChanged: (v) async {
-              await storage.setHardwareDecode(v);
-              if (mounted) setState(() {});
-            },
-          ),
-          const SizedBox(height: 8),
-          _TvSwitchTile(
-            key: const ValueKey('settings_auto_next_switch'),
-            title: '自动连播下一集',
-            value: prefs.autoNextEpisode,
-            onChanged: (v) => _updatePlayerPreferences(
-              prefs.copyWith(autoNextEpisode: v),
-            ),
-          ),
-          const SizedBox(height: 8),
-          _TvSwitchTile(
-            key: const ValueKey('settings_cellular_warning_switch'),
-            title: '移动网络 (4G/5G) 播放提醒',
-            value: prefs.cellularWarningEnabled,
-            onChanged: (v) => _updatePlayerPreferences(
-              prefs.copyWith(cellularWarningEnabled: v),
-            ),
-          ),
-          const SizedBox(height: 8),
-          _TvSwitchTile(
-            key: const ValueKey('settings_danmaku_protect_subtitle_switch'),
-            title: '弹幕防挡字幕',
-            value: prefs.danmakuProtectSubtitle,
-            onChanged: (v) => _updatePlayerPreferences(
-              prefs.copyWith(danmakuProtectSubtitle: v),
-            ),
-          ),
-          const SizedBox(height: 8),
-          _TvSwitchTile(
-            key: const ValueKey('settings_audio_passthrough_switch'),
-            title: '音频源码直通 (Dolby / DTS)',
-            value: prefs.audioPassthrough,
-            onChanged: (v) => _updatePlayerPreferences(
-              prefs.copyWith(audioPassthrough: v),
-            ),
-          ),
-          const SizedBox(height: 14),
-          Text(
-            '默认倍速',
-            style: TextStyle(
-              color: p.textPrimary,
-              fontSize: 14,
-              fontWeight: FontWeight.w600,
-            ),
-          ),
-          const SizedBox(height: 8),
-          Wrap(
-            spacing: 8,
-            runSpacing: 8,
-            children: [
-              for (final rate in PlayerPreferences.speedOptions)
-                KineoFocusPill(
-                  key: ValueKey('settings_speed_$rate'),
-                  label: '${rate}x',
-                  selected: initialized &&
-                      (storage.defaultSpeed - rate).abs() < 0.01,
-                  fontSize: 12,
-                  borderRadius: 10,
-                  backgroundColor: p.surfaceElevated,
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 12,
-                    vertical: 6,
-                  ),
-                  onSelect: () async {
-                    await storage.setDefaultSpeed(rate);
-                    if (mounted) setState(() {});
-                  },
-                ),
-            ],
-          ),
-          const SizedBox(height: 14),
-          Text(
-            '默认画面比例',
-            style: TextStyle(
-              color: p.textPrimary,
-              fontSize: 14,
-              fontWeight: FontWeight.w600,
-            ),
-          ),
-          const SizedBox(height: 8),
-          Wrap(
-            spacing: 8,
-            runSpacing: 8,
-            children: [
-              for (final mode in aspectOptions)
-                KineoFocusPill(
-                  key: ValueKey('settings_aspect_${mode.$1}'),
-                  label: mode.$2,
-                  selected: initialized && storage.aspectRatioMode == mode.$1,
-                  fontSize: 12,
-                  borderRadius: 10,
-                  backgroundColor: p.surfaceElevated,
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 12,
-                    vertical: 6,
-                  ),
-                  onSelect: () async {
-                    await storage.setAspectRatioMode(mode.$1);
-                    if (mounted) setState(() {});
-                  },
-                ),
-            ],
-          ),
-          const SizedBox(height: 14),
           Row(
-            crossAxisAlignment: CrossAxisAlignment.center,
             children: [
-              Text(
-                '长按倍速默认档位',
-                style: TextStyle(
-                  color: p.textPrimary,
-                  fontSize: 14,
-                  fontWeight: FontWeight.w600,
-                ),
-              ),
+              const KineoBrandMark(logoSize: 28, fontSize: 16),
               const SizedBox(width: 12),
               Expanded(
-                child: Align(
-                  alignment: Alignment.centerRight,
-                  child: Wrap(
-                    spacing: 8,
-                    runSpacing: 8,
-                    alignment: WrapAlignment.end,
-                    children: [
-                      for (final rate in PlayerPreferences.longPressSpeedOptions)
-                        KineoFocusPill(
-                          key: ValueKey('settings_long_press_speed_$rate'),
-                          label: '${rate}x',
-                          selected: (prefs.longPressSpeed - rate).abs() < 0.01,
-                          fontSize: 12,
-                          borderRadius: 10,
-                          backgroundColor: p.surfaceElevated,
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 12,
-                            vertical: 6,
-                          ),
-                          onSelect: () => _updatePlayerPreferences(
-                            prefs.copyWith(longPressSpeed: rate),
+                child: Wrap(
+                  alignment: WrapAlignment.end,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  spacing: 8,
+                  runSpacing: 4,
+                  children: [
+                    Text(
+                      updateState.currentAppLabel,
+                      key: const ValueKey('settings_about_version_text'),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        color: p.textSecondary,
+                        fontSize: 12.5,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                    if (updateState.hasUpdate && release != null)
+                      Container(
+                        key: const ValueKey('settings_about_new_badge'),
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 7,
+                          vertical: 2,
+                        ),
+                        decoration: BoxDecoration(
+                          color: p.red,
+                          borderRadius: BorderRadius.circular(6),
+                        ),
+                        child: Text(
+                          'NEW ${release.displayTag}',
+                          style: const TextStyle(
+                            color: Colors.white,
+                            fontSize: 11,
+                            fontWeight: FontWeight.w700,
                           ),
                         ),
-                    ],
-                  ),
+                      ),
+                  ],
                 ),
               ),
             ],
           ),
           const SizedBox(height: 14),
           Container(
+            key: const ValueKey('settings_update_status_card'),
             width: double.infinity,
-            padding: const EdgeInsets.all(14),
+            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
             decoration: BoxDecoration(
               color: p.surfaceElevated,
               borderRadius: BorderRadius.circular(12),
-              border: Border.all(color: p.hairline),
+              border: Border.all(color: borderColor),
             ),
-            child: Column(
+            child: Row(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Row(
-                  children: [
-                    Expanded(
-                      child: Text(
-                        '默认字幕样式快捷调节',
-                        maxLines: 1,
+                Padding(
+                  padding: const EdgeInsets.only(top: 1),
+                  child: statusLeading,
+                ),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        statusTitle,
+                        key: const ValueKey('settings_update_status_text'),
+                        style: TextStyle(
+                          color: updateState.hasUpdate ? p.red : p.textPrimary,
+                          fontSize: 13.5,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                      const SizedBox(height: 3),
+                      Text(
+                        statusSubtitle,
+                        maxLines: 2,
                         overflow: TextOverflow.ellipsis,
                         style: TextStyle(
-                          color: p.textPrimary,
-                          fontSize: 13.5,
-                          fontWeight: FontWeight.w700,
+                          color: p.textSecondary,
+                          fontSize: 12,
                         ),
                       ),
-                    ),
-                    const SizedBox(width: 8),
-                    Container(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 10,
-                        vertical: 4,
-                      ),
-                      decoration: BoxDecoration(
-                        color: Colors.black.withValues(
-                          alpha: subStyle.backgroundOpacity,
-                        ),
-                        borderRadius: BorderRadius.circular(6),
-                      ),
-                      child: Text(
-                        '字幕效果预览',
-                        style: TextStyle(
-                          color: Color(subStyle.colorValue),
-                          fontSize: (subStyle.fontSize * 0.45).clamp(11.0, 17.0),
-                          fontWeight:
-                              subStyle.bold ? FontWeight.w700 : FontWeight.w500,
-                        ),
-                      ),
-                    ),
-                  ],
-                ),
-                const SizedBox(height: 10),
-                Row(
-                  children: [
-                    Text(
-                      '默认字号',
-                      style: TextStyle(color: p.textSecondary, fontSize: 12.5),
-                    ),
-                    const SizedBox(width: 8),
-                    Expanded(
-                      child: Slider(
-                        key: const ValueKey('settings_subtitle_font_slider'),
-                        value: subStyle.fontSize.clamp(16.0, 48.0),
-                        min: 16.0,
-                        max: 48.0,
-                        divisions: 16,
-                        label: '${subStyle.fontSize.round()}',
-                        onChanged: (v) => _updatePlayerPreferences(
-                          prefs.copyWith(
-                            subtitleStyle: subStyle.copyWith(
-                              fontSize: v.roundToDouble(),
-                            ),
-                          ),
-                        ),
-                      ),
-                    ),
-                    SizedBox(
-                      width: 44,
-                      child: Text(
-                        '${subStyle.fontSize.round()}px',
-                        textAlign: TextAlign.end,
-                        style: TextStyle(
-                          color: p.textPrimary,
-                          fontSize: 12.5,
-                          fontWeight: FontWeight.w600,
-                        ),
-                      ),
-                    ),
-                  ],
-                ),
-                Row(
-                  children: [
-                    Text(
-                      '背景透明',
-                      style: TextStyle(color: p.textSecondary, fontSize: 12.5),
-                    ),
-                    const SizedBox(width: 8),
-                    Expanded(
-                      child: Slider(
-                        key: const ValueKey('settings_subtitle_opacity_slider'),
-                        value: subStyle.backgroundOpacity.clamp(0.0, 1.0),
-                        min: 0.0,
-                        max: 1.0,
-                        divisions: 10,
-                        label: '${(subStyle.backgroundOpacity * 100).round()}%',
-                        onChanged: (v) => _updatePlayerPreferences(
-                          prefs.copyWith(
-                            subtitleStyle: subStyle.copyWith(
-                              backgroundOpacity: (v * 10).round() / 10.0,
-                            ),
-                          ),
-                        ),
-                      ),
-                    ),
-                    SizedBox(
-                      width: 44,
-                      child: Text(
-                        '${(subStyle.backgroundOpacity * 100).round()}%',
-                        textAlign: TextAlign.end,
-                        style: TextStyle(
-                          color: p.textPrimary,
-                          fontSize: 12.5,
-                          fontWeight: FontWeight.w600,
-                        ),
-                      ),
-                    ),
-                  ],
+                    ],
+                  ),
                 ),
               ],
             ),
           ),
-          const SizedBox(height: 14),
-          Row(
+          const SizedBox(height: 12),
+          Wrap(
+            spacing: 10,
+            runSpacing: 8,
             children: [
-              Expanded(
-                child: Text(
-                  '外挂字幕缓存',
-                  style: TextStyle(
-                    color: p.textSecondary,
-                    fontSize: 13,
-                  ),
+              if (updateState.hasUpdate && release != null) ...[
+                FilledButton.icon(
+                  key: const ValueKey('settings_about_download_btn'),
+                  onPressed: () => _openExternalUrl(release.htmlUrl),
+                  icon: const Icon(Icons.download_rounded, size: 16),
+                  label: const Text('前往下载'),
                 ),
-              ),
-              const SizedBox(width: 10),
+                OutlinedButton.icon(
+                  key: const ValueKey('settings_about_changelog_btn'),
+                  onPressed: () => _showReleaseNotesDialog(
+                    release,
+                    updateState.currentVersion,
+                  ),
+                  icon: const Icon(Icons.article_outlined, size: 16),
+                  label: const Text('更新日志'),
+                ),
+              ],
               OutlinedButton.icon(
-                key: const ValueKey('settings_clear_subtitle_cache_btn'),
-                onPressed: () async {
-                  final removed = await storage.clearSubtitleCache(
-                    expiredOnly: false,
-                  );
-                  _toast('已清理 $removed 个本地字幕缓存文件');
-                },
-                icon: const Icon(
-                  Icons.subtitles_off_outlined,
-                  size: 16,
-                ),
-                label: const Text('清理缓存'),
-              ),
-            ],
-          ),
-          const SizedBox(height: 10),
-          Row(
-            children: [
-              Expanded(
-                child: Text(
-                  '离线缓存空间：${DownloadManager.formatBytes(_offlineCacheBytes)}',
-                  key: const ValueKey('settings_offline_cache_size_text'),
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(
-                    color: p.textSecondary,
-                    fontSize: 13,
-                  ),
+                key: const ValueKey('settings_check_update_btn'),
+                onPressed:
+                    updateState.isChecking ? null : _checkForUpdatesManually,
+                icon: updateState.isChecking
+                    ? SizedBox(
+                        width: 14,
+                        height: 14,
+                        child: CircularProgressIndicator(
+                          strokeWidth: 2,
+                          color: p.red,
+                        ),
+                      )
+                    : const Icon(Icons.refresh_rounded, size: 16),
+                label: Text(
+                  updateState.isChecking
+                      ? '检查中...'
+                      : (updateState.hasError
+                          ? '重试检查'
+                          : (updateState.hasUpdate ? '重新检查' : '检查更新')),
                 ),
               ),
-              const SizedBox(width: 10),
               OutlinedButton.icon(
-                key: const ValueKey('settings_clear_offline_cache_btn'),
-                onPressed: _clearOfflineCache,
-                icon: const Icon(
-                  Icons.delete_sweep_outlined,
-                  size: 16,
-                ),
-                label: const Text('清空离线缓存'),
-              ),
-            ],
-          ),
-          Divider(height: 28, color: p.hairline),
-          Row(
-            children: [
-              const KineoBrandMark(logoSize: 28, fontSize: 16),
-              const SizedBox(width: 12),
-              Expanded(
-                child: Text(
-                  'Kineo v1.0.20',
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  textAlign: TextAlign.end,
-                  style: TextStyle(
-                    color: p.textSecondary,
-                    fontSize: 12.5,
-                  ),
-                ),
+                key: const ValueKey('settings_github_repo_btn'),
+                onPressed: () => _openExternalUrl(updateService.repoUrl),
+                icon: const Icon(Icons.open_in_new_rounded, size: 16),
+                label: const Text('GitHub 仓库'),
               ),
             ],
           ),
@@ -1858,198 +1879,6 @@ class _SettingsPageState extends State<SettingsPage> {
     );
   }
 
-  Widget _buildAdFilterSection({
-    required KineoPalette p,
-    required bool initialized,
-    required StorageService storage,
-  }) {
-    final cfg =
-        initialized ? storage.getAdFilterConfig() : M3u8AdFilterConfig.defaults;
-
-    Future<void> saveConfig(M3u8AdFilterConfig next) async {
-      await widget.sourceManager.saveAdFilterConfig(next);
-      if (mounted) setState(() {});
-    }
-
-    return _SettingsSection(
-      title: 'VOD M3U8 去广告引擎',
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          _TvSwitchTile(
-            title: '启用 VOD M3U8 去广告过滤',
-            value: cfg.enabled,
-            onChanged: (v) => saveConfig(cfg.copyWith(enabled: v)),
-          ),
-          if (cfg.enabled) ...[
-            const SizedBox(height: 6),
-            _TvSwitchTile(
-              title: '启发式剔除异源插播广告块',
-              value: cfg.filterDiscontinuityAds,
-              onChanged: (v) =>
-                  saveConfig(cfg.copyWith(filterDiscontinuityAds: v)),
-            ),
-            const SizedBox(height: 6),
-            _TvSwitchTile(
-              title: '清理 #EXT-X-DISCONTINUITY 标签',
-              value: cfg.stripDiscontinuity,
-              onChanged: (v) => saveConfig(cfg.copyWith(stripDiscontinuity: v)),
-            ),
-            const SizedBox(height: 10),
-            Row(
-              children: [
-                Expanded(
-                  child: KineoTvTextField(
-                    controller: _adFilterKeywordsController,
-                    decoration: const InputDecoration(
-                      labelText: '自定义广告分片关键词（逗号分隔）',
-                      hintText: '例如：promo, /adv/, ad_cdn',
-                    ),
-                  ),
-                ),
-                const SizedBox(width: 10),
-                OutlinedButton(
-                  key: const ValueKey('settings_save_adfilter_btn'),
-                  onPressed: () async {
-                    final kws = _adFilterKeywordsController.text
-                        .split(_listSplitRegExp)
-                        .map((s) => s.trim())
-                        .where((s) => s.isNotEmpty)
-                        .toList();
-                    await saveConfig(cfg.copyWith(customKeywords: kws));
-                    _toast('去广告规则已保存');
-                  },
-                  child: const Text('保存规则'),
-                ),
-                const SizedBox(width: 6),
-                OutlinedButton.icon(
-                  key: const ValueKey('settings_test_adfilter_btn'),
-                  onPressed: () => _showAdFilterTestDialog(cfg),
-                  icon: const Icon(Icons.science_outlined, size: 16),
-                  label: const Text('测试'),
-                ),
-              ],
-            ),
-          ],
-        ],
-      ),
-    );
-  }
-
-  Future<void> _showAdFilterTestDialog(M3u8AdFilterConfig cfg) async {
-    const sample = '#EXTM3U\n'
-        '#EXT-X-VERSION:3\n'
-        '#EXT-X-TARGETDURATION:10\n'
-        '#EXTINF:5.0,\n'
-        'https://ad.example.com/ads/pre0.ts\n'
-        '#EXT-X-DISCONTINUITY\n'
-        '#EXTINF:10.0,\n'
-        'https://cdn.main.com/hls/seg001.ts\n'
-        '#EXTINF:10.0,\n'
-        'https://cdn.main.com/hls/seg002.ts\n'
-        '#EXT-X-DISCONTINUITY\n'
-        '#EXTINF:6.0,\n'
-        'https://other.cdn.net/promo/clip1.ts\n'
-        '#EXT-X-DISCONTINUITY\n'
-        '#EXTINF:10.0,\n'
-        'https://cdn.main.com/hls/seg003.ts\n'
-        '#EXT-X-ENDLIST';
-    final ctrl = TextEditingController(text: sample);
-    var res = M3u8AdFilter.filter(sample, config: cfg);
-
-    await showDialog<void>(
-      context: context,
-      builder: (ctx) => StatefulBuilder(
-        builder: (dCtx, dSetState) {
-          final dp = dCtx.kineo;
-          return AlertDialog(
-            title: const Text('M3U8 去广告引擎测试'),
-            content: SizedBox(
-              width: 520,
-              child: SingleChildScrollView(
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    TextField(
-                      controller: ctrl,
-                      maxLines: 8,
-                      style: const TextStyle(
-                        fontSize: 12,
-                        fontFamily: 'monospace',
-                      ),
-                      decoration: const InputDecoration(
-                        labelText: '粘贴 M3U8 内容',
-                      ),
-                    ),
-                    const SizedBox(height: 10),
-                    Row(
-                      children: [
-                        Expanded(
-                          child: Text(
-                            '剔除 ${res.removedSegments} 个广告分片 · '
-                            '移除 ${res.removedDiscontinuities} 个断层标记 · '
-                            '节省 ${res.removedDurationSec.toStringAsFixed(1)}s',
-                            style: TextStyle(
-                              color: res.removedSegments > 0
-                                  ? dp.gold
-                                  : dp.textSecondary,
-                              fontSize: 12.5,
-                              fontWeight: FontWeight.w600,
-                            ),
-                          ),
-                        ),
-                        FilledButton(
-                          onPressed: () {
-                            dSetState(() {
-                              res = M3u8AdFilter.filter(
-                                ctrl.text,
-                                config: cfg,
-                              );
-                            });
-                          },
-                          child: const Text('执行过滤'),
-                        ),
-                      ],
-                    ),
-                    const SizedBox(height: 10),
-                    Container(
-                      width: double.infinity,
-                      constraints: const BoxConstraints(maxHeight: 160),
-                      padding: const EdgeInsets.all(10),
-                      decoration: BoxDecoration(
-                        color: dp.surfaceElevated,
-                        borderRadius: BorderRadius.circular(8),
-                        border: Border.all(color: dp.hairline),
-                      ),
-                      child: SingleChildScrollView(
-                        child: SelectableText(
-                          res.filtered,
-                          style: TextStyle(
-                            color: dp.textPrimary,
-                            fontSize: 11.5,
-                            fontFamily: 'monospace',
-                          ),
-                        ),
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-            ),
-            actions: [
-              TextButton(
-                onPressed: () => Navigator.of(ctx).pop(),
-                child: const Text('关闭'),
-              ),
-            ],
-          );
-        },
-      ),
-    );
-    ctrl.dispose();
-  }
-
   Widget _buildPansouSection({
     required KineoPalette p,
     required bool initialized,
@@ -2067,7 +1896,11 @@ class _SettingsPageState extends State<SettingsPage> {
             value: ps.enabled,
             onChanged: (v) async {
               await widget.sourceManager.savePansouSettings(
-                ps.copyWith(enabled: v),
+                ps.copyWith(
+                  enabled: v,
+                  prioritizeConfigured: true,
+                  autoCheck: true,
+                ),
               );
               if (mounted) setState(() {});
             },
@@ -2134,28 +1967,6 @@ class _SettingsPageState extends State<SettingsPage> {
             ),
             onSubmitted: (_) => _savePansouFromInputs(),
           ),
-          const SizedBox(height: 10),
-          _TvSwitchTile(
-            title: '优先显示已绑定网盘',
-            value: ps.prioritizeConfigured,
-            onChanged: (v) async {
-              await widget.sourceManager.savePansouSettings(
-                ps.copyWith(prioritizeConfigured: v),
-              );
-              if (mounted) setState(() {});
-            },
-          ),
-          const SizedBox(height: 6),
-          _TvSwitchTile(
-            title: '自动测活过滤失效链接',
-            value: ps.autoCheck,
-            onChanged: (v) async {
-              await widget.sourceManager.savePansouSettings(
-                ps.copyWith(autoCheck: v),
-              );
-              if (mounted) setState(() {});
-            },
-          ),
         ],
       ),
     );
@@ -2165,7 +1976,6 @@ class _SettingsPageState extends State<SettingsPage> {
 
 class _TvSwitchTile extends StatelessWidget {
   const _TvSwitchTile({
-    super.key,
     required this.title,
     required this.value,
     required this.onChanged,
@@ -2223,6 +2033,7 @@ class _TvSwitchTile extends StatelessWidget {
 
 class _SettingsSection extends StatelessWidget {
   const _SettingsSection({
+    super.key,
     required this.title,
     required this.child,
   });

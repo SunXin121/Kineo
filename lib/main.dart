@@ -24,7 +24,7 @@ import 'ui/theme/kineo_theme.dart';
 void configureKineoImageCache() {
   final imageCache = PaintingBinding.instance.imageCache;
   imageCache.maximumSize = 180;
-  imageCache.maximumSizeBytes = 48 << 20; // 48 MiB
+  imageCache.maximumSizeBytes = 64 << 20; // 64 MiB
 }
 
 Future<void> main() async {
@@ -79,6 +79,13 @@ Future<void> main() async {
       }).catchError((_) {}),
     );
   }
+
+  unawaited(
+    sourceManager.appUpdateService
+        .checkForUpdates()
+        .then((_) {})
+        .catchError((_) {}),
+  );
 
   runApp(KineoApp(sourceManager: sourceManager));
 

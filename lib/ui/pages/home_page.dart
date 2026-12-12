@@ -23,7 +23,10 @@ class HomePage extends StatefulWidget {
     required this.onPlayItem,
     required this.onResumeHistory,
     required this.onGoSettings,
+    this.onOpenBrowse,
     this.onOpenDuanju,
+    this.onPlayShortDrama,
+    this.onPlayShortDramaQueue,
     this.scrollController,
   });
 
@@ -32,7 +35,11 @@ class HomePage extends StatefulWidget {
   final ValueChanged<VodItem> onPlayItem;
   final ValueChanged<WatchHistoryItem> onResumeHistory;
   final VoidCallback onGoSettings;
+  final VoidCallback? onOpenBrowse;
   final VoidCallback? onOpenDuanju;
+  final ValueChanged<VodItem>? onPlayShortDrama;
+  final void Function(List<VodItem> queue, int initialIndex)?
+      onPlayShortDramaQueue;
   final ScrollController? scrollController;
 
   @override
@@ -52,6 +59,8 @@ class _HomePageState extends State<HomePage> {
   String _lastMetaKey = '';
   List<VodItem> _duanjuRecommends = const [];
   String _lastDuanjuSitesSig = '';
+  bool _isLoadingDuanju = false;
+  int _duanjuLoadSeq = 0;
 
   @override
   void initState() {
@@ -60,7 +69,7 @@ class _HomePageState extends State<HomePage> {
     _scrollController = widget.scrollController ?? ScrollController();
     widget.sourceManager.addListener(_onManagerChanged);
     _syncDefaultFeatured();
-    _maybeLoadDuanjuRecommends();
+    unawaited(_maybeLoadDuanjuRecommends());
     _maybeBackfillHistoryPosters();
   }
 
@@ -88,32 +97,48 @@ class _HomePageState extends State<HomePage> {
   void _onManagerChanged() {
     if (!mounted) return;
     _syncDefaultFeatured();
-    _maybeLoadDuanjuRecommends();
+    unawaited(_maybeLoadDuanjuRecommends());
     _maybeBackfillHistoryPosters();
     setState(() {});
   }
 
-  void _maybeLoadDuanjuRecommends() {
+  Future<void> _maybeLoadDuanjuRecommends({bool forceRefresh = false}) async {
     if (widget.onOpenDuanju == null) return;
     final sites = widget.sourceManager.sites;
     if (sites.isEmpty) {
-      if (_duanjuRecommends.isNotEmpty) {
+      if (_duanjuRecommends.isNotEmpty ||
+          _isLoadingDuanju ||
+          _lastDuanjuSitesSig.isNotEmpty) {
+        _duanjuLoadSeq++;
         _duanjuRecommends = const [];
+        _isLoadingDuanju = false;
         _lastDuanjuSitesSig = '';
       }
       return;
     }
-    final sig = sites.map((s) => '${s.key}:${s.enabled}').join('|');
-    if (sig == _lastDuanjuSitesSig) return;
+    final sig =
+        '${widget.sourceManager.duanjuCacheVersion}|${sites.map((s) => '${s.key}:${s.enabled}').join('|')}';
+    if (!forceRefresh && sig == _lastDuanjuSitesSig) return;
     _lastDuanjuSitesSig = sig;
-    widget.sourceManager
-        .loadDuanjuRecommends(limit: 12, allowNetworkProbe: false)
-        .then((list) {
-      if (!mounted || sig != _lastDuanjuSitesSig) return;
-      if (list.isNotEmpty || _duanjuRecommends.isNotEmpty) {
-        setState(() => _duanjuRecommends = list);
-      }
-    }).catchError((_) {});
+    final seq = ++_duanjuLoadSeq;
+    _isLoadingDuanju = true;
+    try {
+      final list = await widget.sourceManager.loadDuanjuRecommends(
+        limit: 12,
+        forceRefresh: forceRefresh,
+        allowNetworkProbe: true,
+      );
+      if (!mounted || seq != _duanjuLoadSeq) return;
+      setState(() {
+        _isLoadingDuanju = false;
+        _duanjuRecommends = list;
+      });
+    } catch (_) {
+      if (!mounted || seq != _duanjuLoadSeq) return;
+      setState(() {
+        _isLoadingDuanju = false;
+      });
+    }
   }
 
   void _syncDefaultFeatured() {
@@ -192,7 +217,14 @@ class _HomePageState extends State<HomePage> {
     return RefreshIndicator(
       color: p.red,
       backgroundColor: p.surface,
-      onRefresh: () => manager.loadHome(forceRefresh: true),
+      onRefresh: () async {
+        final duanjuTask = _maybeLoadDuanjuRecommends(forceRefresh: true);
+        if (mounted) setState(() {});
+        await Future.wait([
+          manager.loadHome(forceRefresh: true),
+          duanjuTask,
+        ]);
+      },
       child: CustomScrollView(
         key: const PageStorageKey('kineo_home_scroll'),
         controller: _scrollController,
@@ -385,40 +417,64 @@ class _HomePageState extends State<HomePage> {
               ),
               child: Row(
                 children: [
-                  Text(
-                    '热门推荐',
-                    style: TextStyle(
-                      color: p.textPrimary,
-                      fontSize: 18,
-                      fontWeight: FontWeight.w700,
+                  Expanded(
+                    child: Row(
+                      children: [
+                        Text(
+                          '热门推荐',
+                          style: TextStyle(
+                            color: p.textPrimary,
+                            fontSize: 18,
+                            fontWeight: FontWeight.w700,
+                          ),
+                        ),
+                        const SizedBox(width: 10),
+                        if (manager.activeSite != null)
+                          Flexible(
+                            child: Text(
+                              manager.activeSite!.name,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                color: p.textSecondary,
+                                fontSize: 13,
+                              ),
+                            ),
+                          ),
+                      ],
                     ),
                   ),
-                  const SizedBox(width: 10),
-                  if (manager.activeSite != null)
-                    Text(
-                      manager.activeSite!.name,
-                      style: TextStyle(
-                        color: p.textSecondary,
-                        fontSize: 13,
-                      ),
-                    ),
-                  const Spacer(),
-                  if (widget.onOpenDuanju != null) ...[
-                    TextButton.icon(
-                      key: const ValueKey('home_duanju_hub_btn'),
-                      onPressed: widget.onOpenDuanju,
-                      icon: Icon(Icons.bolt_rounded, size: 16, color: p.red),
-                      label: const Text('短剧聚合'),
-                    ),
-                    const SizedBox(width: 6),
-                  ],
-                  if (manager.isLoadingHome)
+                  if (manager.isLoadingHome) ...[
                     SizedBox(
                       width: 15,
                       height: 15,
                       child: CircularProgressIndicator(
                         strokeWidth: 2,
                         color: p.red,
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                  ],
+                  if (widget.onOpenBrowse != null)
+                    TextButton(
+                      key: const ValueKey('home_browse_more_btn'),
+                      onPressed: widget.onOpenBrowse,
+                      style: TextButton.styleFrom(
+                        foregroundColor: p.textSecondary,
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 10,
+                          vertical: 6,
+                        ),
+                        minimumSize: Size.zero,
+                        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                      ),
+                      child: const Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Text('更多'),
+                          SizedBox(width: 2),
+                          Icon(Icons.chevron_right_rounded, size: 18),
+                        ],
                       ),
                     ),
                 ],
@@ -460,13 +516,11 @@ class _HomePageState extends State<HomePage> {
                 leftPad,
                 4,
                 rightPad,
-                36 + bottomInset,
+                widget.onOpenDuanju != null ? 24 : 36 + bottomInset,
               ),
               sliver: SliverGrid(
-                gridDelegate: SliverGridDelegateWithMaxCrossAxisExtent(
-                  maxCrossAxisExtent: isWide ? 185 : 135,
-                  mainAxisSpacing: 18,
-                  crossAxisSpacing: isWide ? 16 : 12,
+                gridDelegate: PosterCard.gridDelegate(
+                  isWide: isWide,
                   childAspectRatio: 0.56,
                 ),
                 delegate: SliverChildBuilderDelegate(
@@ -489,8 +543,9 @@ class _HomePageState extends State<HomePage> {
                 ),
               ),
             ),
-          // Hot Short Dramas (热门短剧) aggregated rail when short-drama sites exist
-          if (_duanjuRecommends.isNotEmpty) ...[
+
+          // Hot Short Dramas (热门短剧) section below 热门推荐
+          if (widget.onOpenDuanju != null) ...[
             SliverToBoxAdapter(
               child: Padding(
                 padding: EdgeInsets.fromLTRB(leftPad, 8, rightPad, 12),
@@ -507,45 +562,189 @@ class _HomePageState extends State<HomePage> {
                       ),
                     ),
                     const Spacer(),
-                    if (widget.onOpenDuanju != null)
-                      TextButton(
-                        onPressed: widget.onOpenDuanju,
-                        child: const Text('全部短剧 ›'),
+                    if (_isLoadingDuanju) ...[
+                      SizedBox(
+                        width: 15,
+                        height: 15,
+                        child: CircularProgressIndicator(
+                          strokeWidth: 2,
+                          color: p.red,
+                        ),
                       ),
+                      const SizedBox(width: 8),
+                    ],
+                    TextButton(
+                      key: const ValueKey('home_duanju_more_btn'),
+                      onPressed: widget.onOpenDuanju,
+                      style: TextButton.styleFrom(
+                        foregroundColor: p.textSecondary,
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 10,
+                          vertical: 6,
+                        ),
+                        minimumSize: Size.zero,
+                        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                      ),
+                      child: const Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Text('更多'),
+                          SizedBox(width: 2),
+                          Icon(Icons.chevron_right_rounded, size: 18),
+                        ],
+                      ),
+                    ),
                   ],
                 ),
               ),
             ),
-            SliverToBoxAdapter(
-              child: SizedBox(
-                height: 244,
-                child: ListView.separated(
-                  scrollDirection: Axis.horizontal,
-                  addAutomaticKeepAlives: false,
+            if (_duanjuRecommends.isNotEmpty)
+              SliverPadding(
+                padding: EdgeInsets.fromLTRB(
+                  leftPad,
+                  4,
+                  rightPad,
+                  36 + bottomInset,
+                ),
+                sliver: SliverGrid(
+                  gridDelegate: PosterCard.gridDelegate(
+                    isWide: isWide,
+                    childAspectRatio: isWide ? 0.52 : 0.49,
+                  ),
+                  delegate: SliverChildBuilderDelegate(
+                    (_, idx) {
+                      final item = _duanjuRecommends[idx];
+                      return PosterCard(
+                        key: ValueKey('home_duanju_${item.vodKey}'),
+                        title: item.title,
+                        posterUrl: item.posterUrl,
+                        remarks: item.remarks.isNotEmpty ? item.remarks : '短剧',
+                        subtitle: item.siteName,
+                        isPanSource:
+                            widget.sourceManager.isPanSiteKey(item.siteKey),
+                        onTap: () {
+                          if (widget.onPlayShortDramaQueue != null) {
+                            widget.onPlayShortDramaQueue!(
+                              List<VodItem>.unmodifiable(_duanjuRecommends),
+                              idx,
+                            );
+                          } else {
+                            (widget.onPlayShortDrama ?? widget.onOpenDetail)(
+                              item,
+                            );
+                          }
+                        },
+                      );
+                    },
+                    childCount: _duanjuRecommends.length,
+                    addAutomaticKeepAlives: false,
+                  ),
+                ),
+              )
+            else if (_isLoadingDuanju)
+              SliverToBoxAdapter(
+                child: Padding(
                   padding: EdgeInsets.fromLTRB(
                     leftPad,
-                    0,
+                    4,
                     rightPad,
-                    24 + bottomInset,
+                    36 + bottomInset,
                   ),
-                  itemCount: _duanjuRecommends.length,
-                  separatorBuilder: (_, _) => const SizedBox(width: 14),
-                  itemBuilder: (_, idx) {
-                    final item = _duanjuRecommends[idx];
-                    return PosterCard(
-                      width: 122,
-                      title: item.title,
-                      posterUrl: item.posterUrl,
-                      remarks: item.remarks.isNotEmpty ? item.remarks : '短剧',
-                      subtitle: item.siteName,
-                      isPanSource:
-                          widget.sourceManager.isPanSiteKey(item.siteKey),
-                      onTap: () => widget.onOpenDetail(item),
-                    );
-                  },
+                  child: Container(
+                    height: 112,
+                    decoration: BoxDecoration(
+                      color: p.surface,
+                      borderRadius: BorderRadius.circular(14),
+                      border: Border.all(color: p.hairline),
+                    ),
+                    child: Center(
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          SizedBox(
+                            width: 16,
+                            height: 16,
+                            child: CircularProgressIndicator(
+                              strokeWidth: 2,
+                              color: p.red,
+                            ),
+                          ),
+                          const SizedBox(width: 10),
+                          Text(
+                            '正在加载热门短剧...',
+                            style: TextStyle(
+                              color: p.textSecondary,
+                              fontSize: 13,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+              )
+            else
+              SliverToBoxAdapter(
+                child: Padding(
+                  padding: EdgeInsets.fromLTRB(
+                    leftPad,
+                    4,
+                    rightPad,
+                    36 + bottomInset,
+                  ),
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 16,
+                      vertical: 14,
+                    ),
+                    decoration: BoxDecoration(
+                      color: p.surface,
+                      borderRadius: BorderRadius.circular(14),
+                      border: Border.all(color: p.hairline),
+                    ),
+                    child: Wrap(
+                      spacing: 12,
+                      runSpacing: 8,
+                      crossAxisAlignment: WrapCrossAlignment.center,
+                      children: [
+                        Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Icon(
+                              Icons.bolt_rounded,
+                              size: 18,
+                              color: p.textMuted,
+                            ),
+                            const SizedBox(width: 8),
+                            Flexible(
+                              child: Text(
+                                sites.isEmpty
+                                    ? '导入站源后即可自动聚合热门短剧'
+                                    : '暂未发现短剧片单，可前往短剧页面扫描站源',
+                                style: TextStyle(
+                                  color: p.textSecondary,
+                                  fontSize: 13,
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                        OutlinedButton(
+                          onPressed: widget.onOpenDuanju,
+                          style: OutlinedButton.styleFrom(
+                            visualDensity: VisualDensity.compact,
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 12,
+                              vertical: 8,
+                            ),
+                          ),
+                          child: const Text('进入短剧'),
+                        ),
+                      ],
+                    ),
+                  ),
                 ),
               ),
-            ),
           ],
         ],
       ),

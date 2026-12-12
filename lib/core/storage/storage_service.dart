@@ -630,6 +630,7 @@ class StorageService {
           episodeProgress: incoming.episodeProgress.isNotEmpty
               ? incoming.episodeProgress
               : top.episodeProgress,
+          isShortDrama: incoming.isShortDrama || top.isShortDrama,
         );
         existing[0] = preserved;
         _rawWatchHistoryView = null;

@@ -822,9 +822,37 @@ class MediaMetaService {
     return score;
   }
 
+  static final RegExp _tinyDoubanHeightRe = RegExp(
+    r'/h/(\d{1,3})(?:/|$)',
+    caseSensitive: false,
+  );
+
+  static bool _isTinyDoubanThumb(String url) {
+    final lower = url.toLowerCase();
+    if (!lower.contains('imageview2')) return false;
+    final m = _tinyDoubanHeightRe.firstMatch(lower);
+    if (m == null) return false;
+    final h = int.tryParse(m.group(1)!) ?? 999;
+    return h > 0 && h <= 240;
+  }
+
   String _extractDoubanPoster(Map<String, dynamic> obj) {
-    final coverUrl = (obj['cover_url'] ?? '').toString().trim();
-    if (coverUrl.isNotEmpty) return coverUrl;
+    final cover = obj['cover'];
+    if (cover is Map) {
+      final image = cover['image'];
+      if (image is Map) {
+        final large = image['large'];
+        if (large is Map) {
+          final url = (large['url'] ?? '').toString().trim();
+          if (url.isNotEmpty) return url;
+        }
+        final normal = image['normal'];
+        if (normal is Map) {
+          final url = (normal['url'] ?? '').toString().trim();
+          if (url.isNotEmpty) return url;
+        }
+      }
+    }
     final pic = obj['pic'];
     if (pic is Map) {
       final large = (pic['large'] ?? '').toString().trim();
@@ -832,7 +860,15 @@ class MediaMetaService {
       final normal = (pic['normal'] ?? '').toString().trim();
       if (normal.isNotEmpty) return normal;
     }
-    return '';
+    final coverUrl = (obj['cover_url'] ?? '').toString().trim();
+    if (coverUrl.isNotEmpty && !_isTinyDoubanThumb(coverUrl)) {
+      return coverUrl;
+    }
+    if (cover is Map) {
+      final url = (cover['url'] ?? '').toString().trim();
+      if (url.isNotEmpty && !_isTinyDoubanThumb(url)) return url;
+    }
+    return coverUrl;
   }
 
   MediaMeta? _lruGet(String key) {

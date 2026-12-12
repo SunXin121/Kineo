@@ -33,6 +33,20 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+class _OfflineCmsEngine extends CmsSourceEngine {
+  @override
+  Future<HomePageData> fetchHome(SiteConfig site) async => const HomePageData();
+
+  @override
+  Future<List<VodItem>> fetchCategory(
+    SiteConfig site,
+    String typeId, {
+    int page = 1,
+    BrowseFilterSelection? filters,
+  }) async =>
+      const [];
+}
+
 class _OfflineDoubanEngine extends DoubanDiscoveryEngine {
   _OfflineDoubanEngine(this.items);
 
@@ -110,6 +124,7 @@ Future<({Directory tempDir, StorageService storage, SourceManager manager})>
 
     final manager = SourceManager(
       storage: storage,
+      cmsEngine: _OfflineCmsEngine(),
       doubanDiscoveryEngine: _OfflineDoubanEngine(sampleItems),
     );
     await manager.init();
@@ -162,7 +177,7 @@ void main() {
     expect(find.text('配置备份与恢复'), findsOneWidget);
     expect(find.text('站源与订阅'), findsOneWidget);
     expect(find.text('网盘绑定'), findsOneWidget);
-    expect(find.text('Kineo v1.0.20'), findsOneWidget);
+    expect(find.text('Kineo v1.0.21'), findsOneWidget);
   });
 
   testWidgets('KineoApp renders mobile bottom bar on narrow screen',
@@ -187,6 +202,7 @@ void main() {
 
     expect(find.text('首页'), findsOneWidget);
     expect(find.text('片库'), findsOneWidget);
+    expect(find.text('短剧'), findsOneWidget);
     expect(find.text('搜索'), findsOneWidget);
     expect(find.text('片单'), findsOneWidget);
     expect(find.text('直播'), findsOneWidget);
@@ -233,9 +249,12 @@ void main() {
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 200));
     expect(find.text('TV / 快捷操作'), findsNothing);
+    expect(find.text('播放器与关于'), findsNothing);
+    expect(find.text('默认倍速'), findsNothing);
+    expect(find.text('默认画面比例'), findsNothing);
     expect(find.text('配置备份与恢复'), findsOneWidget);
-    expect(find.text('默认倍速'), findsOneWidget);
-    expect(find.text('默认画面比例'), findsOneWidget);
+    expect(find.text('关于'), findsOneWidget);
+    expect(find.text('Kineo v1.0.21'), findsOneWidget);
   });
 
   testWidgets('KineoShell desktop rail expands smoothly with zero overflow',
@@ -430,7 +449,7 @@ void main() {
     );
     expect(_railWidth(tester), closeTo(72.0, 1.0));
 
-    // Layer 2 check: from Browse (1), tap a Douban item to jump to Search (2),
+    // Layer 2 check: from Browse (1), tap a Douban item to jump to Search (3),
     // then press Back -> returns precisely to Browse (1), NOT Home (0)!
     await tester.sendKeyEvent(LogicalKeyboardKey.arrowLeft);
     await tester.pump();
@@ -458,7 +477,7 @@ void main() {
     await tester.pump(const Duration(milliseconds: 200));
     expect(
       tester.widget<IndexedStack>(find.byType(IndexedStack)).index,
-      2,
+      3,
     );
 
     // Press Android system Back (PopScope) on Search -> returns cleanly to Browse (1).
@@ -504,18 +523,18 @@ void main() {
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 250));
 
-    // Open rail and navigate down 5 times: 0(首页) -> 5(设置)
+    // Open rail and navigate down 6 times: 0(首页) -> 6(设置)
     await tester.sendKeyEvent(LogicalKeyboardKey.arrowLeft);
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 250));
-    for (var i = 0; i < 5; i++) {
+    for (var i = 0; i < 6; i++) {
       await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
       await tester.pump(const Duration(milliseconds: 40));
     }
     await tester.pump(const Duration(milliseconds: 160));
     expect(
       tester.widget<IndexedStack>(find.byType(IndexedStack)).index,
-      5,
+      6,
     );
 
     // Press arrowRight to close rail and land directly on Settings first focusable item.
@@ -542,7 +561,7 @@ void main() {
   });
 
   testWidgets(
-      'iPhone Duo / notched iOS widescreen SafeArea preserves rail logo and all 6 nav icons with zero overflow',
+      'iPhone Duo / notched iOS widescreen SafeArea preserves rail logo and all 7 nav icons with zero overflow',
       (WidgetTester tester) async {
     final env = await _createSeededTvEnv(tester);
     addTearDown(() => env.tempDir.deleteSync(recursive: true));
@@ -580,10 +599,11 @@ void main() {
     expect(logoSize.width, greaterThan(0));
     expect(logoSize.height, greaterThan(0));
 
-    // All 6 navigation icons + bottom site switcher icon must be visibly rendered (> 0 size).
+    // All 7 navigation icons + bottom site switcher icon must be visibly rendered (> 0 size).
     const expectedIcons = [
       Icons.home_rounded,
       Icons.grid_view_outlined,
+      Icons.bolt_outlined,
       Icons.search_rounded,
       Icons.bookmarks_outlined,
       Icons.live_tv_outlined,
@@ -1836,7 +1856,7 @@ void main() {
     expect(find.byKey(const ValueKey('mobile_theme_toggle')), findsOneWidget);
 
     // Traverse all mobile tabs while in light mode to confirm zero overflow/errors.
-    for (final tabLabel in const ['片库', '搜索', '片单', '直播', '设置', '首页']) {
+    for (final tabLabel in const ['片库', '短剧', '搜索', '片单', '直播', '设置', '首页']) {
       await tester.tap(find.text(tabLabel).last);
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 200));
@@ -2115,6 +2135,9 @@ class _MockManySearchCmsEngine extends CmsSourceEngine {
   _MockManySearchCmsEngine() : super(httpClient: HttpClient());
 
   @override
+  Future<HomePageData> fetchHome(SiteConfig site) async => const HomePageData();
+
+  @override
   Future<List<VodItem>> search(
     SiteConfig site,
     String keyword, {
@@ -2133,6 +2156,9 @@ class _MockManySearchCmsEngine extends CmsSourceEngine {
 }
 
 class _MockManySearchPanEngine extends PanSiteEngine {
+  @override
+  Future<HomePageData> fetchHome(SiteConfig site) async => const HomePageData();
+
   @override
   Future<List<VodItem>> search(
     SiteConfig site,
@@ -2153,6 +2179,9 @@ class _MockManySearchPanEngine extends PanSiteEngine {
 
 class _MockSuggestSearchCmsEngine extends CmsSourceEngine {
   _MockSuggestSearchCmsEngine() : super(httpClient: HttpClient());
+
+  @override
+  Future<HomePageData> fetchHome(SiteConfig site) async => const HomePageData();
 
   @override
   Future<List<VodItem>> search(

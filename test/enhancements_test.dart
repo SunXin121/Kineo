@@ -535,6 +535,16 @@ https://main.cdn/v1/seg005.ts
       addTearDown(() => tempDir.deleteSync(recursive: true));
       final storage = StorageService(supportDirectory: tempDir);
       await storage.init();
+      // Even if legacy persisted preferences disabled the filter or stored
+      // custom keywords, VOD M3U8 ad filtering always runs with built-in defaults.
+      await storage.saveAdFilterConfig(
+        const M3u8AdFilterConfig(
+          enabled: false,
+          filterDiscontinuityAds: false,
+          stripDiscontinuity: false,
+          customKeywords: ['seg01'],
+        ),
+      );
 
       final proxy = LocalStreamProxy();
       addTearDown(proxy.dispose);
@@ -662,6 +672,36 @@ https://main.cdn/v1/seg005.ts
       );
       expect(cachedSchedule.currentProgram?.title, '新闻联播');
       expect(serverHits, 1);
+    });
+
+    test('EpgService default past window retains 7 days of catch-up history and prunes >7d expired programmes',
+        () {
+      const xml = '''<?xml version="1.0" encoding="UTF-8"?>
+<tv>
+  <channel id="1"><display-name>CCTV1</display-name></channel>
+  <programme start="20261202190000 +0800" stop="20261202193000 +0800" channel="1">
+    <title>十天前旧节目</title>
+  </programme>
+  <programme start="20261206190000 +0800" stop="20261206193000 +0800" channel="1">
+    <title>六天前回看节目</title>
+  </programme>
+  <programme start="20261212190000 +0800" stop="20261212193000 +0800" channel="1">
+    <title>今日新闻联播</title>
+  </programme>
+</tv>''';
+
+      final now = DateTime.utc(2026, 12, 12, 11, 15); // 2026-12-12 19:15 +0800
+      final map = EpgService.parseXmltv(xml, now: now);
+      final schedule = EpgService.queryChannelFromMap(
+        map,
+        channelName: 'CCTV1',
+        now: now,
+      );
+      final titles = schedule.programs.map((p) => p.title).toList();
+      expect(titles, isNot(contains('十天前旧节目')));
+      expect(titles, contains('六天前回看节目'));
+      expect(titles, contains('今日新闻联播'));
+      expect(schedule.currentProgram?.title, '今日新闻联播');
     });
 
     test('LiveEngine.probeLines and probeGroupChannels measure latency, throughput, and errors',

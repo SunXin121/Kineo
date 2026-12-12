@@ -48,6 +48,7 @@ class PlayerGestureLayer extends StatefulWidget {
     super.key,
     required this.isLocked,
     required this.isLiveMode,
+    this.allowTimelineGestures,
     required this.isDesktop,
     required this.osdVisible,
     required this.currentPosition,
@@ -84,6 +85,11 @@ class PlayerGestureLayer extends StatefulWidget {
 
   final bool isLocked;
   final bool isLiveMode;
+
+  /// Overrides whether horizontal seek, double-tap ±step seek, and long-press
+  /// speed boost are enabled. Defaults to `!isLiveMode` so live EPG catch-up
+  /// replay can opt in to timeline gestures while keeping live channel swipes.
+  final bool? allowTimelineGestures;
   final bool isDesktop;
   final bool osdVisible;
 
@@ -261,17 +267,20 @@ class _PlayerGestureLayerState extends State<PlayerGestureLayer>
     widget.onTapToggleOsd?.call();
   }
 
+  bool get _allowTimelineGestures =>
+      widget.allowTimelineGestures ?? !widget.isLiveMode;
+
   void _handleDoubleTapDown(TapDownDetails details, double stageWidth) {
     if (widget.isLocked) {
       _flashLockButton();
       return;
     }
     final dx = details.localPosition.dx;
-    if (!widget.isLiveMode && dx < stageWidth * 0.30) {
+    if (_allowTimelineGestures && dx < stageWidth * 0.30) {
       final delta = -widget.seekStepSeconds.abs();
       widget.onSeekRelative?.call(delta);
       _showDoubleTapFeedback(delta);
-    } else if (!widget.isLiveMode && dx > stageWidth * 0.70) {
+    } else if (_allowTimelineGestures && dx > stageWidth * 0.70) {
       final delta = widget.seekStepSeconds.abs();
       widget.onSeekRelative?.call(delta);
       _showDoubleTapFeedback(delta);
@@ -283,7 +292,7 @@ class _PlayerGestureLayerState extends State<PlayerGestureLayer>
   }
 
   void _handleLongPressStart(LongPressStartDetails details) {
-    if (widget.isLocked || widget.isLiveMode) {
+    if (widget.isLocked || !_allowTimelineGestures) {
       if (widget.isLocked) _flashLockButton();
       return;
     }
@@ -366,7 +375,7 @@ class _PlayerGestureLayerState extends State<PlayerGestureLayer>
       }
 
       if (absDx > absDy * 1.15 &&
-          !widget.isLiveMode &&
+          _allowTimelineGestures &&
           widget.totalDuration.inMilliseconds > 0) {
         _dragMode = _GestureDragMode.horizontalSeek;
         _seekStartPos = widget.currentPosition;

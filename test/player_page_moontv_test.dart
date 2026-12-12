@@ -1,6 +1,7 @@
 import 'dart:io';
 
 import 'package:kineo/core/metadata/media_meta_service.dart';
+import 'package:kineo/core/models/live_models.dart';
 import 'package:kineo/core/models/media_meta.dart';
 import 'package:kineo/core/models/playback_models.dart';
 import 'package:kineo/core/models/site_config.dart';
@@ -996,6 +997,163 @@ void main() {
         await tester.pumpAndSettle();
         expect(find.text('前 01:30 自动跳过'), findsNothing);
         expect(find.text('结尾前 02:00（43:00跳过）'), findsOneWidget);
+        expect(tester.takeException(), isNull);
+      },
+    );
+
+    testWidgets(
+      'More sheet hides controls already visible outside and keeps fallbacks reachable across wide, compact, fullscreen, and live modes',
+      (tester) async {
+        // 1. Wide desktop embedded VOD (1280x860):
+        // Outside TopBar + UtilityBar already expose 截图, 投屏, 缓存, 置顶, 小窗.
+        tester.view.physicalSize = const Size(1280, 860);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.resetPhysicalSize);
+        addTearDown(tester.view.resetDevicePixelRatio);
+
+        final fx = await buildFixture();
+
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: KineoTheme.dark(),
+            home: PlayerPage.vod(
+              sourceManager: fx.manager,
+              vod: fx.vod,
+              debugDisableNativePlayer: true,
+              debugInitialDurationMs: 2700 * 1000,
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        expect(find.byKey(const ValueKey('utility_screenshot_btn')), findsOneWidget);
+        expect(find.byKey(const ValueKey('utility_cast_btn')), findsOneWidget);
+        expect(find.byKey(const ValueKey('utility_download_btn')), findsOneWidget);
+        expect(find.byKey(const ValueKey('utility_always_on_top_btn')), findsOneWidget);
+        expect(find.byKey(const ValueKey('utility_mini_window_btn')), findsOneWidget);
+
+        await tester.tap(find.byKey(const ValueKey('osd_more_btn')));
+        await tester.pumpAndSettle();
+
+        // Unique controls are kept & 定时关闭·循环·AB复读 is grouped under 播放设置
+        expect(find.text('播放设置'), findsOneWidget);
+        expect(find.byKey(const ValueKey('more_sheet_auto_next_switch')), findsOneWidget);
+        expect(find.byKey(const ValueKey('more_sheet_sleep_loop_btn')), findsOneWidget);
+        expect(find.text('画面比例'), findsOneWidget);
+        expect(find.text('音画与解码'), findsOneWidget);
+        expect(find.byKey(const ValueKey('more_sheet_tracks_btn')), findsOneWidget);
+        expect(find.byKey(const ValueKey('more_sheet_video_adjust_btn')), findsOneWidget);
+        expect(find.byKey(const ValueKey('more_sheet_dovi_btn')), findsOneWidget);
+        expect(find.byKey(const ValueKey('more_sheet_gif_btn')), findsOneWidget);
+        expect(find.byKey(const ValueKey('more_sheet_stats_btn')), findsOneWidget);
+
+        final sleepLoopY =
+            tester.getTopLeft(find.byKey(const ValueKey('more_sheet_sleep_loop_btn'))).dy;
+        final aspectSectionY = tester.getTopLeft(find.text('画面比例')).dy;
+        final avSectionY = tester.getTopLeft(find.text('音画与解码')).dy;
+        expect(sleepLoopY, lessThan(aspectSectionY));
+        expect(aspectSectionY, lessThan(avSectionY));
+
+        // Controls already outside (or unsupported on desktop) are deduplicated
+        expect(find.byKey(const ValueKey('more_sheet_screenshot_btn')), findsNothing);
+        expect(find.byKey(const ValueKey('more_sheet_cast_btn')), findsNothing);
+        expect(find.byKey(const ValueKey('more_sheet_download_btn')), findsNothing);
+        expect(find.byKey(const ValueKey('more_sheet_pip_btn')), findsNothing);
+        expect(find.byKey(const ValueKey('more_sheet_bg_audio_btn')), findsNothing);
+        expect(find.byKey(const ValueKey('more_sheet_always_on_top_btn')), findsNothing);
+        expect(find.byKey(const ValueKey('more_sheet_mini_window_btn')), findsNothing);
+        expect(find.byKey(const ValueKey('more_sheet_lock_btn')), findsNothing);
+
+        Navigator.of(tester.element(find.text('更多设置'))).pop();
+        await tester.pumpAndSettle();
+
+        // 2. Desktop theater fullscreen VOD:
+        // TopBar exposes 截图, 投屏, 置顶, 小窗; UtilityBar is hidden so 缓存 is shown in More.
+        await tester.tap(find.byKey(const ValueKey('osd_theater_fullscreen_btn')));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(const ValueKey('osd_more_btn')));
+        await tester.pumpAndSettle();
+
+        expect(find.byKey(const ValueKey('more_sheet_download_btn')), findsOneWidget);
+        expect(find.byKey(const ValueKey('more_sheet_screenshot_btn')), findsNothing);
+        expect(find.byKey(const ValueKey('more_sheet_cast_btn')), findsNothing);
+        expect(find.byKey(const ValueKey('more_sheet_always_on_top_btn')), findsNothing);
+        expect(find.byKey(const ValueKey('more_sheet_mini_window_btn')), findsNothing);
+        expect(find.byKey(const ValueKey('more_sheet_lock_btn')), findsNothing);
+
+        Navigator.of(tester.element(find.text('更多设置'))).pop();
+        await tester.pumpAndSettle();
+
+        // 3. Narrow compact embedded VOD (390x844):
+        // Compact TopBar & narrow UtilityBar hide quick tools, so More retains them.
+        tester.view.physicalSize = const Size(390, 844);
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: KineoTheme.dark(),
+            home: PlayerPage.vod(
+              key: const ValueKey('player_compact_more_test'),
+              sourceManager: fx.manager,
+              vod: fx.vod,
+              debugDisableNativePlayer: true,
+              debugInitialDurationMs: 2700 * 1000,
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        await tester.tap(find.byKey(const ValueKey('osd_more_btn')));
+        await tester.pumpAndSettle();
+
+        expect(find.byKey(const ValueKey('more_sheet_screenshot_btn')), findsOneWidget);
+        expect(find.byKey(const ValueKey('more_sheet_cast_btn')), findsOneWidget);
+        expect(find.byKey(const ValueKey('more_sheet_download_btn')), findsOneWidget);
+        expect(find.byKey(const ValueKey('more_sheet_always_on_top_btn')), findsOneWidget);
+        expect(find.byKey(const ValueKey('more_sheet_mini_window_btn')), findsOneWidget);
+
+        Navigator.of(tester.element(find.text('更多设置'))).pop();
+        await tester.pumpAndSettle();
+
+        // 4. Live mode: bottom bar already has 画面比例 pill and top bar has 截图/投屏/置顶/小窗.
+        tester.view.physicalSize = const Size(1280, 860);
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: KineoTheme.dark(),
+            home: PlayerPage.live(
+              key: const ValueKey('player_live_more_test'),
+              sourceManager: fx.manager,
+              liveGroups: const [
+                LiveGroup(
+                  name: '央视',
+                  channels: [
+                    LiveChannel(
+                      name: 'CCTV-1',
+                      groupName: '央视',
+                      urls: ['https://example.com/cctv1.m3u8'],
+                    ),
+                  ],
+                ),
+              ],
+              debugDisableNativePlayer: true,
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        await tester.tap(find.byKey(const ValueKey('osd_more_btn')));
+        await tester.pumpAndSettle();
+
+        expect(find.text('画面比例'), findsNothing);
+        expect(find.text('播放设置'), findsNothing);
+        expect(find.byKey(const ValueKey('more_sheet_screenshot_btn')), findsNothing);
+        expect(find.byKey(const ValueKey('more_sheet_cast_btn')), findsNothing);
+        expect(find.byKey(const ValueKey('more_sheet_download_btn')), findsNothing);
+        expect(find.byKey(const ValueKey('more_sheet_always_on_top_btn')), findsNothing);
+        expect(find.byKey(const ValueKey('more_sheet_mini_window_btn')), findsNothing);
+        expect(find.byKey(const ValueKey('more_sheet_lock_btn')), findsNothing);
+        expect(find.byKey(const ValueKey('more_sheet_tracks_btn')), findsOneWidget);
+        expect(find.byKey(const ValueKey('more_sheet_video_adjust_btn')), findsOneWidget);
+        expect(find.byKey(const ValueKey('more_sheet_gif_btn')), findsOneWidget);
+        expect(find.byKey(const ValueKey('more_sheet_stats_btn')), findsOneWidget);
         expect(tester.takeException(), isNull);
       },
     );

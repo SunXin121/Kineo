@@ -91,12 +91,12 @@
 
 | 平台 | 安装包 | 安装说明 |
 | --- | --- | --- |
-| **macOS (Apple Silicon)** | `Kineo-v1.0.20-macos-arm64.dmg` | 拖入「应用程序」；如首次打开提示未公证，执行 `xattr -dr com.apple.quarantine /Applications/Kineo.app` 或在系统设置中放行 |
-| **Windows (x64)** | `Kineo-v1.0.20-windows-x64.zip` | 绿色便携免安装版，解压后运行 `Kineo.exe` 即可 |
-| **Linux (x64)** | `Kineo-v1.0.20-linux-x64.{deb,AppImage,tar.gz}` | 原生 GTK 3 + `libmpv` 桌面端；Debian/Ubuntu 推荐 `.deb`，通用发行版推荐 `AppImage` |
-| **iOS / iPadOS** | `Kineo-v1.0.20-ios-unsigned.ipa` | 纯净无签名 IPA，可通过 AltStore / SideStore / TrollStore 等自签工具安装 |
-| **Android 手机 / 64 位 TV** | `Kineo-v1.0.20-android-arm64_v8a.apk` | 包名 `com.kineo.app`，内置 Android TV 桌面横幅与遥控器适配 |
-| **Android 32 位兼容** | `Kineo-v1.0.20-android-armeabi_v7a.apk` | 适用于老旧 32 位 Android 设备或电视盒子 |
+| **macOS (Apple Silicon)** | `Kineo-v1.0.21-macos-arm64.dmg` | 拖入「应用程序」；如首次打开提示未公证，执行 `xattr -dr com.apple.quarantine /Applications/Kineo.app` 或在系统设置中放行 |
+| **Windows (x64)** | `Kineo-v1.0.21-windows-x64-setup.exe` / `Kineo-v1.0.21-windows-x64.zip` | 提供标准安装程序（Inno Setup）与绿色便携免安装版（ZIP），按需下载使用 |
+| **Linux (x64)** | `Kineo-v1.0.21-linux-x64.{deb,AppImage,tar.gz}` | 原生 GTK 3 + `libmpv` 桌面端；Debian/Ubuntu 推荐 `.deb`，通用发行版推荐 `AppImage` |
+| **iOS / iPadOS** | `Kineo-v1.0.21-ios-unsigned.ipa` | 纯净无签名 IPA，可通过 AltStore / SideStore / TrollStore 等自签工具安装 |
+| **Android 手机 / 64 位 TV** | `Kineo-v1.0.21-android-arm64_v8a.apk` | 包名 `com.kineo.app`，内置 Android TV 桌面横幅与遥控器适配 |
+| **Android 32 位兼容** | `Kineo-v1.0.21-android-armeabi_v7a.apk` | 适用于老旧 32 位 Android 设备或电视盒子 |
 
 ---
 

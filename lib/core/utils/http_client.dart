@@ -34,20 +34,16 @@ class HttpClient {
   /// vs `TestWidgetsFlutterBinding` `FakeAsync`) never leak a real `dart:io`
   /// `HttpClient` across zone boundaries.
   static final Dio _nullOverridesDefaultDio = _createPooledDefaultDio();
-  static io.HttpOverrides? _cachedHttpOverrides;
-  static Dio? _cachedOverridesDio;
+  static final Expando<Dio> _overridesDioPool =
+      Expando<Dio>('KineoHttpClientOverridesDio');
 
   static Dio _resolveDefaultDio() {
     final current = io.HttpOverrides.current;
     if (current == null) return _nullOverridesDefaultDio;
-    if (identical(_cachedHttpOverrides, current) &&
-        _cachedOverridesDio != null) {
-      return _cachedOverridesDio!;
-    }
-    _cachedOverridesDio?.close(force: true);
-    _cachedHttpOverrides = current;
+    final existing = _overridesDioPool[current];
+    if (existing != null) return existing;
     final created = _createPooledDefaultDio();
-    _cachedOverridesDio = created;
+    _overridesDioPool[current] = created;
     return created;
   }
 

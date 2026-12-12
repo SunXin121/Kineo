@@ -108,7 +108,7 @@ class _PansouPanelState extends State<PansouPanel> {
   String _computeManagerSig() {
     final cfg = _settings;
     final clouds = widget.sourceManager.configuredPanCloudCodes.toList()..sort();
-    return '${cfg.enabled}|${cfg.apiUrl}|${cfg.autoCheck}|${cfg.prioritizeConfigured}|${clouds.join(',')}';
+    return '${cfg.enabled}|${cfg.apiUrl}|${clouds.join(',')}';
   }
 
   void _onManagerChanged() {
@@ -149,13 +149,11 @@ class _PansouPanelState extends State<PansouPanel> {
         .map((c) => c.code)
         .where(codes.contains)
         .toList();
-    if (_settings.prioritizeConfigured) {
-      list.sort((a, b) {
-        final ca = configured.contains(a) ? 0 : 1;
-        final cb = configured.contains(b) ? 0 : 1;
-        return ca.compareTo(cb);
-      });
-    }
+    list.sort((a, b) {
+      final ca = configured.contains(a) ? 0 : 1;
+      final cb = configured.contains(b) ? 0 : 1;
+      return ca.compareTo(cb);
+    });
     return list;
   }
 
@@ -226,15 +224,12 @@ class _PansouPanelState extends State<PansouPanel> {
   }
 
   List<String> _orderedCloudKeys(Map<String, List<PansouLink>> byCloud) {
-    final cfg = _settings;
     final configured = widget.sourceManager.configuredPanCloudCodes;
     final keys = byCloud.keys.where((k) => (byCloud[k]?.isNotEmpty ?? false)).toList();
     keys.sort((a, b) {
-      if (cfg.prioritizeConfigured) {
-        final ca = configured.contains(a) ? 0 : 1;
-        final cb = configured.contains(b) ? 0 : 1;
-        if (ca != cb) return ca.compareTo(cb);
-      }
+      final ca = configured.contains(a) ? 0 : 1;
+      final cb = configured.contains(b) ? 0 : 1;
+      if (ca != cb) return ca.compareTo(cb);
       final pa = PansouCloudCatalog.isNativelyPlayable(a) ? 0 : 1;
       final pb = PansouCloudCatalog.isNativelyPlayable(b) ? 0 : 1;
       if (pa != pb) return pa.compareTo(pb);
@@ -284,7 +279,7 @@ class _PansouPanelState extends State<PansouPanel> {
         _filteredIrrelevantCount = rel.filteredIrrelevantCount;
       });
 
-      if (_settings.autoCheck && orderedClouds.isNotEmpty) {
+      if (orderedClouds.isNotEmpty) {
         _startPancheck(
           seq: seq,
           byCloud: rel.filteredByType,
@@ -352,13 +347,12 @@ class _PansouPanelState extends State<PansouPanel> {
   List<PansouLink> _visibleLinksForCloud(String cloud) {
     final raw = _rawByCloud[cloud];
     if (raw == null || raw.isEmpty) return const [];
-    final autoCheck = _settings.autoCheck;
     final seen = <String>{};
     final out = <PansouLink>[];
     for (final link in raw) {
       final url = link.url.trim();
       if (url.isEmpty || !seen.add(url)) continue;
-      if (autoCheck && PansouCloudCatalog.isCheckableCloud(cloud)) {
+      if (PansouCloudCatalog.isCheckableCloud(cloud)) {
         final st = _checkResults[url];
         if (st == null || !st.isHealthy) continue;
       }
@@ -383,7 +377,6 @@ class _PansouPanelState extends State<PansouPanel> {
   int _healthyCountForCloud(String cloud) => _visibleLinksForCloud(cloud).length;
 
   int get _unhealthyFilteredCount {
-    if (!_settings.autoCheck) return 0;
     var count = 0;
     for (final st in _checkResults.values) {
       if (!st.isHealthy) count++;
@@ -686,7 +679,6 @@ class _PansouPanelState extends State<PansouPanel> {
                   builder: (_) {
                     final code = cloud.code;
                     final selected = activeFilterClouds.contains(code);
-                    final starred = configuredClouds.contains(code) ? '★' : '';
                     final shortName = cloud.label.replaceAll('网盘', '');
                     final count = _healthyCountForCloud(code);
                     final showCount = _hasSearched &&
@@ -695,7 +687,7 @@ class _PansouPanelState extends State<PansouPanel> {
                     final countSuffix = showCount ? '($count)' : '';
                     return KineoFocusPill(
                       key: ValueKey('pansou_filter_$code'),
-                      label: '$starred$shortName$countSuffix',
+                      label: '$shortName$countSuffix',
                       selected: selected,
                       showSelectedCheck: true,
                       fontSize: 12,

@@ -787,10 +787,12 @@ void main() {
         expect(find.text('粘贴'), findsNWidgets(3));
         expect(find.text('清理'), findsNWidgets(3));
 
-        // 配置备份与恢复 is placed at the bottom (below 播放器与关于)
+        // 播放器与关于 removed; 关于 is placed at the bottom (below 配置备份与恢复)
+        expect(find.text('播放器与关于'), findsNothing);
+        expect(find.text('关于'), findsOneWidget);
         expect(
-          tester.getTopLeft(find.text('配置备份与恢复')).dy,
-          greaterThan(tester.getTopLeft(find.text('播放器与关于')).dy),
+          tester.getTopLeft(find.text('关于')).dy,
+          greaterThan(tester.getTopLeft(find.text('配置备份与恢复')).dy),
         );
 
         // Export full config via native save picker

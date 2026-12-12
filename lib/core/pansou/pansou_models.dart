@@ -89,12 +89,8 @@ class PansouSettings {
       username: (json['username'] ?? defaults.username).toString(),
       password: (json['password'] ?? defaults.password).toString(),
       keywordBlacklist: blacklist,
-      prioritizeConfigured: json['prioritizeConfigured'] is bool
-          ? json['prioritizeConfigured'] as bool
-          : defaults.prioritizeConfigured,
-      autoCheck: json['autoCheck'] is bool
-          ? json['autoCheck'] as bool
-          : defaults.autoCheck,
+      prioritizeConfigured: true,
+      autoCheck: true,
       enabledCloudTypes: clouds,
     );
   }

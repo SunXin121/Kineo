@@ -20,6 +20,7 @@ import '../player/m3u8_ad_filter.dart';
 import '../player/player_preferences.dart';
 import '../storage/config_backup_service.dart';
 import '../storage/storage_service.dart';
+import '../update/app_update_service.dart';
 import '../utils/http_client.dart';
 import '../utils/poster_url_sanitizer.dart';
 import '../utils/title_cleaner.dart';
@@ -55,6 +56,7 @@ class SourceManager extends ChangeNotifier {
     PancheckService? pancheckService,
     ConfigBackupService? configBackupService,
     DownloadManager? downloadManager,
+    AppUpdateService? appUpdateService,
   }) : _http = httpClient ?? HttpClient() {
     _cmsEngine = cmsEngine ?? CmsSourceEngine(httpClient: _http);
     _panResolver = panResolver ??
@@ -91,6 +93,7 @@ class SourceManager extends ChangeNotifier {
         pancheckService ?? PancheckService(storage: storage, httpClient: _http);
     _configBackupService = configBackupService ?? const ConfigBackupService();
     _downloadManager = downloadManager ?? DownloadManager(storage: storage);
+    _appUpdateService = appUpdateService ?? AppUpdateService(httpClient: _http);
   }
 
   final StorageService storage;
@@ -110,6 +113,7 @@ class SourceManager extends ChangeNotifier {
   late final PancheckService _pancheckService;
   late final ConfigBackupService _configBackupService;
   late final DownloadManager _downloadManager;
+  late final AppUpdateService _appUpdateService;
 
   List<SiteConfig> _sites = const [];
   List<SiteConfig>? _unmodifiableSitesCache;
@@ -161,6 +165,7 @@ class SourceManager extends ChangeNotifier {
   PancheckService get pancheckService => _pancheckService;
   ConfigBackupService get configBackupService => _configBackupService;
   DownloadManager get downloadManager => _downloadManager;
+  AppUpdateService get appUpdateService => _appUpdateService;
 
   /// Set of canonical PanSou cloud codes (`quark`, `uc`, `baidu`) that currently
   /// have user credentials configured in storage.
@@ -241,10 +246,26 @@ class SourceManager extends ChangeNotifier {
     return _panResolver.resolveEpisodeSubtitles(episode, maxTracks: maxTracks);
   }
 
+  int _duanjuCacheVersion = 0;
+  String _lastDetectedDuanjuSig = '';
+  int get duanjuCacheVersion => _duanjuCacheVersion;
+
   Future<List<DuanjuSourceInfo>> detectDuanjuSources({
     bool forceRefresh = false,
-  }) {
-    return _duanjuEngine.detectSources(_sites, forceRefresh: forceRefresh);
+  }) async {
+    final detected = await _duanjuEngine.detectSources(
+      _sites,
+      forceRefresh: forceRefresh,
+    );
+    final nextSig = detected
+        .map((d) => '${d.siteKey}:${d.typeId}:${d.subCategories.length}')
+        .join('|');
+    if (forceRefresh || nextSig != _lastDetectedDuanjuSig) {
+      _lastDetectedDuanjuSig = nextSig;
+      _duanjuCacheVersion++;
+      notifyListeners();
+    }
+    return detected;
   }
 
   Future<List<VodItem>> loadDuanjuRecommends({
@@ -1447,6 +1468,7 @@ class SourceManager extends ChangeNotifier {
       unawaited(storage.flush());
     }
     unawaited(_downloadManager.dispose());
+    _appUpdateService.dispose();
     super.dispose();
   }
 

@@ -18,12 +18,19 @@ class DuanjuPage extends StatefulWidget {
     super.key,
     required this.sourceManager,
     required this.onOpenDetail,
+    this.onPlayShortDrama,
+    this.onPlayShortDramaQueue,
     this.onGoSettings,
+    this.showBackButton = false,
   });
 
   final SourceManager sourceManager;
   final ValueChanged<VodItem> onOpenDetail;
+  final ValueChanged<VodItem>? onPlayShortDrama;
+  final void Function(List<VodItem> queue, int initialIndex)?
+      onPlayShortDramaQueue;
   final VoidCallback? onGoSettings;
+  final bool showBackButton;
 
   @override
   State<DuanjuPage> createState() => _DuanjuPageState();
@@ -44,20 +51,37 @@ class _DuanjuPageState extends State<DuanjuPage> {
   String _error = '';
   String _filterQuery = '';
   int _requestSeq = 0;
+  String _lastSitesSig = '';
+
+  String _computeSitesSig() => widget.sourceManager.sites
+      .map((s) => '${s.key}:${s.enabled}')
+      .join('|');
 
   @override
   void initState() {
     super.initState();
+    _lastSitesSig = _computeSitesSig();
+    widget.sourceManager.addListener(_onManagerChanged);
     _scrollController.addListener(_onScroll);
     _detectAndLoad();
   }
 
   @override
   void dispose() {
+    widget.sourceManager.removeListener(_onManagerChanged);
     _scrollController.removeListener(_onScroll);
     _scrollController.dispose();
     _filterCtrl.dispose();
     super.dispose();
+  }
+
+  void _onManagerChanged() {
+    if (!mounted) return;
+    final nextSig = _computeSitesSig();
+    if (nextSig != _lastSitesSig) {
+      _lastSitesSig = nextSig;
+      unawaited(_detectAndLoad());
+    }
   }
 
   void _onScroll() {
@@ -209,6 +233,15 @@ class _DuanjuPageState extends State<DuanjuPage> {
     }).toList();
   }
 
+  void _openShortDramaAt(List<VodItem> list, int index) {
+    if (index < 0 || index >= list.length) return;
+    if (widget.onPlayShortDramaQueue != null) {
+      widget.onPlayShortDramaQueue!(List<VodItem>.unmodifiable(list), index);
+      return;
+    }
+    (widget.onPlayShortDrama ?? widget.onOpenDetail)(list[index]);
+  }
+
   @override
   Widget build(BuildContext context) {
     final p = context.kineo;
@@ -235,46 +268,59 @@ class _DuanjuPageState extends State<DuanjuPage> {
             // Header row
             Row(
               children: [
-                IconButton(
-                  onPressed: () => Navigator.of(context).pop(),
-                  icon: Icon(
-                    Icons.arrow_back_rounded,
-                    color: p.textPrimary,
-                  ),
-                  tooltip: '返回',
-                ),
-                const SizedBox(width: 4),
-                Icon(Icons.bolt_rounded, color: p.red, size: 22),
-                const SizedBox(width: 6),
-                Text(
-                  '短剧聚合',
-                  style: TextStyle(
-                    color: p.textPrimary,
-                    fontSize: 20,
-                    fontWeight: FontWeight.w800,
-                  ),
-                ),
-                const SizedBox(width: 10),
-                if (_sources.isNotEmpty)
-                  Container(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 9,
-                      vertical: 3,
+                if (widget.showBackButton) ...[
+                  IconButton(
+                    onPressed: () => Navigator.of(context).pop(),
+                    icon: Icon(
+                      Icons.arrow_back_rounded,
+                      color: p.textPrimary,
                     ),
-                    decoration: BoxDecoration(
-                      color: p.red.withValues(alpha: p.isDark ? 0.18 : 0.10),
-                      borderRadius: BorderRadius.circular(20),
-                    ),
-                    child: Text(
-                      '已发现 ${_sources.length} 个短剧源',
-                      style: TextStyle(
-                        color: p.red,
-                        fontSize: 11.5,
-                        fontWeight: FontWeight.w700,
+                    tooltip: '返回',
+                  ),
+                  const SizedBox(width: 4),
+                ],
+                Expanded(
+                  child: Row(
+                    children: [
+                      Icon(Icons.bolt_rounded, color: p.red, size: 22),
+                      const SizedBox(width: 6),
+                      Text(
+                        '短剧聚合',
+                        style: TextStyle(
+                          color: p.textPrimary,
+                          fontSize: isWide ? 20 : 18,
+                          fontWeight: FontWeight.w800,
+                        ),
                       ),
-                    ),
+                      if (_sources.isNotEmpty) ...[
+                        const SizedBox(width: 8),
+                        Flexible(
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 9,
+                              vertical: 3,
+                            ),
+                            decoration: BoxDecoration(
+                              color: p.red
+                                  .withValues(alpha: p.isDark ? 0.18 : 0.10),
+                              borderRadius: BorderRadius.circular(20),
+                            ),
+                            child: Text(
+                              '已发现 ${_sources.length} 个短剧源',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                color: p.red,
+                                fontSize: 11.5,
+                                fontWeight: FontWeight.w700,
+                              ),
+                            ),
+                          ),
+                        ),
+                      ],
+                    ],
                   ),
-                const Spacer(),
+                ),
                 if (isWide)
                   SizedBox(
                     width: 220,
@@ -307,9 +353,44 @@ class _DuanjuPageState extends State<DuanjuPage> {
                       ),
                     ),
                   ),
+                if (visibleItems.isNotEmpty) ...[
+                  const SizedBox(width: 8),
+                  FilledButton.icon(
+                    key: const ValueKey('duanju_binge_btn'),
+                    style: FilledButton.styleFrom(
+                      backgroundColor: p.red,
+                      foregroundColor: Colors.white,
+                      visualDensity: isWide ? null : VisualDensity.compact,
+                      padding: EdgeInsets.symmetric(
+                        horizontal: isWide ? 12 : 9,
+                        vertical: isWide ? 8 : 6,
+                      ),
+                      minimumSize: Size(0, isWide ? 36 : 34),
+                    ),
+                    onPressed: () => _openShortDramaAt(visibleItems, 0),
+                    icon: const Icon(Icons.play_arrow_rounded, size: 17),
+                    label: Text(
+                      isWide ? '开启连刷' : '连刷',
+                      style: TextStyle(
+                        fontSize: isWide ? 13 : 12,
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                  ),
+                ],
                 const SizedBox(width: 8),
                 OutlinedButton.icon(
                   key: const ValueKey('duanju_rescan_btn'),
+                  style: isWide
+                      ? null
+                      : OutlinedButton.styleFrom(
+                          visualDensity: VisualDensity.compact,
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 10,
+                            vertical: 6,
+                          ),
+                          minimumSize: const Size(0, 34),
+                        ),
                   onPressed: _isDetecting
                       ? null
                       : () => _detectAndLoad(forceRefresh: true),
@@ -323,7 +404,10 @@ class _DuanjuPageState extends State<DuanjuPage> {
                           ),
                         )
                       : const Icon(Icons.radar_rounded, size: 16),
-                  label: Text(_isDetecting ? '扫描中...' : '重新扫描'),
+                  label: Text(
+                    _isDetecting ? '扫描中...' : '重新扫描',
+                    style: isWide ? null : const TextStyle(fontSize: 12.5),
+                  ),
                 ),
               ],
             ),
@@ -497,7 +581,10 @@ class _DuanjuPageState extends State<DuanjuPage> {
                   if (widget.onGoSettings != null)
                     FilledButton.icon(
                       onPressed: () {
-                        Navigator.of(context).pop();
+                        if (widget.showBackButton &&
+                            Navigator.of(context).canPop()) {
+                          Navigator.of(context).pop();
+                        }
                         widget.onGoSettings!.call();
                       },
                       icon: const Icon(Icons.settings_rounded, size: 16),
@@ -525,6 +612,7 @@ class _DuanjuPageState extends State<DuanjuPage> {
     }
 
     return GridView.builder(
+      key: const PageStorageKey('kineo_duanju_grid'),
       controller: _scrollController,
       padding: const EdgeInsets.only(bottom: 36),
       addAutomaticKeepAlives: false,
@@ -551,7 +639,7 @@ class _DuanjuPageState extends State<DuanjuPage> {
           remarks: item.remarks.isNotEmpty ? item.remarks : '短剧',
           subtitle: item.siteName,
           isPanSource: widget.sourceManager.isPanSiteKey(item.siteKey),
-          onTap: () => widget.onOpenDetail(item),
+          onTap: () => _openShortDramaAt(visibleItems, idx),
         );
       },
     );

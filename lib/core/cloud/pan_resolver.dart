@@ -1423,11 +1423,8 @@ class PanResolver {
     final isBaiduHls = isPlaylist &&
         (lowerUrl.contains('/api/streaming') ||
             lowerUrl.contains('baidu.com'));
-    final adConfig = storage.isInitialized
-        ? storage.getAdFilterConfig()
-        : M3u8AdFilterConfig.defaults;
-    final shouldFilterVodM3u8 =
-        enableVodAdFilter && isM3u8 && adConfig.enabled;
+    const adConfig = M3u8AdFilterConfig.defaults;
+    final shouldFilterVodM3u8 = enableVodAdFilter && isM3u8;
 
     if ((!useLocalProxy && !shouldFilterVodM3u8) ||
         (isPlaylist && !isBaiduHls && !shouldFilterVodM3u8)) {

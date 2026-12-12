@@ -770,7 +770,12 @@ void main() {
         await tester.pumpAndSettle();
         expect(find.text('CCTV-1 综合'), findsOneWidget);
 
-        // 4. Open Live channel/EPG drawer -> EPG tab -> tap past program with 可回看
+        // 4. Realtime live hides timeline progress bar & seek buttons
+        expect(find.byType(PlayerProgressBar), findsNothing);
+        expect(find.byKey(const ValueKey('osd_rewind_10_btn')), findsNothing);
+        expect(find.byKey(const ValueKey('osd_forward_10_btn')), findsNothing);
+
+        // 5. Open Live channel/EPG drawer -> EPG tab -> tap past program with 可回看
         await tester.tap(find.text('切台/换线'));
         await tester.pumpAndSettle();
         await tester.tap(find.textContaining('节目单'));
@@ -781,7 +786,66 @@ void main() {
         await tester.pumpAndSettle();
         expect(find.byKey(const ValueKey('live_back_to_realtime_btn')), findsOneWidget);
 
+        // 6. Catch-up replay exposes progress bar, ±10s seek buttons, speed pill, and supports seeking
+        expect(find.byType(PlayerProgressBar), findsOneWidget);
+        expect(find.byKey(const ValueKey('osd_rewind_10_btn')), findsOneWidget);
+        expect(find.byKey(const ValueKey('osd_forward_10_btn')), findsOneWidget);
+        expect(find.byKey(const ValueKey('osd_speed_btn')), findsOneWidget);
+        await tester.tap(find.byKey(const ValueKey('osd_forward_10_btn')));
+        await tester.pump();
+        expect(find.text('00:10'), findsOneWidget);
+
         await tester.pump(const Duration(seconds: 2));
+        expect(tester.takeException(), isNull);
+      },
+    );
+
+    testWidgets(
+      'Live mode displays stream resolution and fps badge and toggles stats overlay on tap',
+      (tester) async {
+        tester.view.physicalSize = const Size(1280, 820);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.resetPhysicalSize);
+        addTearDown(tester.view.resetDevicePixelRatio);
+
+        final fx = await _buildFixture();
+        const groups = [
+          LiveGroup(
+            name: '央视',
+            channels: [
+              LiveChannel(
+                name: 'CCTV-1 综合',
+                urls: ['https://live.invalid/cctv1.m3u8'],
+                epgId: 'CCTV1',
+                groupName: '央视',
+              ),
+            ],
+          ),
+        ];
+
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: KineoTheme.dark(),
+            home: PlayerPage.live(
+              sourceManager: fx.manager,
+              liveGroups: groups,
+              debugDisableNativePlayer: true,
+              debugInitialVideoWidth: 1920,
+              debugInitialVideoHeight: 1080,
+              debugInitialVideoFps: 50.0,
+              platformBridge: fx.bridge,
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        final badge = find.byKey(const ValueKey('live_stream_metrics_badge'));
+        expect(badge, findsOneWidget);
+        expect(find.text('1920×1080 · 50fps'), findsOneWidget);
+
+        await tester.tap(badge);
+        await tester.pumpAndSettle();
+        expect(find.byType(StatsForNerdsOverlay), findsOneWidget);
         expect(tester.takeException(), isNull);
       },
     );

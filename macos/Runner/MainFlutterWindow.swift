@@ -141,6 +141,17 @@ private final class KineoMacPlatformMediaController: NSObject, AVPictureInPictur
       DispatchQueue.main.async { [weak self] in
         result(self?.triggerAirPlayPicker() ?? false)
       }
+    case "openUrl":
+      let raw = (args?["url"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+      guard let url = URL(string: raw),
+            let scheme = url.scheme?.lowercased(),
+            scheme == "http" || scheme == "https" else {
+        result(false)
+        return
+      }
+      DispatchQueue.main.async {
+        result(NSWorkspace.shared.open(url))
+      }
     default:
       result(FlutterMethodNotImplemented)
     }

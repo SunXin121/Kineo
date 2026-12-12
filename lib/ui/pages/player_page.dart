@@ -29,6 +29,7 @@ import '../../core/player/platform_media_bridge.dart';
 import '../../core/player/player_preferences.dart';
 import '../../core/player/player_utils.dart';
 import '../../core/player/subtitle_service.dart';
+import '../../core/sources/duanju_engine.dart';
 import '../../core/sources/source_manager.dart';
 import '../../core/utils/loopback_no_proxy.dart';
 import '../../core/utils/poster_url_sanitizer.dart';
@@ -42,6 +43,7 @@ import '../widgets/player/player_gesture_layer.dart';
 import '../widgets/player/player_overlays.dart';
 import '../widgets/player/player_progress_bar.dart';
 import '../widgets/player/player_sheets.dart';
+import '../widgets/player/short_drama_player_view.dart';
 import '../widgets/player_comments_section.dart';
 import '../widgets/player_media_showcase.dart';
 import '../widgets/player_recommendations_section.dart';
@@ -66,17 +68,23 @@ class PlayerPage extends StatefulWidget {
     this.initialMeta,
     this.vodLoader,
     this.resumeHistory,
+    this.isShortDrama = false,
+    this.shortDramaQueue = const [],
+    this.initialShortDramaQueueIndex = 0,
     this.onOpenCloudSettings,
     this.onSearchTitle,
     this.debugDisableNativePlayer = false,
     this.debugInitialErrorMessage = '',
     this.debugInitialDurationMs = 0,
+    this.debugInitialVideoWidth,
+    this.debugInitialVideoHeight,
     this.platformBridge,
   })  : liveGroups = const [],
         initialLiveGroupIndex = 0,
         initialLiveChannelIndex = 0,
         initialLiveLineIndex = 0,
-        liveEpgUrl = '';
+        liveEpgUrl = '',
+        debugInitialVideoFps = null;
 
   const PlayerPage.live({
     super.key,
@@ -88,6 +96,9 @@ class PlayerPage extends StatefulWidget {
     this.liveEpgUrl = '',
     this.debugDisableNativePlayer = false,
     this.debugInitialErrorMessage = '',
+    this.debugInitialVideoWidth,
+    this.debugInitialVideoHeight,
+    this.debugInitialVideoFps,
     this.platformBridge,
   })  : vod = null,
         initialRouteIndex = 0,
@@ -96,6 +107,9 @@ class PlayerPage extends StatefulWidget {
         initialMeta = null,
         vodLoader = null,
         resumeHistory = null,
+        isShortDrama = false,
+        shortDramaQueue = const [],
+        initialShortDramaQueueIndex = 0,
         onOpenCloudSettings = null,
         onSearchTitle = null,
         debugInitialDurationMs = 0;
@@ -108,6 +122,9 @@ class PlayerPage extends StatefulWidget {
   final MediaMeta? initialMeta;
   final Future<VodItem> Function()? vodLoader;
   final WatchHistoryItem? resumeHistory;
+  final bool isShortDrama;
+  final List<VodItem> shortDramaQueue;
+  final int initialShortDramaQueueIndex;
   final VoidCallback? onOpenCloudSettings;
   final ValueChanged<String>? onSearchTitle;
   final bool debugDisableNativePlayer;
@@ -120,8 +137,117 @@ class PlayerPage extends StatefulWidget {
   final int initialLiveChannelIndex;
   final int initialLiveLineIndex;
   final String liveEpgUrl;
+  final int? debugInitialVideoWidth;
+  final int? debugInitialVideoHeight;
+  final double? debugInitialVideoFps;
 
   bool get isLiveMode => vod == null;
+
+  /// Strips verbose proxy/account annotations from quality labels so UI pills
+  /// and switcher chips stay concise (e.g. `4K 原画`, `4K 流畅`, `1080P`, `高清`).
+  static String formatQualityLabel(String raw) {
+    var s = raw.trim();
+    if (s.isEmpty) return '';
+    s = s.replaceFirst(RegExp(r'^自动\s*[·•]\s*'), '');
+    s = s.replaceAll(
+      RegExp(r'\s*[（(](?:SVIP|免限速|免限速代理|8路加速)[）)]', caseSensitive: false),
+      '',
+    );
+    s = s.replaceAll(
+      RegExp(r'\s*[·•]\s*(?:8路加速|免限速代理|免限速)$'),
+      '',
+    );
+    final cleaned = s.trim();
+    return cleaned.isNotEmpty ? cleaned : raw.trim();
+  }
+
+  /// Formats download speed into a compact human-readable rate string.
+  static String formatSpeed(double bytesPerSecond) {
+    if (bytesPerSecond >= 1024 * 1024) {
+      return '${(bytesPerSecond / (1024 * 1024)).toStringAsFixed(1)} MB/s';
+    }
+    if (bytesPerSecond >= 1024) {
+      return '${(bytesPerSecond / 1024).toStringAsFixed(0)} KB/s';
+    }
+    return '';
+  }
+
+  /// Formats the compact top-right status/speed pill shown in the player OSD.
+  static String formatTopTelemetryLabel({
+    required bool isResolving,
+    required bool isBuffering,
+    required double bufferingPercent,
+    required double speedBps,
+    required bool isLiveMode,
+    required Duration duration,
+    required Duration position,
+    required Duration bufferedPosition,
+  }) {
+    final speed = formatSpeed(speedBps);
+    if (isResolving) return '解析中';
+    if (isBuffering) {
+      if (speed.isNotEmpty) return '缓冲中 · $speed';
+      if (bufferingPercent > 0 && bufferingPercent < 99.5) {
+        return '缓冲中 ${bufferingPercent.round()}%';
+      }
+      return '缓冲中...';
+    }
+    if (speed.isNotEmpty) {
+      return speed;
+    }
+    if (!isLiveMode && duration.inMilliseconds > 0) {
+      final aheadSec = (bufferedPosition - position).inSeconds;
+      if (aheadSec >= 3) {
+        return '已缓冲 +${aheadSec}s';
+      }
+    }
+    return '';
+  }
+
+  /// Formats live stream resolution and frame rate into a concise OSD badge
+  /// (e.g. `1920×1080 · 50fps`, or compact `1080P · 50fps`).
+  static String formatLiveStreamMetricsLabel({
+    required int? width,
+    required int? height,
+    required double? fps,
+    bool compact = false,
+  }) {
+    final w = width ?? 0;
+    final h = height ?? 0;
+    final f = fps ?? 0.0;
+
+    String resLabel = '';
+    if (w > 0 && h > 0) {
+      if (compact) {
+        if (w >= 3840 || h >= 2160) {
+          resLabel = '4K';
+        } else if (w >= 2560 || h >= 1440) {
+          resLabel = '2K';
+        } else {
+          resLabel = '${h}P';
+        }
+      } else {
+        resLabel = '$w×$h';
+      }
+    }
+
+    String fpsLabel = '';
+    if (f.isFinite && f > 0.5 && f <= 240.0) {
+      final rounded = f.round();
+      if ((f - rounded).abs() <= 0.015) {
+        fpsLabel = '${rounded}fps';
+      } else {
+        final formatted =
+            f.toStringAsFixed(2).replaceFirst(RegExp(r'\.?0+$'), '');
+        fpsLabel = '${formatted}fps';
+      }
+    }
+
+    if (resLabel.isNotEmpty && fpsLabel.isNotEmpty) {
+      return '$resLabel · $fpsLabel';
+    }
+    return resLabel.isNotEmpty ? resLabel : fpsLabel;
+  }
 
   @override
   State<PlayerPage> createState() => _PlayerPageState();
@@ -139,6 +265,7 @@ class _PlayerPageState extends State<PlayerPage> {
   Player? _player;
   VideoController? _videoController;
   final GlobalKey _playerStageKey = GlobalKey();
+  final GlobalKey _videoMediaKey = GlobalKey();
   final FocusNode _keyboardFocusNode = FocusNode();
   final ScrollController _pageScrollController = ScrollController();
 
@@ -150,8 +277,10 @@ class _PlayerPageState extends State<PlayerPage> {
   Timer? _statsTimer;
   Timer? _sleepTimer;
   Timer? _outroCountdownTimer;
+  Timer? _nextDramaCountdownTimer;
   Timer? _liveChannelDigitTimer;
   Timer? _techStatsTimer;
+  Timer? _liveMetricsTimer;
 
   // VOD state (mutable to allow seamless in-place source/recommendation switching)
   VodItem? _activeVod;
@@ -165,6 +294,17 @@ class _PlayerPageState extends State<PlayerPage> {
   bool _autoNextEpisode = true;
   bool _isTheaterFullscreen = false;
   bool _isMobileFullscreen = false;
+  bool _isShortDramaFromMetadata = false;
+  bool _autoDetectedPortraitVideo = false;
+  bool? _shortDramaModeOverride;
+  bool _isShortDramaCleanMode = false;
+  double? _detectedVideoAspectRatio;
+  List<VodItem> _shortDramaQueue = const [];
+  int _shortDramaQueueIndex = 0;
+  bool _isLoadingShortDramaQueue = false;
+  int _shortDramaSwitchSeq = 0;
+  final Set<String> _inFlightShortDramaPrefetchKeys = {};
+  int? _nextDramaCountdownSec;
   KineoShellScope? _shellScope;
   bool _lastReportedShellImmersive = false;
 
@@ -195,6 +335,8 @@ class _PlayerPageState extends State<PlayerPage> {
   bool _isInPipMode = false;
   bool _isInPageMiniPlayerVisible = false;
   bool _miniPlayerDismissed = false;
+  bool _lastEmbeddedIsWide = false;
+  bool _lastStageCompact = false;
   bool _showCellularWarning = false;
   bool _cellularWarningAcceptedThisSession = false;
   double _screenBrightness = 0.5;
@@ -235,6 +377,8 @@ class _PlayerPageState extends State<PlayerPage> {
   int _autoFallbackStep = 0;
   int? _mpvVideoWidth;
   int? _mpvVideoHeight;
+  double? _mpvVideoFps;
+  bool _isPollingLiveMetrics = false;
 
   // Live state
   late int _liveGroupIndex;
@@ -271,10 +415,12 @@ class _PlayerPageState extends State<PlayerPage> {
   final ValueNotifier<double?> _seekPreviewSecNotifier =
       ValueNotifier<double?>(null);
   final ValueNotifier<int> _telemetryNotifier = ValueNotifier<int>(0);
+  final ValueNotifier<int> _liveMetricsNotifier = ValueNotifier<int>(0);
   final ValueNotifier<double> _volumeNotifier = ValueNotifier<double>(100.0);
   final ValueNotifier<bool> _osdVisibleNotifier = ValueNotifier<bool>(true);
   final ValueNotifier<String> _hudHintNotifier = ValueNotifier<String>('');
   String _lastTelemetrySnapshot = '';
+  String _lastLiveMetricsSnapshot = '';
   String _lastPersistedProgressKey = '';
   int _lastPersistedPosMs = -1;
   int _lastOsdPositionPushMs = 0;
@@ -367,6 +513,375 @@ class _PlayerPageState extends State<PlayerPage> {
       _isTheaterFullscreen ||
       _isMobileFullscreen;
 
+  /// Whether timeline seeking, progress bar, and speed controls apply
+  /// (standard VOD playback as well as live EPG catch-up replay).
+  bool get _supportsTimelineSeek => !widget.isLiveMode || _isLiveCatchupPlaying;
+
+  bool get _isShortDramaCandidate =>
+      !widget.isLiveMode &&
+      (widget.isShortDrama ||
+          _isShortDramaFromMetadata ||
+          _autoDetectedPortraitVideo);
+
+  bool get _isShortDramaMode =>
+      !widget.isLiveMode && (_shortDramaModeOverride ?? _isShortDramaCandidate);
+
+  bool get _hasPrevShortDrama =>
+      _isShortDramaMode && _shortDramaQueueIndex > 0;
+
+  bool get _hasNextShortDrama =>
+      _isShortDramaMode &&
+      _shortDramaQueueIndex + 1 < _shortDramaQueue.length;
+
+  VodItem? get _prevShortDrama =>
+      _hasPrevShortDrama ? _shortDramaQueue[_shortDramaQueueIndex - 1] : null;
+
+  VodItem? get _nextShortDrama =>
+      _hasNextShortDrama ? _shortDramaQueue[_shortDramaQueueIndex + 1] : null;
+
+  void _initShortDramaQueue() {
+    if (widget.isLiveMode || _activeVod == null) return;
+    final active = _activeVod!;
+    if (widget.shortDramaQueue.isEmpty) {
+      _shortDramaQueue = [active];
+      _shortDramaQueueIndex = 0;
+      return;
+    }
+    final deduped = <VodItem>[];
+    final seenKeys = <String>{};
+    var resolvedIndex = -1;
+    final preferredIdx = widget.initialShortDramaQueueIndex
+        .clamp(0, widget.shortDramaQueue.length - 1);
+    for (var i = 0; i < widget.shortDramaQueue.length; i++) {
+      final item = widget.shortDramaQueue[i];
+      if (!seenKeys.add(item.vodKey)) continue;
+      if (item.vodKey == active.vodKey ||
+          (resolvedIndex == -1 && i == preferredIdx)) {
+        resolvedIndex = deduped.length;
+        deduped.add(active);
+      } else {
+        deduped.add(item);
+      }
+    }
+    if (resolvedIndex == -1) {
+      deduped.insert(0, active);
+      resolvedIndex = 0;
+    }
+    _shortDramaQueue = deduped;
+    _shortDramaQueueIndex = resolvedIndex;
+  }
+
+  Future<void> _ensureShortDramaRecommendations({
+    bool forceRefresh = false,
+  }) async {
+    if (widget.isLiveMode || !_isShortDramaMode || _isLoadingShortDramaQueue) {
+      return;
+    }
+    if (!forceRefresh &&
+        _shortDramaQueue.length - 1 - _shortDramaQueueIndex > 2) {
+      return;
+    }
+    if (widget.sourceManager.sites.isEmpty) return;
+
+    if (mounted) {
+      setState(() => _isLoadingShortDramaQueue = true);
+    } else {
+      _isLoadingShortDramaQueue = true;
+    }
+    try {
+      var list = await widget.sourceManager.loadDuanjuRecommends(
+        limit: 24,
+        forceRefresh: forceRefresh,
+        allowNetworkProbe: false,
+      );
+      if (list.isEmpty && mounted) {
+        list = await widget.sourceManager.loadDuanjuRecommends(
+          limit: 24,
+          forceRefresh: forceRefresh,
+          allowNetworkProbe: true,
+        );
+      }
+      if (!mounted) return;
+      final existingKeys = _shortDramaQueue.map((e) => e.vodKey).toSet();
+      final existingTitles = _shortDramaQueue
+          .map((e) => TitleCleaner.normalizeKey(TitleCleaner.cleanTitle(e.title)))
+          .where((k) => k.isNotEmpty)
+          .toSet();
+      final nextQueue = List<VodItem>.from(_shortDramaQueue);
+      for (final item in list) {
+        final normTitle =
+            TitleCleaner.normalizeKey(TitleCleaner.cleanTitle(item.title));
+        if (!existingKeys.add(item.vodKey)) continue;
+        if (normTitle.isNotEmpty && !existingTitles.add(normTitle)) continue;
+        nextQueue.add(item);
+      }
+      setState(() {
+        _shortDramaQueue = nextQueue;
+        _isLoadingShortDramaQueue = false;
+      });
+      _maybePreloadNextShortDramaDetail();
+    } catch (_) {
+      if (mounted) {
+        setState(() => _isLoadingShortDramaQueue = false);
+      }
+    }
+  }
+
+  void _maybePreloadNextShortDramaDetail() {
+    if (widget.isLiveMode ||
+        widget.debugDisableNativePlayer ||
+        !_isShortDramaMode ||
+        !_hasNextShortDrama) {
+      return;
+    }
+    final nextIdx = _shortDramaQueueIndex + 1;
+    final nextVod = _shortDramaQueue[nextIdx];
+    if (nextVod.playSources.isNotEmpty) return;
+    if (!_inFlightShortDramaPrefetchKeys.add(nextVod.vodKey)) return;
+    unawaited(
+      widget.sourceManager
+          .loadDetail(nextVod, expandPanShares: true)
+          .then((loaded) {
+        if (!mounted) return;
+        if (nextIdx < _shortDramaQueue.length &&
+            _shortDramaQueue[nextIdx].vodKey == nextVod.vodKey &&
+            loaded.playSources.isNotEmpty) {
+          _shortDramaQueue[nextIdx] = loaded;
+        }
+      }).catchError((_) {}).whenComplete(() {
+        _inFlightShortDramaPrefetchKeys.remove(nextVod.vodKey);
+      }),
+    );
+  }
+
+  void _cancelNextDramaCountdown() {
+    _nextDramaCountdownTimer?.cancel();
+    _nextDramaCountdownTimer = null;
+    if (_nextDramaCountdownSec != null && mounted) {
+      setState(() => _nextDramaCountdownSec = null);
+    } else {
+      _nextDramaCountdownSec = null;
+    }
+  }
+
+  void _startNextDramaCountdown() {
+    if (!mounted || !_isShortDramaMode || !_hasNextShortDrama) return;
+    _nextDramaCountdownTimer?.cancel();
+    setState(() {
+      _nextDramaCountdownSec = 5;
+      _showPlaybackCompletedOverlay = false;
+    });
+    _nextDramaCountdownTimer = Timer.periodic(
+      const Duration(seconds: 1),
+      (timer) {
+        if (!mounted || !_hasNextShortDrama) {
+          timer.cancel();
+          _nextDramaCountdownTimer = null;
+          return;
+        }
+        final remaining = (_nextDramaCountdownSec ?? 1) - 1;
+        if (remaining <= 0) {
+          timer.cancel();
+          _nextDramaCountdownTimer = null;
+          setState(() => _nextDramaCountdownSec = null);
+          unawaited(_switchToShortDramaAt(_shortDramaQueueIndex + 1));
+        } else {
+          setState(() => _nextDramaCountdownSec = remaining);
+        }
+      },
+    );
+  }
+
+  void _replayCurrentEpisode() {
+    _cancelNextDramaCountdown();
+    setState(() => _showPlaybackCompletedOverlay = false);
+    _resetEpisodeSkipGuards();
+    _pushLivePosition(
+      Duration.zero,
+      forceOsd: true,
+      checkAutoSkip: false,
+    );
+    unawaited(_seekToPosition(Duration.zero));
+    if (_isNativeEdrActive) {
+      unawaited(
+        _nativeEdrChannel.invokeMethod<void>('play').catchError((_) {}),
+      );
+    } else {
+      unawaited(_player?.play());
+    }
+  }
+
+  Future<void> _switchToShortDramaAt(
+    int targetIndex, {
+    bool forceReload = false,
+  }) async {
+    if (!mounted ||
+        widget.isLiveMode ||
+        targetIndex < 0 ||
+        targetIndex >= _shortDramaQueue.length ||
+        (!forceReload && targetIndex == _shortDramaQueueIndex)) {
+      return;
+    }
+    _cancelNextDramaCountdown();
+    _persistWatchProgress(updateUi: false, force: true);
+
+    final prevIdx = _shortDramaQueueIndex;
+    final target = _shortDramaQueue[targetIndex];
+    final seq = ++_shortDramaSwitchSeq;
+    final cleanTitle = TitleCleaner.cleanTitle(target.title);
+    final displayTitle = cleanTitle.isNotEmpty ? cleanTitle : target.title.trim();
+    final storage = widget.sourceManager.storage;
+    final history =
+        storage.isInitialized ? storage.findWatchHistoryForVod(target) : null;
+
+    var initRouteIdx = history?.routeIndex ?? 0;
+    var initEpIdx = history?.episodeIndex ?? 0;
+    var initPosMs = history?.positionMs ?? 0;
+    if (target.playSources.isNotEmpty) {
+      final synced = history != null
+          ? PlayRecordMatcher.resolveSyncedResume(history, target)
+          : null;
+      if (synced != null) {
+        initRouteIdx = synced.routeIndex;
+        initEpIdx = synced.episodeIndex;
+        initPosMs = synced.positionMs;
+      } else {
+        initRouteIdx = initRouteIdx.clamp(0, target.playSources.length - 1);
+        final eps = target.playSources[initRouteIdx].episodes;
+        initEpIdx = eps.isEmpty ? 0 : initEpIdx.clamp(0, eps.length - 1);
+        initPosMs = 0;
+      }
+    }
+
+    final needsDetail = target.playSources.isEmpty;
+    setState(() {
+      _shortDramaQueueIndex = targetIndex;
+      _activeVod = target;
+      _routeIndex = initRouteIdx;
+      _episodeIndex = initEpIdx;
+      _pendingSeekMs = initPosMs;
+      _meta = null;
+      _isShortDramaFromMetadata = true;
+      _autoDetectedPortraitVideo = false;
+      _detectedVideoAspectRatio = null;
+      _showPlaybackCompletedOverlay = false;
+      _errorMessage = '';
+      _needsCloudAuth = false;
+      _isLoadingVodDetail = needsDetail;
+      _isResolving = needsDetail || !widget.debugDisableNativePlayer;
+      _resolvingHint = needsDetail
+          ? '正在加载「$displayTitle」剧集...'
+          : '正在加载视频流...';
+      _resetEpisodeSkipGuards();
+      _resetPlaybackPosition();
+      _duration = widget.debugDisableNativePlayer &&
+              widget.debugInitialDurationMs > 0
+          ? Duration(milliseconds: widget.debugInitialDurationMs)
+          : Duration.zero;
+      _syncVodLocalState();
+    });
+
+    final hintPrefix = targetIndex > prevIdx
+        ? '连刷下一部'
+        : (targetIndex < prevIdx ? '返回上一部' : '正在播放');
+    _showHudHint('$hintPrefix：$displayTitle');
+
+    if (_shortDramaQueue.length - 1 - _shortDramaQueueIndex <= 2) {
+      unawaited(_ensureShortDramaRecommendations());
+    }
+
+    if (!needsDetail) {
+      _maybePreloadNextShortDramaDetail();
+      if (!widget.debugDisableNativePlayer) {
+        unawaited(_loadCurrentMedia());
+      }
+      return;
+    }
+
+    try {
+      final loaded = await widget.sourceManager.loadDetail(
+        target,
+        expandPanShares: true,
+      );
+      if (!mounted || seq != _shortDramaSwitchSeq) return;
+      if (targetIndex < _shortDramaQueue.length &&
+          _shortDramaQueue[targetIndex].vodKey == target.vodKey) {
+        _shortDramaQueue[targetIndex] = loaded;
+      }
+      final synced = history != null && loaded.playSources.isNotEmpty
+          ? PlayRecordMatcher.resolveSyncedResume(history, loaded)
+          : null;
+      var nextRouteIdx = synced?.routeIndex ?? 0;
+      var nextEpIdx = synced?.episodeIndex ?? 0;
+      var nextPosMs = synced?.positionMs ?? 0;
+      if (loaded.playSources.isNotEmpty) {
+        nextRouteIdx = nextRouteIdx.clamp(0, loaded.playSources.length - 1);
+        final eps = loaded.playSources[nextRouteIdx].episodes;
+        nextEpIdx = eps.isEmpty ? 0 : nextEpIdx.clamp(0, eps.length - 1);
+      }
+
+      setState(() {
+        _activeVod = loaded;
+        _routeIndex = nextRouteIdx;
+        _episodeIndex = nextEpIdx;
+        _pendingSeekMs = nextPosMs;
+        _isLoadingVodDetail = false;
+        _syncVodLocalState();
+        if (loaded.playSources.isEmpty) {
+          _isResolving = false;
+          _errorMessage = '「$displayTitle」暂无可播放线路，可点击下方「换源」或「连刷下一部」';
+          _showOsd = true;
+        } else if (widget.debugDisableNativePlayer) {
+          _isResolving = false;
+        }
+      });
+
+      _maybePreloadNextShortDramaDetail();
+      if (loaded.playSources.isNotEmpty && !widget.debugDisableNativePlayer) {
+        unawaited(_loadCurrentMedia());
+      }
+    } catch (_) {
+      if (!mounted || seq != _shortDramaSwitchSeq) return;
+      setState(() {
+        _isLoadingVodDetail = false;
+        _isResolving = false;
+        _errorMessage = '加载「$displayTitle」失败，可点击「重试」或「连刷下一部」';
+        _showOsd = true;
+      });
+    }
+  }
+
+  void _updateVideoAspectOrientation({
+    int? width,
+    int? height,
+    double? aspect,
+    int? rotate,
+    bool notify = true,
+  }) {
+    if (widget.isLiveMode) return;
+    double? effectiveAspect;
+    final rotatedQuarter = rotate != null && (rotate.abs() % 180 == 90);
+    if (width != null && width > 0 && height != null && height > 0) {
+      effectiveAspect = rotatedQuarter ? (height / width) : (width / height);
+    } else if (aspect != null && aspect.isFinite && aspect > 0.1) {
+      effectiveAspect = rotatedQuarter ? (1.0 / aspect) : aspect;
+    }
+    if (effectiveAspect == null) return;
+
+    final wasShortDrama = _isShortDramaMode;
+    final isPortrait = effectiveAspect < 0.85;
+    final prevAspect = _detectedVideoAspectRatio;
+    _detectedVideoAspectRatio = effectiveAspect;
+    if (isPortrait) {
+      _autoDetectedPortraitVideo = true;
+    }
+    final aspectChanged =
+        prevAspect == null || (prevAspect - effectiveAspect).abs() > 0.04;
+    if (notify && mounted && (wasShortDrama != _isShortDramaMode || aspectChanged)) {
+      setState(() {});
+    }
+  }
+
   @override
   void initState() {
     super.initState();
@@ -393,9 +908,25 @@ class _PlayerPageState extends State<PlayerPage> {
     final needsVodDetailLoad = !widget.isLiveMode && widget.vodLoader != null;
     _isLoadingVodDetail = needsVodDetailLoad;
 
+    if (!widget.isLiveMode) {
+      _isShortDramaFromMetadata = widget.isShortDrama ||
+          widget.shortDramaQueue.length > 1 ||
+          (widget.resumeHistory?.isShortDrama ?? false) ||
+          (_activeVod != null && DuanjuEngine.isDuanjuVod(_activeVod!));
+      _initShortDramaQueue();
+    }
+
     if (!widget.isLiveMode && _activeVod != null) {
       _syncVodLocalState();
-      unawaited(_scrapeMetadataForCurrentVod(fromInitState: true));
+      if (!_isShortDramaMode) {
+        unawaited(_scrapeMetadataForCurrentVod(fromInitState: true));
+      } else {
+        if (_shortDramaQueue.length <= 1) {
+          unawaited(_ensureShortDramaRecommendations());
+        } else {
+          _maybePreloadNextShortDramaDetail();
+        }
+      }
     }
 
     if (needsVodDetailLoad) {
@@ -431,6 +962,23 @@ class _PlayerPageState extends State<PlayerPage> {
         _errorMessage = widget.debugInitialErrorMessage;
         _showOsd = true;
       }
+      if ((widget.debugInitialVideoWidth ?? 0) > 0 &&
+          (widget.debugInitialVideoHeight ?? 0) > 0) {
+        _mpvVideoWidth = widget.debugInitialVideoWidth;
+        _mpvVideoHeight = widget.debugInitialVideoHeight;
+        if (!widget.isLiveMode) {
+          _updateVideoAspectOrientation(
+            width: _mpvVideoWidth,
+            height: _mpvVideoHeight,
+            notify: false,
+          );
+        }
+      }
+      if (widget.isLiveMode) {
+        if ((widget.debugInitialVideoFps ?? 0) > 0) {
+          _mpvVideoFps = widget.debugInitialVideoFps;
+        }
+      }
       if (widget.isLiveMode &&
           widget.liveEpgUrl.isNotEmpty &&
           _currentLiveChannel != null) {
@@ -442,8 +990,8 @@ class _PlayerPageState extends State<PlayerPage> {
       _resolvingHint = widget.isLiveMode
           ? '正在连接直播流...'
           : (ep?.panProvider == 'baidu'
-              ? '正在解析百度网盘 (会员原画 / 1080P 免限速)...'
-              : ((ep?.isPanLink ?? false) ? '正在解析 4K 原画直链...' : '正在加载视频流...'));
+              ? '正在解析百度网盘...'
+              : ((ep?.isPanLink ?? false) ? '正在解析网盘视频...' : '正在加载视频流...'));
       if (!widget.isLiveMode) {
         unawaited(_preResolveInitialEpisodeIfReady());
       }
@@ -523,6 +1071,12 @@ class _PlayerPageState extends State<PlayerPage> {
       _progressSaveTimer = Timer.periodic(
         const Duration(seconds: 10),
         (_) => _persistWatchProgress(updateUi: false),
+      );
+    }
+    if (widget.isLiveMode && _liveMetricsTimer == null) {
+      _liveMetricsTimer = Timer.periodic(
+        const Duration(seconds: 2),
+        (_) => unawaited(_pollLiveStreamMetrics()),
       );
     }
   }
@@ -616,10 +1170,18 @@ class _PlayerPageState extends State<PlayerPage> {
 
       setState(() {
         _activeVod = loaded;
+        if (_shortDramaQueueIndex >= 0 &&
+            _shortDramaQueueIndex < _shortDramaQueue.length &&
+            _shortDramaQueue[_shortDramaQueueIndex].vodKey == loaded.vodKey) {
+          _shortDramaQueue[_shortDramaQueueIndex] = loaded;
+        }
         _routeIndex = nextRouteIdx;
         _episodeIndex = nextEpIdx;
         _pendingSeekMs = nextPosMs;
         _isLoadingVodDetail = false;
+        if (DuanjuEngine.isDuanjuVod(loaded)) {
+          _isShortDramaFromMetadata = true;
+        }
         _syncVodLocalState();
         if (loaded.playSources.isEmpty) {
           _isResolving = false;
@@ -630,6 +1192,13 @@ class _PlayerPageState extends State<PlayerPage> {
         }
       });
 
+      if (_isShortDramaMode) {
+        if (_shortDramaQueue.length <= 1) {
+          unawaited(_ensureShortDramaRecommendations());
+        } else {
+          _maybePreloadNextShortDramaDetail();
+        }
+      }
       if (loaded.playSources.isNotEmpty && !widget.debugDisableNativePlayer) {
         if (_routeTransitionSettled) {
           unawaited(_loadCurrentMedia());
@@ -675,7 +1244,7 @@ class _PlayerPageState extends State<PlayerPage> {
         }
       case PlatformMediaCommandType.seekTo:
         final ms = cmd.positionMs;
-        if (ms != null && !widget.isLiveMode) {
+        if (ms != null && _supportsTimelineSeek) {
           final target = Duration(milliseconds: ms);
           _handleManualSeekTo(target);
           _pushLivePosition(target, forceOsd: true, checkAutoSkip: false);
@@ -1100,12 +1669,19 @@ class _PlayerPageState extends State<PlayerPage> {
       if (!isSameTitle) {
         _meta = null;
         _rightTab = PlayerRightTab.episodes;
+        _isShortDramaFromMetadata = DuanjuEngine.isDuanjuVod(newVod);
+        _autoDetectedPortraitVideo = false;
+        _detectedVideoAspectRatio = null;
+      } else if (DuanjuEngine.isDuanjuVod(newVod)) {
+        _isShortDramaFromMetadata = true;
       }
       _syncVodLocalState();
     });
 
     if (!isSameTitle) {
-      unawaited(_scrapeMetadataForCurrentVod());
+      if (!_isShortDramaMode) {
+        unawaited(_scrapeMetadataForCurrentVod());
+      }
       if (_pageScrollController.hasClients) {
         unawaited(
           _pageScrollController.animateTo(
@@ -1271,7 +1847,8 @@ class _PlayerPageState extends State<PlayerPage> {
       return;
     }
     final remainingMs = _duration.inMilliseconds - pos.inMilliseconds;
-    if (remainingMs <= 0 || remainingMs > 90 * 1000) return;
+    final prefetchWindowMs = _isShortDramaMode ? 180 * 1000 : 90 * 1000;
+    if (remainingMs <= 0 || remainingMs > prefetchWindowMs) return;
     final src = _currentSource;
     if (src == null || _episodeIndex + 1 >= src.episodes.length) return;
     final nextEpIdx = _episodeIndex + 1;
@@ -1536,6 +2113,11 @@ class _PlayerPageState extends State<PlayerPage> {
     _subs.add(
       player.stream.duration.listen((dur) {
         if (!mounted || _isNativeEdrActive) return;
+        if (_isLiveCatchupPlaying &&
+            dur.inMilliseconds <= 0 &&
+            _duration.inMilliseconds > 0) {
+          return;
+        }
         if (dur.inMilliseconds > 0) {
           _hasReceivedValidPlayback = true;
           unawaited(_refreshMpvChapters());
@@ -1601,6 +2183,18 @@ class _PlayerPageState extends State<PlayerPage> {
             (vp.pixelformat != null && vp.pixelformat!.isNotEmpty);
         if (vp.w != null && vp.w! > 0) _mpvVideoWidth = vp.w;
         if (vp.h != null && vp.h! > 0) _mpvVideoHeight = vp.h;
+        if (!widget.isLiveMode) {
+          _updateVideoAspectOrientation(
+            width: (vp.dw != null && vp.dw! > 0) ? vp.dw : vp.w,
+            height: (vp.dh != null && vp.dh! > 0) ? vp.dh : vp.h,
+            aspect: vp.aspect,
+            rotate: vp.rotate,
+          );
+        }
+        if (widget.isLiveMode) {
+          _notifyLiveMetricsIfChanged();
+          unawaited(_pollLiveStreamMetrics());
+        }
         _mpvColorMatrix = vp.colormatrix;
         if (DoviP5Shader.isDoviColorMatrix(vp.colormatrix)) {
           _latchedDoviRpuStream = true;
@@ -1791,7 +2385,23 @@ class _PlayerPageState extends State<PlayerPage> {
     if (_prefs.loopMode == PlayerLoopMode.list &&
         _autoNextEpisode &&
         _hasNextEpisode) {
+      if (_isShortDramaMode) {
+        final nextName =
+            _currentSource?.episodes[_episodeIndex + 1].name.trim() ?? '';
+        _showHudHint(
+          nextName.isNotEmpty
+              ? '自动连播 · $nextName'
+              : '自动连播 · 第 ${_episodeIndex + 2} 集',
+        );
+      }
       _playEpisode(_episodeIndex + 1, seekMs: 0);
+      return;
+    }
+    if (_isShortDramaMode &&
+        _prefs.loopMode == PlayerLoopMode.list &&
+        _autoNextEpisode &&
+        _hasNextShortDrama) {
+      _startNextDramaCountdown();
       return;
     }
     setState(() {
@@ -2394,6 +3004,13 @@ class _PlayerPageState extends State<PlayerPage> {
 
   void _enterImmersiveIfMobile() {
     if (!_isMobile) return;
+    if (_isShortDramaMode) {
+      SystemChrome.setPreferredOrientations(const [
+        DeviceOrientation.portraitUp,
+      ]);
+      SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky);
+      return;
+    }
     SystemChrome.setPreferredOrientations(const [
       DeviceOrientation.landscapeLeft,
       DeviceOrientation.landscapeRight,
@@ -2603,8 +3220,10 @@ class _PlayerPageState extends State<PlayerPage> {
     _statsTimer?.cancel();
     _sleepTimer?.cancel();
     _outroCountdownTimer?.cancel();
+    _nextDramaCountdownTimer?.cancel();
     _liveChannelDigitTimer?.cancel();
     _techStatsTimer?.cancel();
+    _liveMetricsTimer?.cancel();
     _nativeEdrTimeoutTimer?.cancel();
     _danmakuToastTimer?.cancel();
     _pageScrollController.removeListener(_onPageScroll);
@@ -2651,6 +3270,7 @@ class _PlayerPageState extends State<PlayerPage> {
     _osdPositionNotifier.dispose();
     _seekPreviewSecNotifier.dispose();
     _telemetryNotifier.dispose();
+    _liveMetricsNotifier.dispose();
     _volumeNotifier.dispose();
     _osdVisibleNotifier.dispose();
     _hudHintNotifier.dispose();
@@ -2759,8 +3379,8 @@ class _PlayerPageState extends State<PlayerPage> {
       _activeExternalSubUrl = '';
       _userChangedSubtitleTrack = false;
       _resolvingHint = ep.panProvider == 'baidu'
-          ? '正在解析百度网盘 (会员原画 / 1080P 免限速)...'
-          : (ep.isPanLink ? '正在解析 4K 原画直链...' : '正在加载视频流...');
+          ? '正在解析百度网盘...'
+          : (ep.isPanLink ? '正在解析网盘视频...' : '正在加载视频流...');
       _qualityLabel = ep.panProvider == 'baidu'
           ? '自动'
           : (ep.isPanLink ? '4K 原画' : '直链');
@@ -2923,11 +3543,9 @@ class _PlayerPageState extends State<PlayerPage> {
         !forceBypassProxy &&
         !(ep?.isPanLink ?? false) &&
         LocalStreamProxy.isPlaylistUrl(variant.url) &&
-        !variant.url.toLowerCase().contains('.mpd') &&
-        (widget.sourceManager.storage.isInitialized
-            ? widget.sourceManager.storage.getAdFilterConfig().enabled
-            : true);
+        !variant.url.toLowerCase().contains('.mpd');
 
+    final displayLabel = PlayerPage.formatQualityLabel(variant.label);
     setState(() {
       _selectedVariantIndex = index;
       _isResolving = true;
@@ -2935,16 +3553,14 @@ class _PlayerPageState extends State<PlayerPage> {
       _bufferedPosition = Duration.zero;
       _bufferingPercent = 0;
       _activeDoviEngine = ActiveDoviEngine.none;
-      _resolvingHint = shouldUseProxy
-          ? (variant.mirrorUrls.length > 1
-              ? '正在启动 16 路多节点极速缓冲 (${variant.label})...'
-              : '正在启动 8 路并发缓冲 (${variant.label})...')
-          : (adFilterEnabled
-              ? '正在启用 VOD M3U8 去广告引擎 (${variant.label})...'
-              : (isAutoFallback
-                  ? '正在自动兼容重连 (${variant.label})...'
-                  : '正在切换至 ${variant.label}...'));
-      _qualityLabel = variant.label;
+      _resolvingHint = isAutoFallback
+          ? '正在自动兼容重连 ($displayLabel)...'
+          : (preservePosition && displayLabel.isNotEmpty
+              ? '正在切换至 $displayLabel...'
+              : (displayLabel.isNotEmpty && displayLabel != '直链'
+                  ? '正在加载 $displayLabel...'
+                  : '正在加载视频流...'));
+      _qualityLabel = displayLabel;
     });
 
     await _releaseActiveProxy();
@@ -2986,8 +3602,9 @@ class _PlayerPageState extends State<PlayerPage> {
 
     setState(() {
       _isResolving = false;
-      _qualityLabel =
-          prepared.qualityLabel.isNotEmpty ? prepared.qualityLabel : '直链';
+      _qualityLabel = prepared.qualityLabel.isNotEmpty
+          ? PlayerPage.formatQualityLabel(prepared.qualityLabel)
+          : '直链';
     });
 
     final initialEngine = DoviP5Shader.selectEngine(
@@ -2999,7 +3616,7 @@ class _PlayerPageState extends State<PlayerPage> {
       await _openInNativeAppleEdr(positionMs: _pendingSeekMs);
       if (!mounted || activeSeq != _loadSeq) return;
       if (preservePosition) {
-        _showHudHint('已切换至 ${variant.label}');
+        _showHudHint('已切换至 $displayLabel');
       }
       _persistWatchProgress();
       _scheduleOsdAutoHide();
@@ -3034,7 +3651,7 @@ class _PlayerPageState extends State<PlayerPage> {
       unawaited(_loadCloudExternalSubtitles(ep, activeSeq));
     }
     if (preservePosition) {
-      _showHudHint('已切换至 ${variant.label}');
+      _showHudHint('已切换至 $displayLabel');
     }
     _persistWatchProgress();
     _scheduleOsdAutoHide();
@@ -3144,11 +3761,17 @@ class _PlayerPageState extends State<PlayerPage> {
 
     final lineIdx = _liveLineIndex.clamp(0, ch.urls.length - 1);
     final url = ch.urls[lineIdx];
+    final hadCustomSpeed = (_speed - 1.0).abs() > 0.01;
+    _resetLiveStreamMetrics();
+    _resetPlaybackPosition();
     setState(() {
       _isResolving = true;
       _errorMessage = '';
       _isLiveCatchupPlaying = false;
       _liveCatchupProgramTitle = '';
+      _duration = Duration.zero;
+      _bufferedPosition = Duration.zero;
+      if (hadCustomSpeed) _speed = 1.0;
       _resolvingHint = '正在连接 ${ch.name}（线路 ${lineIdx + 1}）...';
       _qualityLabel = '直播 · 线路${lineIdx + 1}';
       _liveEpgSchedule = null;
@@ -3178,8 +3801,12 @@ class _PlayerPageState extends State<PlayerPage> {
           httpHeaders: ch.headers.isNotEmpty ? ch.headers : null,
         ),
       );
+      if (hadCustomSpeed) {
+        await _player?.setRate(1.0);
+      }
       if (!mounted || seq != _loadSeq) return;
       setState(() => _isResolving = false);
+      unawaited(_pollLiveStreamMetrics());
       _scheduleOsdAutoHide();
     } catch (e) {
       if (!mounted || seq != _loadSeq) return;
@@ -3208,13 +3835,21 @@ class _PlayerPageState extends State<PlayerPage> {
       return;
     }
     final seq = ++_loadSeq;
+    final expectedDuration = prog.endTs > prog.startTs
+        ? Duration(seconds: prog.endTs - prog.startTs)
+        : Duration.zero;
+    _resetLiveStreamMetrics();
+    _resetPlaybackPosition();
     setState(() {
       _isResolving = !widget.debugDisableNativePlayer;
       _errorMessage = '';
       _isLiveCatchupPlaying = true;
       _liveCatchupProgramTitle = prog.title;
+      _duration = expectedDuration;
+      _bufferedPosition = Duration.zero;
       _resolvingHint = '正在加载回看：${prog.title}...';
       _qualityLabel = '回看 · ${prog.startTimeShort}';
+      _showOsd = true;
     });
     _showHudHint('回看：${prog.title}');
     if (widget.debugDisableNativePlayer) return;
@@ -3228,8 +3863,12 @@ class _PlayerPageState extends State<PlayerPage> {
           httpHeaders: channel.headers.isNotEmpty ? channel.headers : null,
         ),
       );
+      if ((_speed - 1.0).abs() > 0.01) {
+        await _player?.setRate(_speed);
+      }
       if (!mounted || seq != _loadSeq) return;
       setState(() => _isResolving = false);
+      unawaited(_pollLiveStreamMetrics());
       _scheduleOsdAutoHide();
     } catch (e) {
       if (!mounted || seq != _loadSeq) return;
@@ -3370,6 +4009,7 @@ class _PlayerPageState extends State<PlayerPage> {
   void _playEpisode(int index, {int seekMs = 0}) {
     final src = _currentSource;
     if (src == null || index < 0 || index >= src.episodes.length) return;
+    _cancelNextDramaCountdown();
     _persistWatchProgress(updateUi: false, force: true);
     setState(() {
       _episodeIndex = index;
@@ -3483,6 +4123,7 @@ class _PlayerPageState extends State<PlayerPage> {
               panProvider: ep.panProvider,
               routeName: src?.name ?? '',
               episodeProgress: epMap,
+              isShortDrama: _isShortDramaMode,
             ),
           )
           .then((_) => widget.sourceManager.notifyWatchHistoryChanged())
@@ -3845,7 +4486,7 @@ class _PlayerPageState extends State<PlayerPage> {
   }
 
   void _seekRelative(int deltaSeconds) {
-    if (widget.isLiveMode || _duration.inMilliseconds <= 0) return;
+    if (!_supportsTimelineSeek || _duration.inMilliseconds <= 0) return;
     final nextMs = (_position.inMilliseconds + deltaSeconds * 1000)
         .clamp(0, _duration.inMilliseconds);
     final target = Duration(milliseconds: nextMs);
@@ -3868,7 +4509,7 @@ class _PlayerPageState extends State<PlayerPage> {
   }
 
   void _adjustPlaybackSpeed(double delta) {
-    if (widget.isLiveMode) return;
+    if (!_supportsTimelineSeek) return;
     final next = ((_speed + delta) * 100).round() / 100.0;
     final clamped = next.clamp(0.25, 3.0);
     unawaited(_setPlaybackRate(clamped));
@@ -3877,14 +4518,14 @@ class _PlayerPageState extends State<PlayerPage> {
   }
 
   void _resetPlaybackSpeed() {
-    if (widget.isLiveMode) return;
+    if (!_supportsTimelineSeek) return;
     unawaited(_setPlaybackRate(1.0));
     _showHudHint('倍速 1.0x');
     _wakeOsd();
   }
 
   Future<void> _stepFrame({required bool forward}) async {
-    if (widget.isLiveMode) return;
+    if (!_supportsTimelineSeek) return;
     if (_isNativeEdrActive) {
       _seekRelative(forward ? 1 : -1);
       return;
@@ -3900,7 +4541,7 @@ class _PlayerPageState extends State<PlayerPage> {
   }
 
   void _seekToPercent(int percent) {
-    if (widget.isLiveMode || _duration.inMilliseconds <= 0) return;
+    if (!_supportsTimelineSeek || _duration.inMilliseconds <= 0) return;
     final clampedPct = percent.clamp(0, 95);
     final targetMs = (_duration.inMilliseconds * clampedPct / 100.0).round();
     final target = Duration(milliseconds: targetMs);
@@ -3945,8 +4586,76 @@ class _PlayerPageState extends State<PlayerPage> {
       platform,
       proxySpeedBps: _proxySpeedBps,
     );
+    if (mounted) {
+      if (stats.hasResolution) {
+        _mpvVideoWidth = stats.width;
+        _mpvVideoHeight = stats.height;
+      }
+      if (stats.fps > 0) {
+        _mpvVideoFps = stats.fps;
+      }
+      if (widget.isLiveMode) {
+        _notifyLiveMetricsIfChanged();
+      }
+    }
     if (mounted && _showStatsOverlay) {
       setState(() => _techStats = stats);
+    }
+  }
+
+  void _resetLiveStreamMetrics() {
+    _mpvVideoWidth = null;
+    _mpvVideoHeight = null;
+    _mpvVideoFps = null;
+    _notifyLiveMetricsIfChanged();
+  }
+
+  void _notifyLiveMetricsIfChanged() {
+    final snap =
+        '${_mpvVideoWidth ?? 0}x${_mpvVideoHeight ?? 0}@${_mpvVideoFps?.toStringAsFixed(2) ?? ''}';
+    if (snap != _lastLiveMetricsSnapshot) {
+      _lastLiveMetricsSnapshot = snap;
+      _liveMetricsNotifier.value++;
+    }
+  }
+
+  Future<void> _pollLiveStreamMetrics() async {
+    if (!mounted ||
+        !widget.isLiveMode ||
+        widget.debugDisableNativePlayer ||
+        _isResolving ||
+        _errorMessage.isNotEmpty ||
+        _isPollingLiveMetrics) {
+      return;
+    }
+    if (!_isPlaying &&
+        (_mpvVideoWidth ?? 0) > 0 &&
+        (_mpvVideoHeight ?? 0) > 0 &&
+        (_mpvVideoFps ?? 0) > 0) {
+      return;
+    }
+    final platform = _player?.platform;
+    if (platform is! NativePlayer) return;
+    _isPollingLiveMetrics = true;
+    final seq = _loadSeq;
+    try {
+      final needDims =
+          (_mpvVideoWidth ?? 0) <= 0 || (_mpvVideoHeight ?? 0) <= 0;
+      final metrics = await collectLiveStreamMetrics(
+        platform,
+        includeDimensions: needDims,
+      );
+      if (!mounted || seq != _loadSeq) return;
+      if (metrics.width > 0 && metrics.height > 0) {
+        _mpvVideoWidth = metrics.width;
+        _mpvVideoHeight = metrics.height;
+      }
+      if (metrics.fps > 0) {
+        _mpvVideoFps = metrics.fps;
+      }
+      _notifyLiveMetricsIfChanged();
+    } finally {
+      _isPollingLiveMetrics = false;
     }
   }
 
@@ -4329,6 +5038,50 @@ class _PlayerPageState extends State<PlayerPage> {
       _seekRelative(10);
       return KeyEventResult.handled;
     }
+    if (_isShortDramaMode) {
+      final isShift = HardwareKeyboard.instance.isShiftPressed;
+      if (isDown &&
+          (key == LogicalKeyboardKey.arrowUp ||
+              key == LogicalKeyboardKey.pageUp)) {
+        if (isShift) {
+          if (_hasPrevShortDrama) {
+            unawaited(_switchToShortDramaAt(_shortDramaQueueIndex - 1));
+          } else {
+            _showHudHint('已经是第一部短剧');
+          }
+        } else if (_hasPrevEpisode) {
+          _playEpisode(_episodeIndex - 1, seekMs: 0);
+        } else if (_hasPrevShortDrama) {
+          unawaited(_switchToShortDramaAt(_shortDramaQueueIndex - 1));
+        } else {
+          _showHudHint('已经是第 1 集');
+        }
+        return KeyEventResult.handled;
+      }
+      if (isDown &&
+          (key == LogicalKeyboardKey.arrowDown ||
+              key == LogicalKeyboardKey.pageDown)) {
+        if (isShift) {
+          if (_hasNextShortDrama) {
+            unawaited(_switchToShortDramaAt(_shortDramaQueueIndex + 1));
+          } else {
+            _showHudHint('暂无更多推荐短剧');
+          }
+        } else if (_hasNextEpisode) {
+          _playEpisode(_episodeIndex + 1, seekMs: 0);
+        } else if (_hasNextShortDrama) {
+          unawaited(_switchToShortDramaAt(_shortDramaQueueIndex + 1));
+        } else {
+          _showHudHint('已经是最后一集');
+        }
+        return KeyEventResult.handled;
+      }
+      if (isDown && key == LogicalKeyboardKey.keyH) {
+        setState(() => _isShortDramaCleanMode = !_isShortDramaCleanMode);
+        _showHudHint(_isShortDramaCleanMode ? '已进入清屏模式' : '已退出清屏模式');
+        return KeyEventResult.handled;
+      }
+    }
     final canControlVolumeWithArrows =
         _isImmersive || (_isDesktop && primaryFocus == _keyboardFocusNode);
     if (key == LogicalKeyboardKey.arrowUp && canControlVolumeWithArrows) {
@@ -4430,21 +5183,37 @@ class _PlayerPageState extends State<PlayerPage> {
     }
     if ((key == LogicalKeyboardKey.keyP ||
             key == LogicalKeyboardKey.bracketLeft) &&
-        !widget.isLiveMode &&
-        _hasPrevEpisode) {
-      _playEpisode(_episodeIndex - 1);
-      return KeyEventResult.handled;
+        !widget.isLiveMode) {
+      if (_isShortDramaMode && isShiftPressed) {
+        if (_hasPrevShortDrama) {
+          unawaited(_switchToShortDramaAt(_shortDramaQueueIndex - 1));
+        }
+        return KeyEventResult.handled;
+      }
+      if (_hasPrevEpisode) {
+        _playEpisode(_episodeIndex - 1);
+        return KeyEventResult.handled;
+      }
     }
     if ((key == LogicalKeyboardKey.keyN ||
             key == LogicalKeyboardKey.bracketRight) &&
-        !widget.isLiveMode &&
-        _hasNextEpisode) {
-      _playEpisode(_episodeIndex + 1);
-      return KeyEventResult.handled;
+        !widget.isLiveMode) {
+      if (_isShortDramaMode && isShiftPressed) {
+        if (_hasNextShortDrama) {
+          unawaited(_switchToShortDramaAt(_shortDramaQueueIndex + 1));
+        }
+        return KeyEventResult.handled;
+      }
+      if (_hasNextEpisode) {
+        _playEpisode(_episodeIndex + 1);
+        return KeyEventResult.handled;
+      }
     }
     if (key == LogicalKeyboardKey.escape ||
         key == LogicalKeyboardKey.browserBack) {
-      if (!widget.isLiveMode && _isImmersive) {
+      if (_isShortDramaMode && _isShortDramaCleanMode) {
+        setState(() => _isShortDramaCleanMode = false);
+      } else if (!widget.isLiveMode && _isImmersive) {
         _exitImmersiveMode();
       } else if (_isDesktop && _isDesktopFullscreen) {
         _toggleDesktopFullscreen();
@@ -5158,123 +5927,27 @@ class _PlayerPageState extends State<PlayerPage> {
     showModalBottomSheet<void>(
       context: context,
       backgroundColor: p.surface,
-      builder: (ctx) {
-        final sp = ctx.kineo;
-        return SafeArea(
-          child: Padding(
-            padding: const EdgeInsets.fromLTRB(20, 16, 20, 20),
-            child: SingleChildScrollView(
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    '清晰度与线路切换',
-                    style: TextStyle(
-                      color: sp.textPrimary,
-                      fontSize: 17,
-                      fontWeight: FontWeight.w700,
-                    ),
-                  ),
-                  if (_variants.length > 1) ...[
-                    const SizedBox(height: 14),
-                    Text(
-                      '清晰度（支持 8 路原画 / CDN 流畅秒切）',
-                      style: TextStyle(
-                        color: sp.textSecondary,
-                        fontSize: 12.5,
-                        fontWeight: FontWeight.w600,
-                      ),
-                    ),
-                    const SizedBox(height: 10),
-                    Wrap(
-                      spacing: 8,
-                      runSpacing: 8,
-                      children: [
-                        for (var i = 0; i < _variants.length; i++)
-                          ChoiceChip(
-                            label: Text(
-                              _variants[i].useLocalProxy
-                                  ? '${_variants[i].label} · ${LocalStreamProxy.isPlaylistUrl(_variants[i].url) ? '免限速代理' : '8路加速'}'
-                                  : _variants[i].label,
-                            ),
-                            selected: i == _selectedVariantIndex,
-                            selectedColor: sp.red,
-                            backgroundColor: sp.surfaceElevated,
-                            labelStyle: TextStyle(
-                              color: i == _selectedVariantIndex
-                                  ? Colors.white
-                                  : sp.textPrimary,
-                              fontSize: 12.5,
-                              fontWeight: i == _selectedVariantIndex
-                                  ? FontWeight.w700
-                                  : FontWeight.w500,
-                            ),
-                            onSelected: (_) {
-                              Navigator.of(ctx).pop();
-                              if (!mounted || i == _selectedVariantIndex) return;
-                              unawaited(
-                                _openVariantAt(i, preservePosition: true),
-                              );
-                            },
-                          ),
-                      ],
-                    ),
-                  ],
-                  if (routes.length > 1) ...[
-                    const SizedBox(height: 18),
-                    Text(
-                      '播放线路',
-                      style: TextStyle(
-                        color: sp.textSecondary,
-                        fontSize: 12.5,
-                        fontWeight: FontWeight.w600,
-                      ),
-                    ),
-                    const SizedBox(height: 10),
-                    Wrap(
-                      spacing: 8,
-                      runSpacing: 8,
-                      children: [
-                        for (var i = 0; i < routes.length; i++)
-                          ChoiceChip(
-                            label: Text(routes[i].name),
-                            selected: i == _routeIndex,
-                            selectedColor: sp.red,
-                            backgroundColor: sp.surfaceElevated,
-                            labelStyle: TextStyle(
-                              color: i == _routeIndex
-                                  ? Colors.white
-                                  : sp.textPrimary,
-                              fontSize: 12.5,
-                            ),
-                            onSelected: (_) {
-                              Navigator.of(ctx).pop();
-                              if (!mounted) return;
-                              _switchVodRoute(i);
-                            },
-                          ),
-                      ],
-                    ),
-                  ],
-                ],
-              ),
-            ),
-          ),
-        );
-      },
+      builder: (ctx) => PlayerQualityRouteSheet(
+        variants: _variants,
+        selectedVariantIndex: _selectedVariantIndex,
+        routes: routes,
+        selectedRouteIndex: _routeIndex,
+        onSelectVariant: (i) {
+          Navigator.of(ctx).pop();
+          if (!mounted || i == _selectedVariantIndex) return;
+          unawaited(_openVariantAt(i, preservePosition: true));
+        },
+        onSelectRoute: (i) {
+          Navigator.of(ctx).pop();
+          if (!mounted) return;
+          _switchVodRoute(i);
+        },
+      ),
     );
   }
 
-  static String _formatSpeed(double bytesPerSecond) {
-    if (bytesPerSecond >= 1024 * 1024) {
-      return '${(bytesPerSecond / (1024 * 1024)).toStringAsFixed(1)} MB/s';
-    }
-    if (bytesPerSecond >= 1024) {
-      return '${(bytesPerSecond / 1024).toStringAsFixed(0)} KB/s';
-    }
-    return '';
-  }
+  static String _formatSpeed(double bytesPerSecond) =>
+      PlayerPage.formatSpeed(bytesPerSecond);
 
   String get _bufferingStatusLabel {
     final parts = <String>[];
@@ -5290,27 +5963,16 @@ class _PlayerPageState extends State<PlayerPage> {
     return parts.join(' · ');
   }
 
-  String get _topTelemetryLabel {
-    final speed = _formatSpeed(_proxySpeedBps);
-    if (_isResolving) return '解析中';
-    if (_isBuffering) {
-      if (speed.isNotEmpty) return '缓冲中 · $speed';
-      if (_bufferingPercent > 0 && _bufferingPercent < 99.5) {
-        return '缓冲中 ${_bufferingPercent.round()}%';
-      }
-      return '缓冲中...';
-    }
-    if (_isProxyAccelerated && speed.isNotEmpty) {
-      return '8路加速 · $speed';
-    }
-    if (!widget.isLiveMode && _duration.inMilliseconds > 0) {
-      final aheadSec = (_bufferedPosition - _position).inSeconds;
-      if (aheadSec >= 3) {
-        return '已缓冲 +${aheadSec}s';
-      }
-    }
-    return '';
-  }
+  String get _topTelemetryLabel => PlayerPage.formatTopTelemetryLabel(
+        isResolving: _isResolving,
+        isBuffering: _isBuffering,
+        bufferingPercent: _bufferingPercent,
+        speedBps: _proxySpeedBps,
+        isLiveMode: !_supportsTimelineSeek,
+        duration: _duration,
+        position: _position,
+        bufferedPosition: _bufferedPosition,
+      );
 
   void _cycleAspectRatio() {
     final idx = _aspectOptions.indexWhere((e) => e.id == _aspectMode);
@@ -5421,10 +6083,55 @@ class _PlayerPageState extends State<PlayerPage> {
       builder: (ctx) {
         final sp = ctx.kineo;
         var drawerTab = 0; // 0 = 切台与换线, 1 = 节目单 (EPG)
+        String? selectedEpgDate;
         return StatefulBuilder(
           builder: (sheetCtx, sheetSetState) {
             final schedule = _liveEpgSchedule;
-            final nowSec = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+            final nowDt = DateTime.now();
+            final nowSec = nowDt.millisecondsSinceEpoch ~/ 1000;
+            String ymdOf(DateTime dt) =>
+                '${dt.year.toString().padLeft(4, '0')}-'
+                '${dt.month.toString().padLeft(2, '0')}-'
+                '${dt.day.toString().padLeft(2, '0')}';
+            final todayYmd = ymdOf(nowDt);
+            final yesterdayYmd = ymdOf(nowDt.subtract(const Duration(days: 1)));
+            final tomorrowYmd = ymdOf(nowDt.add(const Duration(days: 1)));
+
+            final allPrograms = schedule?.programs ?? const <EpgProgram>[];
+            final epgDates = <String>[];
+            for (final prog in allPrograms) {
+              final d = prog.dateYmd;
+              if (d.isNotEmpty && !epgDates.contains(d)) {
+                epgDates.add(d);
+              }
+            }
+            String? activeEpgDate;
+            if (epgDates.length > 1) {
+              if (selectedEpgDate != null &&
+                  epgDates.contains(selectedEpgDate)) {
+                activeEpgDate = selectedEpgDate;
+              } else {
+                final curDate = schedule?.currentProgram?.dateYmd ?? '';
+                if (curDate.isNotEmpty && epgDates.contains(curDate)) {
+                  activeEpgDate = curDate;
+                } else if (epgDates.contains(todayYmd)) {
+                  activeEpgDate = todayYmd;
+                } else {
+                  activeEpgDate = epgDates.last;
+                }
+              }
+            }
+            final visiblePrograms = activeEpgDate == null
+                ? allPrograms
+                : allPrograms
+                    .where((p) => p.dateYmd == activeEpgDate)
+                    .toList();
+            String formatDateChip(String ymd) {
+              if (ymd == todayYmd) return '今天';
+              if (ymd == yesterdayYmd) return '昨天';
+              if (ymd == tomorrowYmd) return '明天';
+              return ymd.length >= 10 ? ymd.substring(5) : ymd;
+            }
             return DraggableScrollableSheet(
               expand: false,
               initialChildSize: 0.65,
@@ -5610,8 +6317,44 @@ class _PlayerPageState extends State<PlayerPage> {
                       ),
                     ] else ...[
                       const SizedBox(height: 12),
+                      if (epgDates.length > 1) ...[
+                        SizedBox(
+                          height: 34,
+                          child: ListView.separated(
+                            scrollDirection: Axis.horizontal,
+                            itemCount: epgDates.length,
+                            separatorBuilder: (_, _) =>
+                                const SizedBox(width: 6),
+                            itemBuilder: (_, dIdx) {
+                              final d = epgDates[dIdx];
+                              final selected = d == activeEpgDate;
+                              return ChoiceChip(
+                                key: ValueKey('epg_date_chip_$d'),
+                                visualDensity: VisualDensity.compact,
+                                label: Text(formatDateChip(d)),
+                                selected: selected,
+                                selectedColor: sp.red,
+                                backgroundColor: sp.surfaceElevated,
+                                labelStyle: TextStyle(
+                                  color: selected
+                                      ? Colors.white
+                                      : sp.textPrimary,
+                                  fontSize: 11.5,
+                                  fontWeight: selected
+                                      ? FontWeight.w700
+                                      : FontWeight.w500,
+                                ),
+                                onSelected: (_) => sheetSetState(
+                                  () => selectedEpgDate = d,
+                                ),
+                              );
+                            },
+                          ),
+                        ),
+                        const SizedBox(height: 10),
+                      ],
                       Expanded(
-                        child: (schedule == null || schedule.programs.isEmpty)
+                        child: (schedule == null || visiblePrograms.isEmpty)
                             ? Center(
                                 child: Text(
                                   '当前频道暂无 EPG 节目单数据\n可在直播页或「设置」配置 XMLTV / .xml.gz EPG 地址',
@@ -5626,16 +6369,19 @@ class _PlayerPageState extends State<PlayerPage> {
                             : ListView.separated(
                                 controller: scrollCtrl,
                                 addAutomaticKeepAlives: false,
-                                itemCount: schedule.programs.length,
+                                itemCount: visiblePrograms.length,
                                 separatorBuilder: (_, _) =>
                                     const SizedBox(height: 6),
                                 itemBuilder: (_, idx) {
-                                  final prog = schedule.programs[idx];
-                                  final isNow = idx == schedule.nowIndex ||
+                                  final prog = visiblePrograms[idx];
+                                  final isNow = identical(
+                                          prog, schedule.currentProgram) ||
                                       prog.isPlayingAt(nowSec);
                                   final canReplay = !isNow &&
                                       currentChannel != null &&
-                                      currentChannel.supportsCatchup &&
+                                      currentChannel.supportsCatchupForLine(
+                                        _liveLineIndex,
+                                      ) &&
                                       prog.startTs > 0 &&
                                       prog.endTs > prog.startTs &&
                                       prog.endTs <= nowSec &&
@@ -5643,6 +6389,7 @@ class _PlayerPageState extends State<PlayerPage> {
                                         DateTime.fromMillisecondsSinceEpoch(
                                           prog.startTs * 1000,
                                         ),
+                                        lineIndex: _liveLineIndex,
                                       );
                                   final itemBox = Container(
                                     padding: const EdgeInsets.symmetric(
@@ -5895,6 +6642,252 @@ class _PlayerPageState extends State<PlayerPage> {
             final outroTrigger =
                 _skipConfig.outroTriggerMs(_duration.inMilliseconds);
 
+            // Deduplicate controls that are already exposed outside the More
+            // sheet in the active layout/mode, and hide unsupported platform
+            // actions so the sheet stays focused and uncluttered.
+            final isStandardPlayer = !_isShortDramaMode;
+            final hasTopBarQuickActions =
+                isStandardPlayer && (!_lastStageCompact || _isImmersive);
+            final hasEmbeddedWideUtilityBar = isStandardPlayer &&
+                !widget.isLiveMode &&
+                !_isImmersive &&
+                _lastEmbeddedIsWide;
+            final hasOutsideScreenshotAndCast =
+                hasTopBarQuickActions || hasEmbeddedWideUtilityBar;
+            final hasOutsideDownload = hasEmbeddedWideUtilityBar;
+            final hasOutsidePip =
+                hasTopBarQuickActions && (_isMobile || _isApple);
+            final hasOutsideDesktopWindowControls = _isDesktop &&
+                (hasEmbeddedWideUtilityBar ||
+                    (isStandardPlayer && _isImmersive));
+            final hasOutsideScreenLock =
+                isStandardPlayer && (_isImmersive || _isLocked);
+            final hasOutsideAspectRatio =
+                isStandardPlayer && widget.isLiveMode;
+
+            final playbackControlRows = <Widget>[
+              _MoreSwitchRow(
+                switchKey: const ValueKey('more_sheet_short_drama_switch'),
+                icon: Icons.stay_current_portrait_rounded,
+                iconColor: _isShortDramaMode ? sp.red : sp.textSecondary,
+                title: '竖屏短剧播放样式',
+                value: _isShortDramaMode,
+                palette: sp,
+                onChanged: (val) {
+                  _setShortDramaMode(val);
+                  sheetSetState(() {});
+                },
+              ),
+              if (totalEpisodes > 1)
+                _MoreSwitchRow(
+                  switchKey: const ValueKey('more_sheet_auto_next_switch'),
+                  icon: Icons.playlist_play_rounded,
+                  title: '自动连播',
+                  value: _autoNextEpisode,
+                  palette: sp,
+                  onChanged: (val) {
+                    _updatePlayerPreferences(
+                      _prefs.copyWith(autoNextEpisode: val),
+                    );
+                    sheetSetState(() {});
+                    _showHudHint(val ? '已开启自动连播' : '已关闭自动连播');
+                  },
+                ),
+              _MoreActionRow(
+                key: const ValueKey('more_sheet_sleep_loop_btn'),
+                icon: Icons.timer_outlined,
+                title: '定时关闭 · 循环 · AB 复读',
+                trailingLabel: _sleepTimerMode != SleepTimerMode.off
+                    ? _sleepTimerMode.label
+                    : _prefs.loopMode.label,
+                palette: sp,
+                onTap: () {
+                  Navigator.of(ctx).pop();
+                  _showSleepTimerLoopSheet();
+                },
+              ),
+            ];
+
+            final avRows = <Widget>[
+              _MoreActionRow(
+                key: const ValueKey('more_sheet_tracks_btn'),
+                icon: Icons.audiotrack_rounded,
+                title: '音轨与字幕',
+                palette: sp,
+                onTap: () {
+                  Navigator.of(ctx).pop();
+                  _showTracksDialog();
+                },
+              ),
+              _MoreActionRow(
+                key: const ValueKey('more_sheet_video_adjust_btn'),
+                icon: Icons.tune_rounded,
+                title: '画面与色彩调节',
+                trailingLabel: _prefs.videoRotation != 0
+                    ? '${_prefs.videoRotation}°'
+                    : (_prefs.videoColor.isDefault ? null : '已调节'),
+                palette: sp,
+                onTap: () {
+                  Navigator.of(ctx).pop();
+                  _showVideoAdjustSheet();
+                },
+              ),
+              if (!widget.isLiveMode)
+                _MoreActionRow(
+                  key: const ValueKey('more_sheet_dovi_btn'),
+                  icon: Icons.hdr_on_rounded,
+                  iconColor: _activeDoviEngine != ActiveDoviEngine.none
+                      ? sp.red
+                      : sp.textSecondary,
+                  title: '杜比视界色彩引擎',
+                  trailingLabel: _doviPillLabel,
+                  palette: sp,
+                  onTap: () {
+                    _cycleDoviMode();
+                    sheetSetState(() {});
+                  },
+                ),
+            ];
+
+            final toolRows = <Widget>[
+              if (_chapters.isNotEmpty)
+                _MoreActionRow(
+                  key: const ValueKey('more_sheet_chapters_btn'),
+                  icon: Icons.bookmarks_outlined,
+                  title: '章节跳转',
+                  trailingLabel: '${_chapters.length} 章',
+                  palette: sp,
+                  onTap: () {
+                    Navigator.of(ctx).pop();
+                    _showChaptersSheet();
+                  },
+                ),
+              if (!hasOutsideScreenshotAndCast)
+                _MoreActionRow(
+                  key: const ValueKey('more_sheet_screenshot_btn'),
+                  icon: Icons.camera_alt_outlined,
+                  title: '截取当前画面',
+                  palette: sp,
+                  onTap: () {
+                    Navigator.of(ctx).pop();
+                    unawaited(_captureScreenshot());
+                  },
+                ),
+              _MoreActionRow(
+                key: const ValueKey('more_sheet_gif_btn'),
+                icon: Icons.gif_box_outlined,
+                title: '连拍截取 / GIF 动图',
+                palette: sp,
+                onTap: () {
+                  Navigator.of(ctx).pop();
+                  unawaited(_captureGifBurst());
+                },
+              ),
+              if (!hasOutsideScreenshotAndCast)
+                _MoreActionRow(
+                  key: const ValueKey('more_sheet_cast_btn'),
+                  icon: Icons.cast_rounded,
+                  iconColor: _isCasting ? sp.red : sp.textSecondary,
+                  title: '投屏播放 (DLNA / AirPlay)',
+                  trailingLabel: _activeCastDevice?.friendlyName,
+                  palette: sp,
+                  onTap: () {
+                    Navigator.of(ctx).pop();
+                    _showCastSheet();
+                  },
+                ),
+              if (!widget.isLiveMode && !hasOutsideDownload)
+                _MoreActionRow(
+                  key: const ValueKey('more_sheet_download_btn'),
+                  icon: Icons.download_rounded,
+                  title: '离线缓存下载',
+                  palette: sp,
+                  onTap: () {
+                    Navigator.of(ctx).pop();
+                    _showOfflineDownloadSheet();
+                  },
+                ),
+              if ((_isMobile || _isApple) && !hasOutsidePip)
+                _MoreActionRow(
+                  key: const ValueKey('more_sheet_pip_btn'),
+                  icon: Icons.picture_in_picture_alt_rounded,
+                  title: '画中画模式 (PiP)',
+                  palette: sp,
+                  onTap: () {
+                    Navigator.of(ctx).pop();
+                    unawaited(_enterSystemPip());
+                  },
+                ),
+              if (_isMobile)
+                _MoreActionRow(
+                  key: const ValueKey('more_sheet_bg_audio_btn'),
+                  icon: Icons.headphones_rounded,
+                  iconColor:
+                      _isBackgroundAudioMode ? sp.red : sp.textSecondary,
+                  title: '后台音频播放',
+                  trailingLabel: _isBackgroundAudioMode ? '已开启' : '关闭',
+                  palette: sp,
+                  onTap: () {
+                    unawaited(_toggleBackgroundAudioMode());
+                    sheetSetState(() {});
+                  },
+                ),
+              if (_isDesktop && !hasOutsideDesktopWindowControls) ...[
+                _MoreActionRow(
+                  key: const ValueKey('more_sheet_always_on_top_btn'),
+                  icon: Icons.push_pin_outlined,
+                  iconColor: _isAlwaysOnTop ? sp.red : sp.textSecondary,
+                  title: '窗口置顶 (T)',
+                  trailingLabel: _isAlwaysOnTop ? '已置顶' : '关闭',
+                  palette: sp,
+                  onTap: () {
+                    unawaited(_toggleAlwaysOnTop());
+                    sheetSetState(() {});
+                  },
+                ),
+                _MoreActionRow(
+                  key: const ValueKey('more_sheet_mini_window_btn'),
+                  icon: Icons.picture_in_picture_rounded,
+                  iconColor: _isDesktopMiniWindow ? sp.red : sp.textSecondary,
+                  title: '迷你悬浮小窗',
+                  trailingLabel: _isDesktopMiniWindow ? '小窗中' : '关闭',
+                  palette: sp,
+                  onTap: () {
+                    Navigator.of(ctx).pop();
+                    unawaited(_toggleDesktopMiniWindow());
+                  },
+                ),
+              ],
+              if (isStandardPlayer && _isMobile && !hasOutsideScreenLock)
+                _MoreActionRow(
+                  key: const ValueKey('more_sheet_lock_btn'),
+                  icon: _isLocked
+                      ? Icons.lock_rounded
+                      : Icons.lock_open_rounded,
+                  title: '锁定屏幕手势',
+                  palette: sp,
+                  onTap: () {
+                    Navigator.of(ctx).pop();
+                    _toggleScreenLock();
+                  },
+                ),
+              _MoreActionRow(
+                key: const ValueKey('more_sheet_stats_btn'),
+                icon: Icons.analytics_outlined,
+                iconColor: _showStatsOverlay ? sp.red : sp.textSecondary,
+                title: '统计信息 (Stats for Nerds)',
+                trailingLabel: _showStatsOverlay ? '开启' : '关闭',
+                palette: sp,
+                onTap: () {
+                  Navigator.of(ctx).pop();
+                  _toggleStatsOverlay();
+                },
+              ),
+            ];
+
+            final hasLeadingSections =
+                !widget.isLiveMode || !hasOutsideAspectRatio;
+
             return SafeArea(
               child: ConstrainedBox(
                 constraints: BoxConstraints(
@@ -5936,64 +6929,11 @@ class _PlayerPageState extends State<PlayerPage> {
                         const SizedBox(height: 10),
                         _MoreSectionLabel(title: '播放设置', palette: sp),
                         const SizedBox(height: 8),
-                        if (totalEpisodes > 1) ...[
-                          Container(
-                            decoration: BoxDecoration(
-                              color: sp.surfaceElevated,
-                              borderRadius: BorderRadius.circular(12),
-                              border: Border.all(color: sp.hairline),
-                            ),
-                            child: Padding(
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 12,
-                                vertical: 6,
-                              ),
-                              child: Row(
-                                children: [
-                                  Icon(
-                                    Icons.playlist_play_rounded,
-                                    size: 18,
-                                    color: sp.textSecondary,
-                                  ),
-                                  const SizedBox(width: 10),
-                                  Expanded(
-                                    child: Text(
-                                      '自动连播',
-                                      style: TextStyle(
-                                        color: sp.textPrimary,
-                                        fontSize: 13.5,
-                                        fontWeight: FontWeight.w600,
-                                      ),
-                                    ),
-                                  ),
-                                  Transform.scale(
-                                    scale: 0.82,
-                                    alignment: Alignment.centerRight,
-                                    child: Switch(
-                                      key: const ValueKey(
-                                        'more_sheet_auto_next_switch',
-                                      ),
-                                      value: _autoNextEpisode,
-                                      activeTrackColor: sp.red,
-                                      onChanged: (val) {
-                                        _updatePlayerPreferences(
-                                          _prefs.copyWith(
-                                            autoNextEpisode: val,
-                                          ),
-                                        );
-                                        sheetSetState(() {});
-                                        _showHudHint(
-                                          val ? '已开启自动连播' : '已关闭自动连播',
-                                        );
-                                      },
-                                    ),
-                                  ),
-                                ],
-                              ),
-                            ),
-                          ),
-                          const SizedBox(height: 8),
-                        ],
+                        _MoreCardGroup(
+                          palette: sp,
+                          children: playbackControlRows,
+                        ),
+                        const SizedBox(height: 8),
                         Container(
                           decoration: BoxDecoration(
                             color: sp.surfaceElevated,
@@ -6307,340 +7247,50 @@ class _PlayerPageState extends State<PlayerPage> {
                         ),
                       ],
 
-                      // Section 2: Aspect Ratio
-                      const SizedBox(height: 16),
-                      _MoreSectionLabel(title: '画面比例', palette: sp),
-                      const SizedBox(height: 8),
-                      Wrap(
-                        spacing: 8,
-                        runSpacing: 8,
-                        children: [
-                          for (final opt in _aspectOptions)
-                            ChoiceChip(
-                              label: Text(opt.label),
-                              selected: _aspectMode == opt.id,
-                              selectedColor: sp.red,
-                              backgroundColor: sp.surfaceElevated,
-                              labelStyle: TextStyle(
-                                color: _aspectMode == opt.id
-                                    ? Colors.white
-                                    : sp.textPrimary,
-                                fontSize: 12.5,
+                      // Section 2: Aspect Ratio (hidden in Live mode where OSD
+                      // bottom bar already exposes the aspect switcher)
+                      if (!hasOutsideAspectRatio) ...[
+                        SizedBox(height: widget.isLiveMode ? 10 : 16),
+                        _MoreSectionLabel(title: '画面比例', palette: sp),
+                        const SizedBox(height: 8),
+                        Wrap(
+                          spacing: 8,
+                          runSpacing: 8,
+                          children: [
+                            for (final opt in _aspectOptions)
+                              ChoiceChip(
+                                label: Text(opt.label),
+                                selected: _aspectMode == opt.id,
+                                selectedColor: sp.red,
+                                backgroundColor: sp.surfaceElevated,
+                                labelStyle: TextStyle(
+                                  color: _aspectMode == opt.id
+                                      ? Colors.white
+                                      : sp.textPrimary,
+                                  fontSize: 12.5,
+                                ),
+                                onSelected: (_) {
+                                  _setAspectMode(opt.id);
+                                  sheetSetState(() {});
+                                },
                               ),
-                              onSelected: (_) {
-                                _setAspectMode(opt.id);
-                                sheetSetState(() {});
-                              },
-                            ),
-                        ],
-                      ),
+                          ],
+                        ),
+                      ],
 
                       // Section 3: Audio, Subtitles & Video Engine
-                      const SizedBox(height: 16),
+                      SizedBox(height: hasLeadingSections ? 16 : 10),
                       _MoreSectionLabel(title: '音画与解码', palette: sp),
                       const SizedBox(height: 8),
-                      Container(
-                        decoration: BoxDecoration(
-                          color: sp.surfaceElevated,
-                          borderRadius: BorderRadius.circular(12),
-                          border: Border.all(color: sp.hairline),
-                        ),
-                        child: Column(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            _MoreActionRow(
-                              key: const ValueKey('more_sheet_tracks_btn'),
-                              icon: Icons.audiotrack_rounded,
-                              title: '音轨与字幕',
-                              palette: sp,
-                              onTap: () {
-                                Navigator.of(ctx).pop();
-                                _showTracksDialog();
-                              },
-                            ),
-                            Divider(
-                              height: 1,
-                              indent: 12,
-                              endIndent: 12,
-                              color: sp.hairline,
-                            ),
-                            _MoreActionRow(
-                              key: const ValueKey('more_sheet_video_adjust_btn'),
-                              icon: Icons.tune_rounded,
-                              title: '画面与色彩调节',
-                              trailingLabel: _prefs.videoRotation != 0
-                                  ? '${_prefs.videoRotation}°'
-                                  : (_prefs.videoColor.isDefault ? null : '已调节'),
-                              palette: sp,
-                              onTap: () {
-                                Navigator.of(ctx).pop();
-                                _showVideoAdjustSheet();
-                              },
-                            ),
-                            if (!widget.isLiveMode) ...[
-                              Divider(
-                                height: 1,
-                                indent: 12,
-                                endIndent: 12,
-                                color: sp.hairline,
-                              ),
-                              _MoreActionRow(
-                                key: const ValueKey('more_sheet_sleep_loop_btn'),
-                                icon: Icons.timer_outlined,
-                                title: '定时关闭 · 循环 · AB 复读',
-                                trailingLabel: _sleepTimerMode != SleepTimerMode.off
-                                    ? _sleepTimerMode.label
-                                    : _prefs.loopMode.label,
-                                palette: sp,
-                                onTap: () {
-                                  Navigator.of(ctx).pop();
-                                  _showSleepTimerLoopSheet();
-                                },
-                              ),
-                              Divider(
-                                height: 1,
-                                indent: 12,
-                                endIndent: 12,
-                                color: sp.hairline,
-                              ),
-                              _MoreActionRow(
-                                key: const ValueKey('more_sheet_dovi_btn'),
-                                icon: Icons.hdr_on_rounded,
-                                iconColor:
-                                    _activeDoviEngine != ActiveDoviEngine.none
-                                        ? sp.red
-                                        : sp.textSecondary,
-                                title: '杜比视界色彩引擎',
-                                trailingLabel: _doviPillLabel,
-                                palette: sp,
-                                onTap: () {
-                                  _cycleDoviMode();
-                                  sheetSetState(() {});
-                                },
-                              ),
-                            ],
-                          ],
-                        ),
-                      ),
+                      _MoreCardGroup(palette: sp, children: avRows),
 
-                      // Section 4: Tools (Screenshot, GIF, Cast, Offline, PiP, Window, Lock, Stats)
-                      const SizedBox(height: 16),
-                      _MoreSectionLabel(title: '实用工具', palette: sp),
-                      const SizedBox(height: 8),
-                      Container(
-                        decoration: BoxDecoration(
-                          color: sp.surfaceElevated,
-                          borderRadius: BorderRadius.circular(12),
-                          border: Border.all(color: sp.hairline),
-                        ),
-                        child: Column(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            if (_chapters.isNotEmpty) ...[
-                              _MoreActionRow(
-                                key: const ValueKey('more_sheet_chapters_btn'),
-                                icon: Icons.bookmarks_outlined,
-                                title: '章节跳转',
-                                trailingLabel: '${_chapters.length} 章',
-                                palette: sp,
-                                onTap: () {
-                                  Navigator.of(ctx).pop();
-                                  _showChaptersSheet();
-                                },
-                              ),
-                              Divider(
-                                height: 1,
-                                indent: 12,
-                                endIndent: 12,
-                                color: sp.hairline,
-                              ),
-                            ],
-                            _MoreActionRow(
-                              key: const ValueKey('more_sheet_screenshot_btn'),
-                              icon: Icons.camera_alt_outlined,
-                              title: '截取当前画面',
-                              palette: sp,
-                              onTap: () {
-                                Navigator.of(ctx).pop();
-                                unawaited(_captureScreenshot());
-                              },
-                            ),
-                            Divider(
-                              height: 1,
-                              indent: 12,
-                              endIndent: 12,
-                              color: sp.hairline,
-                            ),
-                            _MoreActionRow(
-                              key: const ValueKey('more_sheet_gif_btn'),
-                              icon: Icons.gif_box_outlined,
-                              title: '连拍截取 / GIF 动图',
-                              palette: sp,
-                              onTap: () {
-                                Navigator.of(ctx).pop();
-                                unawaited(_captureGifBurst());
-                              },
-                            ),
-                            Divider(
-                              height: 1,
-                              indent: 12,
-                              endIndent: 12,
-                              color: sp.hairline,
-                            ),
-                            _MoreActionRow(
-                              key: const ValueKey('more_sheet_cast_btn'),
-                              icon: Icons.cast_rounded,
-                              iconColor: _isCasting ? sp.red : sp.textSecondary,
-                              title: '投屏播放 (DLNA / AirPlay)',
-                              trailingLabel: _activeCastDevice?.friendlyName,
-                              palette: sp,
-                              onTap: () {
-                                Navigator.of(ctx).pop();
-                                _showCastSheet();
-                              },
-                            ),
-                            if (!widget.isLiveMode) ...[
-                              Divider(
-                                height: 1,
-                                indent: 12,
-                                endIndent: 12,
-                                color: sp.hairline,
-                              ),
-                              _MoreActionRow(
-                                key: const ValueKey('more_sheet_download_btn'),
-                                icon: Icons.download_rounded,
-                                title: '离线缓存下载',
-                                palette: sp,
-                                onTap: () {
-                                  Navigator.of(ctx).pop();
-                                  _showOfflineDownloadSheet();
-                                },
-                              ),
-                            ],
-                            Divider(
-                              height: 1,
-                              indent: 12,
-                              endIndent: 12,
-                              color: sp.hairline,
-                            ),
-                            _MoreActionRow(
-                              key: const ValueKey('more_sheet_pip_btn'),
-                              icon: Icons.picture_in_picture_alt_rounded,
-                              title: '画中画模式 (PiP)',
-                              palette: sp,
-                              onTap: () {
-                                Navigator.of(ctx).pop();
-                                unawaited(_enterSystemPip());
-                              },
-                            ),
-                            Divider(
-                              height: 1,
-                              indent: 12,
-                              endIndent: 12,
-                              color: sp.hairline,
-                            ),
-                            _MoreActionRow(
-                              key: const ValueKey('more_sheet_bg_audio_btn'),
-                              icon: Icons.headphones_rounded,
-                              iconColor: _isBackgroundAudioMode
-                                  ? sp.red
-                                  : sp.textSecondary,
-                              title: '后台音频播放',
-                              trailingLabel:
-                                  _isBackgroundAudioMode ? '已开启' : '关闭',
-                              palette: sp,
-                              onTap: () {
-                                unawaited(_toggleBackgroundAudioMode());
-                                sheetSetState(() {});
-                              },
-                            ),
-                            if (_isDesktop) ...[
-                              Divider(
-                                height: 1,
-                                indent: 12,
-                                endIndent: 12,
-                                color: sp.hairline,
-                              ),
-                              _MoreActionRow(
-                                key: const ValueKey(
-                                  'more_sheet_always_on_top_btn',
-                                ),
-                                icon: Icons.push_pin_outlined,
-                                iconColor:
-                                    _isAlwaysOnTop ? sp.red : sp.textSecondary,
-                                title: '窗口置顶 (T)',
-                                trailingLabel: _isAlwaysOnTop ? '已置顶' : '关闭',
-                                palette: sp,
-                                onTap: () {
-                                  unawaited(_toggleAlwaysOnTop());
-                                  sheetSetState(() {});
-                                },
-                              ),
-                              Divider(
-                                height: 1,
-                                indent: 12,
-                                endIndent: 12,
-                                color: sp.hairline,
-                              ),
-                              _MoreActionRow(
-                                key: const ValueKey(
-                                  'more_sheet_mini_window_btn',
-                                ),
-                                icon: Icons.picture_in_picture_rounded,
-                                iconColor: _isDesktopMiniWindow
-                                    ? sp.red
-                                    : sp.textSecondary,
-                                title: '迷你悬浮小窗',
-                                trailingLabel:
-                                    _isDesktopMiniWindow ? '小窗中' : '关闭',
-                                palette: sp,
-                                onTap: () {
-                                  Navigator.of(ctx).pop();
-                                  unawaited(_toggleDesktopMiniWindow());
-                                },
-                              ),
-                            ],
-                            Divider(
-                              height: 1,
-                              indent: 12,
-                              endIndent: 12,
-                              color: sp.hairline,
-                            ),
-                            _MoreActionRow(
-                              key: const ValueKey('more_sheet_lock_btn'),
-                              icon: _isLocked
-                                  ? Icons.lock_rounded
-                                  : Icons.lock_open_rounded,
-                              title: '锁定屏幕手势 (L)',
-                              palette: sp,
-                              onTap: () {
-                                Navigator.of(ctx).pop();
-                                _toggleScreenLock();
-                              },
-                            ),
-                            Divider(
-                              height: 1,
-                              indent: 12,
-                              endIndent: 12,
-                              color: sp.hairline,
-                            ),
-                            _MoreActionRow(
-                              key: const ValueKey('more_sheet_stats_btn'),
-                              icon: Icons.analytics_outlined,
-                              iconColor: _showStatsOverlay
-                                  ? sp.red
-                                  : sp.textSecondary,
-                              title: '统计信息 (Stats for Nerds)',
-                              trailingLabel: _showStatsOverlay ? '开启' : '关闭',
-                              palette: sp,
-                              onTap: () {
-                                Navigator.of(ctx).pop();
-                                _toggleStatsOverlay();
-                              },
-                            ),
-                          ],
-                        ),
-                      ),
+                      // Section 4: Tools not already visible outside the sheet
+                      if (toolRows.isNotEmpty) ...[
+                        const SizedBox(height: 16),
+                        _MoreSectionLabel(title: '实用工具', palette: sp),
+                        const SizedBox(height: 8),
+                        _MoreCardGroup(palette: sp, children: toolRows),
+                      ],
                     ],
                   ),
                 ),
@@ -6688,6 +7338,9 @@ class _PlayerPageState extends State<PlayerPage> {
         _mpvVideoWidth! > 0 &&
         _mpvVideoHeight! > 0) {
       lines.add('分辨率: $_mpvVideoWidth×$_mpvVideoHeight');
+    }
+    if (_mpvVideoFps != null && _mpvVideoFps! > 0) {
+      lines.add('帧率: ${_mpvVideoFps!.toStringAsFixed(2)} fps');
     }
     if (_isProxyAccelerated) {
       final spd = _formatSpeed(_proxySpeedBps);
@@ -6766,31 +7419,802 @@ class _PlayerPageState extends State<PlayerPage> {
       )
       .label;
 
+  void _setShortDramaMode(bool enabled) {
+    if (widget.isLiveMode) return;
+    final wasShortDrama = _isShortDramaMode;
+    setState(() {
+      _shortDramaModeOverride = enabled;
+      if (!enabled) {
+        _isShortDramaCleanMode = false;
+        _cancelNextDramaCountdown();
+        if (_rightTab == PlayerRightTab.recommends) {
+          _rightTab = PlayerRightTab.episodes;
+        }
+      } else {
+        _isInPageMiniPlayerVisible = false;
+      }
+    });
+    if (_isMobileFullscreen) {
+      _enterImmersiveIfMobile();
+    }
+    if (enabled && _shortDramaQueue.length <= 1) {
+      unawaited(_ensureShortDramaRecommendations());
+    }
+    if (!enabled && _meta == null && !_isScrapingMeta) {
+      unawaited(_scrapeMetadataForCurrentVod());
+    }
+    if (wasShortDrama != _isShortDramaMode) {
+      _showHudHint(enabled ? '已切换至竖屏短剧模式' : '已切换至标准横屏模式');
+    }
+  }
+
+  void _toggleShortDramaAspectFill() {
+    final nextMode = _aspectMode == 'cover' ? 'fit' : 'cover';
+    setState(() => _aspectMode = nextMode);
+    if (widget.sourceManager.storage.isInitialized) {
+      unawaited(widget.sourceManager.storage.setAspectRatioMode(nextMode));
+    }
+    _showHudHint(nextMode == 'cover' ? '画面：铺满裁剪' : '画面：自适应');
+  }
+
+  void _showShortDramaPanelSheet(PlayerRightTab initialTab) {
+    final vod = _activeVod;
+    if (vod == null) return;
+    final p = context.kineo;
+    var sheetTab = initialTab;
+
+    showModalBottomSheet<void>(
+      context: context,
+      backgroundColor: p.surface,
+      isScrollControlled: true,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(18)),
+      ),
+      builder: (ctx) {
+        final sp = ctx.kineo;
+        return StatefulBuilder(
+          builder: (_, sheetSetState) {
+            final curVod = _activeVod ?? vod;
+            final currentSrc = _currentSource;
+            final currentEp = _currentEpisode;
+            final totalEps = currentSrc?.episodes.length ?? 0;
+            final cleanTitle = TitleCleaner.cleanTitle(curVod.title);
+            final displayTitle =
+                cleanTitle.isNotEmpty ? cleanTitle : curVod.title.trim();
+            final sourceLabel =
+                _resolveHeaderSourceLabel(curVod, currentSrc, currentEp);
+            final posterUrl = PosterUrlSanitizer.sanitize(
+              curVod.posterUrl.isNotEmpty
+                  ? curVod.posterUrl
+                  : (_meta?.posterUrl ?? ''),
+            );
+            final epTag = totalEps <= 1
+                ? (currentEp?.name.trim().isNotEmpty == true
+                    ? currentEp!.name.trim()
+                    : '全 1 集')
+                : '第 ${_episodeIndex + 1} / $totalEps 集';
+
+            return SafeArea(
+              top: false,
+              child: SizedBox(
+                key: const ValueKey('short_drama_panel_sheet'),
+                height: MediaQuery.sizeOf(ctx).height * 0.72,
+                child: Column(
+                  children: [
+                    const SizedBox(height: 8),
+                    Container(
+                      width: 36,
+                      height: 4,
+                      decoration: BoxDecoration(
+                        color: sp.hairlineStrong,
+                        borderRadius: BorderRadius.circular(2),
+                      ),
+                    ),
+                    ShortDramaHeaderCard(
+                      title: displayTitle,
+                      posterUrl: posterUrl,
+                      episodeTag: epTag,
+                      sourceLabel: sourceLabel,
+                      remarks: curVod.remarks,
+                      synopsis: curVod.content,
+                      isFavorite: _isFavorite,
+                      onToggleFavorite: () {
+                        unawaited(_toggleFavorite().then((_) {
+                          if (ctx.mounted) sheetSetState(() {});
+                        }));
+                      },
+                    ),
+                    Divider(height: 1, thickness: 1, color: sp.hairline),
+                    Expanded(
+                      child: PlayerRightPanel(
+                        sourceManager: widget.sourceManager,
+                        vod: curVod,
+                        routeIndex: _routeIndex,
+                        episodeIndex: _episodeIndex,
+                        activeTab: sheetTab,
+                        isShortDrama: true,
+                        flatSurface: true,
+                        shortDramaQueue: _shortDramaQueue,
+                        shortDramaQueueIndex: _shortDramaQueueIndex,
+                        isLoadingShortDramaQueue: _isLoadingShortDramaQueue,
+                        onSelectShortDrama: (idx) {
+                          Navigator.of(ctx).pop();
+                          if (!mounted) return;
+                          unawaited(_switchToShortDramaAt(idx));
+                        },
+                        onRefreshShortDramaQueue: () {
+                          unawaited(
+                            _ensureShortDramaRecommendations(forceRefresh: true)
+                                .then((_) {
+                              if (ctx.mounted) sheetSetState(() {});
+                            }),
+                          );
+                        },
+                        onTabChange: (t) {
+                          sheetSetState(() => sheetTab = t);
+                          if (mounted) setState(() => _rightTab = t);
+                        },
+                        onSelectRoute: (idx) {
+                          _switchVodRoute(idx);
+                          sheetSetState(() {});
+                        },
+                        onSelectEpisode: (idx) {
+                          Navigator.of(ctx).pop();
+                          if (!mounted) return;
+                          _playEpisode(idx, seekMs: 0);
+                        },
+                        onSwitchVod: (newVod) async {
+                          Navigator.of(ctx).pop();
+                          if (!mounted) return;
+                          await _switchActiveVod(newVod, isSameTitle: true);
+                        },
+                        episodeProgress: _episodeProgress,
+                        externalSubtitles: _externalSubtitles,
+                        isLoadingExternalSubtitles:
+                            _isLoadingExternalSubtitles,
+                        activeExternalSubUrl: _activeExternalSubUrl,
+                        onSelectExternalSubtitle: (sub) {
+                          _userChangedSubtitleTrack = true;
+                          unawaited(_mountExternalSubtitle(sub, announce: true));
+                          sheetSetState(() {});
+                        },
+                        danmakuInfo: _danmakuInfo,
+                        danmakuRenderedCount: _danmakuItems.length,
+                        danmakuMatching: _danmakuMatching,
+                        danmakuVisible: _danmakuVisible,
+                        danmakuStatusNote: _danmakuStatusNote,
+                        danmakuSettings: _danmakuSettings,
+                        danmakuMediaKey: _danmakuMediaKey,
+                        durationSec: _duration.inSeconds > 10
+                            ? _duration.inMilliseconds / 1000.0
+                            : null,
+                        onDanmakuSettingsChanged: (next) {
+                          _updateDanmakuSettings(next);
+                          sheetSetState(() {});
+                        },
+                        onDanmakuLoaded: (res) {
+                          _applyLoadedDanmaku(res);
+                          sheetSetState(() {});
+                        },
+                        onToggleDanmakuVisible: () {
+                          _handleDanmakuQuickToggle();
+                          sheetSetState(() {});
+                        },
+                        onDanmakuFiltersUpdated: () async {
+                          await _reloadCurrentDanmakuFromCache();
+                          if (ctx.mounted) sheetSetState(() {});
+                        },
+                        isLoadingEpisodes: _isLoadingVodDetail,
+                        onOpenCloudSettings: widget.onOpenCloudSettings == null
+                            ? null
+                            : () {
+                                Navigator.of(ctx).pop();
+                                Navigator.of(context).maybePop();
+                                widget.onOpenCloudSettings?.call();
+                              },
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            );
+          },
+        );
+      },
+    );
+  }
+
+  void _showShortDramaSynopsisSheet() {
+    final vod = _activeVod;
+    if (vod == null) return;
+    final p = context.kineo;
+    final cleanTitle = TitleCleaner.cleanTitle(vod.title);
+    final title = cleanTitle.isNotEmpty ? cleanTitle : vod.title.trim();
+    final cleanSynopsis = vod.content
+        .replaceAll(RegExp(r'<[^>]+>'), '')
+        .replaceAll(RegExp(r'\s+'), ' ')
+        .trim();
+
+    showModalBottomSheet<void>(
+      context: context,
+      backgroundColor: p.surface,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(18)),
+      ),
+      builder: (ctx) {
+        final sp = ctx.kineo;
+        return SafeArea(
+          top: false,
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(20, 14, 20, 22),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  children: [
+                    Expanded(
+                      child: Text(
+                        title,
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          color: sp.textPrimary,
+                          fontSize: 16,
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
+                    ),
+                    IconButton(
+                      visualDensity: VisualDensity.compact,
+                      onPressed: () => Navigator.of(ctx).pop(),
+                      icon: Icon(
+                        Icons.close_rounded,
+                        size: 20,
+                        color: sp.textSecondary,
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 6),
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 6,
+                  children: [
+                    if (vod.typeName.trim().isNotEmpty)
+                      Chip(
+                        label: Text(vod.typeName.trim()),
+                        visualDensity: VisualDensity.compact,
+                      ),
+                    if (vod.remarks.trim().isNotEmpty)
+                      Chip(
+                        label: Text(vod.remarks.trim()),
+                        visualDensity: VisualDensity.compact,
+                      ),
+                    if (vod.year.trim().isNotEmpty)
+                      Chip(
+                        label: Text(vod.year.trim()),
+                        visualDensity: VisualDensity.compact,
+                      ),
+                  ],
+                ),
+                if (vod.actor.trim().isNotEmpty) ...[
+                  const SizedBox(height: 10),
+                  Text(
+                    '主演：${vod.actor.trim()}',
+                    style: TextStyle(
+                      color: sp.textSecondary,
+                      fontSize: 12.5,
+                      height: 1.4,
+                    ),
+                  ),
+                ],
+                const SizedBox(height: 10),
+                Text(
+                  cleanSynopsis.isNotEmpty ? cleanSynopsis : '暂无更多剧情简介',
+                  style: TextStyle(
+                    color: sp.textPrimary,
+                    fontSize: 13.5,
+                    height: 1.55,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        );
+      },
+    );
+  }
+
+  /// Preserved native `Video` / Apple EDR media surface wrapped in a stable
+  /// [GlobalKey] so switching between Short Drama Mode, Standard Landscape
+  /// Mode, and Fullscreen never recreates the native rendering surface.
+  Widget _buildVideoMediaLayer() {
+    final controller = _videoController;
+    final renderMainVideo = controller != null &&
+        (_isShortDramaMode || !(_isInPageMiniPlayerVisible && !_isImmersive));
+    return KeyedSubtree(
+      key: _videoMediaKey,
+      child: RepaintBoundary(
+        child: Center(
+          child: _wrapVideoSurfaceTransform(
+            _isNativeEdrActive
+                ? _buildNativeAppleEdrSurface()
+                : (renderMainVideo
+                    ? Video(
+                        controller: controller,
+                        controls: NoVideoControls,
+                        fit: _videoBoxFit,
+                        aspectRatio: _videoAspectRatio,
+                        fill: Colors.black,
+                        subtitleViewConfiguration:
+                            _buildSubtitleViewConfiguration(),
+                      )
+                    : const SizedBox.expand(
+                        child: DecoratedBox(
+                          decoration: BoxDecoration(color: Colors.black),
+                        ),
+                      )),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildShortDramaPage(BuildContext context, KineoPalette p) {
+    final vod = _activeVod;
+    if (vod == null) return _buildVideoStage();
+
+    final cleanTitle = TitleCleaner.cleanTitle(vod.title);
+    final displayTitle = cleanTitle.isNotEmpty ? cleanTitle : vod.title.trim();
+    final currentSrc = _currentSource;
+    final currentEp = _currentEpisode;
+    final eps = currentSrc?.episodes ?? const <PlayEpisode>[];
+    final totalEpisodes = eps.length;
+    final sourceLabel = _resolveHeaderSourceLabel(vod, currentSrc, currentEp);
+    final posterUrl = PosterUrlSanitizer.sanitize(
+      vod.posterUrl.isNotEmpty ? vod.posterUrl : (_meta?.posterUrl ?? ''),
+    );
+
+    final rightPanel = PlayerRightPanel(
+      sourceManager: widget.sourceManager,
+      vod: vod,
+      routeIndex: _routeIndex,
+      episodeIndex: _episodeIndex,
+      activeTab: _rightTab,
+      isShortDrama: true,
+      flatSurface: true,
+      shortDramaQueue: _shortDramaQueue,
+      shortDramaQueueIndex: _shortDramaQueueIndex,
+      isLoadingShortDramaQueue: _isLoadingShortDramaQueue,
+      onSelectShortDrama: (idx) => unawaited(_switchToShortDramaAt(idx)),
+      onRefreshShortDramaQueue: () =>
+          unawaited(_ensureShortDramaRecommendations(forceRefresh: true)),
+      onTabChange: (t) => setState(() => _rightTab = t),
+      onSelectRoute: _switchVodRoute,
+      onSelectEpisode: (idx) => _playEpisode(idx, seekMs: 0),
+      onSwitchVod: (newVod) => _switchActiveVod(newVod, isSameTitle: true),
+      episodeProgress: _episodeProgress,
+      externalSubtitles: _externalSubtitles,
+      isLoadingExternalSubtitles: _isLoadingExternalSubtitles,
+      activeExternalSubUrl: _activeExternalSubUrl,
+      onSelectExternalSubtitle: (sub) {
+        _userChangedSubtitleTrack = true;
+        unawaited(_mountExternalSubtitle(sub, announce: true));
+      },
+      danmakuInfo: _danmakuInfo,
+      danmakuRenderedCount: _danmakuItems.length,
+      danmakuMatching: _danmakuMatching,
+      danmakuVisible: _danmakuVisible,
+      danmakuStatusNote: _danmakuStatusNote,
+      danmakuSettings: _danmakuSettings,
+      danmakuMediaKey: _danmakuMediaKey,
+      durationSec:
+          _duration.inSeconds > 10 ? _duration.inMilliseconds / 1000.0 : null,
+      onDanmakuSettingsChanged: _updateDanmakuSettings,
+      onDanmakuLoaded: _applyLoadedDanmaku,
+      onToggleDanmakuVisible: _handleDanmakuQuickToggle,
+      onDanmakuFiltersUpdated: _reloadCurrentDanmakuFromCache,
+      isLoadingEpisodes: _isLoadingVodDetail,
+      onOpenCloudSettings: widget.onOpenCloudSettings == null
+          ? null
+          : () {
+              Navigator.of(context).maybePop();
+              widget.onOpenCloudSettings?.call();
+            },
+    );
+
+    final Widget? danmakuOverlay = _danmakuItems.isEmpty
+        ? null
+        : ValueListenableBuilder<double?>(
+            valueListenable: _seekPreviewSecNotifier,
+            builder: (_, previewSec, _) => DanmakuCanvas(
+              items: _danmakuItems,
+              settings: _danmakuSettings,
+              positionSec: _position.inMilliseconds / 1000.0,
+              positionListenable: _danmakuPositionNotifier,
+              isPlaying: _isPlaying,
+              speed: _speed,
+              visible: _danmakuVisible,
+              seekPreviewSec: previewSec,
+              protectSubtitleBottom: _prefs.danmakuProtectSubtitle,
+              controller: _danmakuCanvasController,
+              onTapDanmaku: null,
+              episodeKey:
+                  '${_activeVod?.vodKey}:$_routeIndex:$_episodeIndex:${_danmakuInfo?.episodeId}',
+            ),
+          );
+
+    final Widget? skipIntroOverlay = (!_isLocked &&
+            !_isInPipMode &&
+            _errorMessage.isEmpty &&
+            !_showCellularWarning &&
+            !_showPlaybackCompletedOverlay &&
+            _skipConfig.hasIntro &&
+            !_skipIntroPillDismissed &&
+            _duration.inMilliseconds > 0 &&
+            _skipConfig.introMs < _duration.inMilliseconds - 5000)
+        ? Positioned(
+            left: 12,
+            bottom: 118,
+            child: ValueListenableBuilder<Duration>(
+              valueListenable: _osdPositionNotifier,
+              builder: (_, livePos, _) {
+                if (livePos.inMilliseconds >= _skipConfig.introMs - 500) {
+                  return const SizedBox.shrink();
+                }
+                final introTarget =
+                    Duration(milliseconds: _skipConfig.introMs);
+                return SkipIntroFloatingButton(
+                  targetPosition: introTarget,
+                  onSkip: () {
+                    _introSkippedThisEpisode = true;
+                    _pushLivePosition(
+                      introTarget,
+                      forceOsd: true,
+                      checkAutoSkip: false,
+                    );
+                    unawaited(_seekToPosition(introTarget));
+                    _showHudHint(
+                      '已跳过片头 (${formatPlaybackTime(_skipConfig.introMs)})',
+                    );
+                  },
+                  onDismiss: () {
+                    setState(() => _skipIntroPillDismissed = true);
+                  },
+                );
+              },
+            ),
+          )
+        : null;
+
+    final Widget? outroOverlay = (_outroCountdownSec != null &&
+            !_isLocked &&
+            !_isInPipMode &&
+            _errorMessage.isEmpty &&
+            _hasNextEpisode)
+        ? Positioned(
+            right: 12,
+            bottom: 118,
+            child: OutroCountdownCard(
+              secondsRemaining: _outroCountdownSec!,
+              nextEpisodeLabel: eps[_episodeIndex + 1].name,
+              onPlayNextNow: () {
+                _cancelOutroCountdown();
+                _playEpisode(_episodeIndex + 1, seekMs: 0);
+              },
+              onCancel: _cancelOutroCountdown,
+            ),
+          )
+        : null;
+
+    final Widget? statsOverlay = (_showStatsOverlay && !_isInPipMode)
+        ? Positioned(
+            top: 56,
+            left: 10,
+            right: 10,
+            child: StatsForNerdsOverlay(
+              stats: _techStats,
+              onClose: _toggleStatsOverlay,
+            ),
+          )
+        : null;
+
+    final Widget? completedOverlay = (_showPlaybackCompletedOverlay &&
+            _errorMessage.isEmpty &&
+            !_showCellularWarning)
+        ? PlaybackCompletedOverlay(
+            title: displayTitle,
+            episodeLabel: currentEp?.name ?? '',
+            nextEpisodeLabel:
+                _hasNextEpisode ? eps[_episodeIndex + 1].name : '',
+            onReplay: () {
+              setState(() => _showPlaybackCompletedOverlay = false);
+              _resetEpisodeSkipGuards();
+              _pushLivePosition(
+                Duration.zero,
+                forceOsd: true,
+                checkAutoSkip: false,
+              );
+              unawaited(_seekToPosition(Duration.zero));
+              if (_isNativeEdrActive) {
+                unawaited(
+                  _nativeEdrChannel
+                      .invokeMethod<void>('play')
+                      .catchError((_) {}),
+                );
+              } else {
+                unawaited(_player?.play());
+              }
+            },
+            onPlayNext: _hasNextEpisode
+                ? () {
+                    setState(() => _showPlaybackCompletedOverlay = false);
+                    _playEpisode(_episodeIndex + 1, seekMs: 0);
+                  }
+                : null,
+            onClose: () {
+              setState(() => _showPlaybackCompletedOverlay = false);
+            },
+          )
+        : null;
+
+    final Widget? cellularOverlay =
+        (_showCellularWarning && _errorMessage.isEmpty)
+            ? CellularWarningOverlay(
+                detailText: '当前正使用 4G/5G 移动流量播放高清视频',
+                onContinue: () {
+                  setState(() {
+                    _cellularWarningAcceptedThisSession = true;
+                    _showCellularWarning = false;
+                  });
+                  if (!widget.debugDisableNativePlayer) {
+                    unawaited(_loadCurrentMedia());
+                  }
+                },
+                onDontRemindAgain: () {
+                  _updatePlayerPreferences(
+                    _prefs.copyWith(cellularWarningEnabled: false),
+                  );
+                  setState(() {
+                    _cellularWarningAcceptedThisSession = true;
+                    _showCellularWarning = false;
+                  });
+                  if (!widget.debugDisableNativePlayer) {
+                    unawaited(_loadCurrentMedia());
+                  }
+                },
+                onCancel: () {
+                  setState(() => _showCellularWarning = false);
+                },
+              )
+            : null;
+
+    return ValueListenableBuilder<bool>(
+      valueListenable: _osdVisibleNotifier,
+      builder: (_, showOsd, _) {
+        final hideCursor = _shouldHideMouseCursor(
+          showOsd: showOsd && !_isShortDramaCleanMode,
+        );
+        return ShortDramaPlayerView(
+          vod: vod,
+          displayTitle: displayTitle,
+          episodeIndex: _episodeIndex,
+          totalEpisodes: totalEpisodes,
+          currentEpisodeLabel: currentEp?.name ?? '',
+          prevEpisodeLabel: _hasPrevEpisode ? eps[_episodeIndex - 1].name : '',
+          nextEpisodeLabel: _hasNextEpisode ? eps[_episodeIndex + 1].name : '',
+          sourceLabel: sourceLabel,
+          qualityLabel: _qualityLabel,
+          canSwitchQuality: _canSwitchQualityOrRoute,
+          posterUrl: posterUrl,
+          synopsis: vod.content,
+          remarks: vod.remarks,
+          videoMediaLayer: _buildVideoMediaLayer(),
+          danmakuOverlay: danmakuOverlay,
+          rightPanel: rightPanel,
+          isPlaying: _isPlaying,
+          isBuffering: _isBuffering,
+          isResolving: _isResolving,
+          resolvingHint: _resolvingHint,
+          bufferingStatusLabel: _bufferingStatusLabel,
+          errorMessage: _errorMessage,
+          isFavorite: _isFavorite,
+          speed: _speed,
+          longPressSpeed: _prefs.longPressSpeed,
+          aspectMode: _aspectMode,
+          danmakuVisible: _danmakuVisible,
+          danmakuLoaded: _danmakuInfo != null,
+          danmakuMatching: _danmakuMatching,
+          danmakuToast: _danmakuToast,
+          isCleanMode: _isShortDramaCleanMode,
+          isLocked: _isLocked,
+          isImmersive: _isImmersive,
+          isTheaterFullscreen: _isTheaterFullscreen,
+          isDesktopFullscreen: _isDesktopFullscreen,
+          isRightPanelCollapsed: _isRightPanelCollapsed,
+          isDesktop: _isDesktop,
+          routeTransitionSettled: _routeTransitionSettled,
+          hadEntranceAnimation: _hadEntranceAnimation,
+          videoAspectRatioHint: _detectedVideoAspectRatio,
+          duration: _duration,
+          positionListenable: _osdPositionNotifier,
+          bufferedListenable: _bufferedPositionNotifier,
+          volumeListenable: _volumeNotifier,
+          telemetryListenable: _telemetryNotifier,
+          topTelemetryLabelBuilder: () => _topTelemetryLabel,
+          hudHintListenable: _hudHintNotifier,
+          hideMouseCursor: hideCursor,
+          skipConfig: _skipConfig,
+          chapters: _chapters,
+          abLoopStart: _abLoopStartMs != null
+              ? Duration(milliseconds: _abLoopStartMs!)
+              : null,
+          abLoopEnd: _abLoopEndMs != null
+              ? Duration(milliseconds: _abLoopEndMs!)
+              : null,
+          heatmapData: _danmakuSettings.heatmapEnabled ? _danmakuHeatmap : null,
+          showHeatmap: _danmakuSettings.heatmapEnabled,
+          skipIntroOverlay: skipIntroOverlay,
+          outroCountdownOverlay: outroOverlay,
+          statsOverlay: statsOverlay,
+          playbackCompletedOverlay: completedOverlay,
+          cellularWarningOverlay: cellularOverlay,
+          errorOverlayBuilder: (ctx, compact) =>
+              _buildErrorOverlay(ctx, compact: compact),
+          onBack: () {
+            if (_isShortDramaCleanMode) {
+              setState(() => _isShortDramaCleanMode = false);
+            } else if (_isImmersive) {
+              _exitImmersiveMode();
+            } else {
+              Navigator.of(context).maybePop();
+            }
+          },
+          onTogglePlayPause: () {
+            unawaited(_togglePlayOrPause());
+          },
+          onPrevEpisode: _hasPrevEpisode
+              ? () => _playEpisode(_episodeIndex - 1, seekMs: 0)
+              : null,
+          onNextEpisode: _hasNextEpisode
+              ? () => _playEpisode(_episodeIndex + 1, seekMs: 0)
+              : null,
+          onToggleFavorite: () => unawaited(_toggleFavorite()),
+          onOpenEpisodesSheet: () =>
+              _showShortDramaPanelSheet(PlayerRightTab.episodes),
+          onOpenSourcesSheet: () =>
+              _showShortDramaPanelSheet(PlayerRightTab.sources),
+          onToggleDanmaku: _handleDanmakuQuickToggle,
+          onOpenDanmakuSettings: _showDanmakuStyleSheet,
+          onOpenSpeedSheet: _showSpeedSheet,
+          onOpenQualitySheet: _showQualityAndRouteSheet,
+          onOpenMoreSheet: _showMoreSettingsSheet,
+          onToggleCleanMode: () {
+            setState(() => _isShortDramaCleanMode = !_isShortDramaCleanMode);
+          },
+          onToggleAspectFill: _toggleShortDramaAspectFill,
+          onSwitchToLandscapeLayout: () => _setShortDramaMode(false),
+          onToggleTheaterFullscreen: _toggleTheaterFullscreen,
+          onToggleFullscreen: _toggleAnyFullscreen,
+          onToggleRightPanel: () => setState(
+            () => _isRightPanelCollapsed = !_isRightPanelCollapsed,
+          ),
+          onToggleMute: _toggleMute,
+          onSeekStart: (target) {
+            _isDraggingSlider = true;
+            _osdTimer?.cancel();
+            _osdPositionNotifier.value = target;
+            _seekPreviewSecNotifier.value = target.inMilliseconds / 1000.0;
+          },
+          onSeekUpdate: (target) {
+            _osdPositionNotifier.value = target;
+            _seekPreviewSecNotifier.value = target.inMilliseconds / 1000.0;
+          },
+          onSeekEnd: (target) {
+            _isDraggingSlider = false;
+            _seekPreviewSecNotifier.value = null;
+            _handleManualSeekTo(target);
+            _pushLivePosition(
+              target,
+              forceOsd: true,
+              checkAutoSkip: false,
+            );
+            unawaited(_seekToPosition(target));
+            _scheduleOsdAutoHide();
+          },
+          onLongPressSpeedStart: (boostSpeed) {
+            _speedBeforeLongPress ??= _speed;
+            unawaited(_setPlaybackRate(boostSpeed));
+          },
+          onLongPressSpeedEnd: () {
+            final restore = _speedBeforeLongPress;
+            _speedBeforeLongPress = null;
+            if (restore != null) {
+              unawaited(_setPlaybackRate(restore));
+            }
+          },
+          onInterceptTap: (localPos, globalPos) {
+            if (_isLocked || !_danmakuVisible || _danmakuItems.isEmpty) {
+              return false;
+            }
+            final hit = _danmakuCanvasController.hitTest(localPos);
+            if (hit == null) return false;
+            _handleTapDanmaku(hit, globalPos);
+            return true;
+          },
+          onHoverVideoStage: _onVideoStageHover,
+          onExitVideoStage: (_) => _lastHoverPosition = null,
+          onShowSynopsisSheet: _showShortDramaSynopsisSheet,
+          queueIndex: _shortDramaQueueIndex,
+          queueLength: _shortDramaQueue.length,
+          prevShortDramaTitle: _prevShortDrama != null
+              ? (TitleCleaner.cleanTitle(_prevShortDrama!.title).isNotEmpty
+                  ? TitleCleaner.cleanTitle(_prevShortDrama!.title)
+                  : _prevShortDrama!.title.trim())
+              : '',
+          nextShortDramaTitle: _nextShortDrama != null
+              ? (TitleCleaner.cleanTitle(_nextShortDrama!.title).isNotEmpty
+                  ? TitleCleaner.cleanTitle(_nextShortDrama!.title)
+                  : _nextShortDrama!.title.trim())
+              : '',
+          nextShortDramaPosterUrl: _nextShortDrama != null
+              ? PosterUrlSanitizer.sanitize(_nextShortDrama!.posterUrl)
+              : '',
+          nextShortDramaRemarks: _nextShortDrama?.remarks ?? '',
+          nextDramaCountdownSec: _nextDramaCountdownSec,
+          onPrevShortDrama: _hasPrevShortDrama
+              ? () => unawaited(_switchToShortDramaAt(_shortDramaQueueIndex - 1))
+              : null,
+          onNextShortDrama: _hasNextShortDrama
+              ? () => unawaited(_switchToShortDramaAt(_shortDramaQueueIndex + 1))
+              : null,
+          onOpenRecommendsSheet: () =>
+              _showShortDramaPanelSheet(PlayerRightTab.recommends),
+          onReplayEpisode: _replayCurrentEpisode,
+          onCancelNextDramaCountdown: _cancelNextDramaCountdown,
+        );
+      },
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final p = context.kineo;
-    final videoStage = KeyedSubtree(
-      key: _playerStageKey,
-      child: _buildVideoStage(),
-    );
+    final useShortDrama = _isShortDramaMode;
+    final Widget bodyContent;
+    if (useShortDrama) {
+      bodyContent = _buildShortDramaPage(context, p);
+    } else {
+      final videoStage = KeyedSubtree(
+        key: _playerStageKey,
+        child: _buildVideoStage(),
+      );
+      bodyContent = _isImmersive
+          ? videoStage
+          : _buildVodEmbeddedPage(context, p, videoStage);
+    }
+
+    final shouldBlockPop = !widget.isLiveMode &&
+        (_isImmersive || (useShortDrama && _isShortDramaCleanMode));
 
     return PopScope(
-      canPop: widget.isLiveMode || !_isImmersive,
+      canPop: !shouldBlockPop,
       onPopInvokedWithResult: (didPop, _) {
         if (didPop) return;
-        if (!widget.isLiveMode && _isImmersive) {
+        if (useShortDrama && _isShortDramaCleanMode) {
+          setState(() => _isShortDramaCleanMode = false);
+        } else if (!widget.isLiveMode && _isImmersive) {
           _exitImmersiveMode();
         }
       },
       child: Scaffold(
-        backgroundColor: _isImmersive ? Colors.black : p.canvas,
+        backgroundColor: (_isImmersive || useShortDrama) ? Colors.black : p.canvas,
         body: Focus(
           focusNode: _keyboardFocusNode,
           autofocus: true,
           onKeyEvent: _handleKeyEvent,
-          child: _isImmersive
-              ? videoStage
-              : _buildVodEmbeddedPage(context, p, videoStage),
+          child: bodyContent,
         ),
       ),
     );
@@ -6880,6 +8304,7 @@ class _PlayerPageState extends State<PlayerPage> {
     return LayoutBuilder(
       builder: (_, viewport) {
         final isWide = viewport.maxWidth >= 840;
+        _lastEmbeddedIsWide = isWide;
 
         return Stack(
           children: [
@@ -7318,6 +8743,41 @@ class _PlayerPageState extends State<PlayerPage> {
             ],
           ),
         ),
+        if (_isShortDramaCandidate) ...[
+          const SizedBox(width: 8),
+          InkWell(
+            key: const ValueKey('player_switch_short_drama_btn'),
+            borderRadius: BorderRadius.circular(18),
+            onTap: () => _setShortDramaMode(true),
+            child: Container(
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+              decoration: BoxDecoration(
+                color: p.red.withValues(alpha: p.isDark ? 0.20 : 0.10),
+                borderRadius: BorderRadius.circular(18),
+                border: Border.all(color: p.red.withValues(alpha: 0.45)),
+              ),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Icon(
+                    Icons.stay_current_portrait_rounded,
+                    size: 14,
+                    color: p.red,
+                  ),
+                  const SizedBox(width: 4),
+                  Text(
+                    isWide ? '竖屏短剧' : '竖屏',
+                    style: TextStyle(
+                      color: p.isDark ? Colors.white : p.red,
+                      fontSize: 12,
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ],
       ],
     );
   }
@@ -7479,9 +8939,7 @@ class _PlayerPageState extends State<PlayerPage> {
       builder: (ctx, box) {
         final stageW = box.maxWidth > 0 ? box.maxWidth : 640.0;
         final isCompactStage = stageW < 540;
-        final controller = _videoController;
-        final renderMainVideo =
-            controller != null && !(_isInPageMiniPlayerVisible && !_isImmersive);
+        _lastStageCompact = isCompactStage;
 
         return ValueListenableBuilder<bool>(
           valueListenable: _osdVisibleNotifier,
@@ -7503,30 +8961,7 @@ class _PlayerPageState extends State<PlayerPage> {
               fit: StackFit.expand,
               children: [
                 // Native libmpv 4K Video surface or Apple AVPlayerLayer 1600-nit EDR view
-                RepaintBoundary(
-                  child: Center(
-                    child: _wrapVideoSurfaceTransform(
-                      _isNativeEdrActive
-                          ? _buildNativeAppleEdrSurface()
-                          : (renderMainVideo
-                              ? Video(
-                                  controller: controller,
-                                  controls: NoVideoControls,
-                                  fit: _videoBoxFit,
-                                  aspectRatio: _videoAspectRatio,
-                                  fill: Colors.black,
-                                  subtitleViewConfiguration:
-                                      _buildSubtitleViewConfiguration(),
-                                )
-                              : const SizedBox.expand(
-                                  child: DecoratedBox(
-                                    decoration:
-                                        BoxDecoration(color: Colors.black),
-                                  ),
-                                )),
-                    ),
-                  ),
-                ),
+                _buildVideoMediaLayer(),
 
                 // High-performance 60fps Danmaku overlay (above video, below OSD/gestures)
                 if (!widget.isLiveMode && _danmakuItems.isNotEmpty)
@@ -7605,6 +9040,7 @@ class _PlayerPageState extends State<PlayerPage> {
                       builder: (_, vol, _) => PlayerGestureLayer(
                         isLocked: _isLocked,
                         isLiveMode: widget.isLiveMode,
+                        allowTimelineGestures: _supportsTimelineSeek,
                         isDesktop: _isDesktop,
                         osdVisible: osdVis,
                         currentPosition: _position,
@@ -8010,13 +9446,22 @@ class _PlayerPageState extends State<PlayerPage> {
             visualDensity: compact ? VisualDensity.compact : null,
           ),
           onPressed: () {
-            if (!widget.isLiveMode &&
-                _currentEpisode == null &&
-                widget.vodLoader != null) {
-              unawaited(_loadDeferredVodDetail());
-            } else {
-              unawaited(_loadCurrentMedia());
+            if (!widget.isLiveMode && _currentEpisode == null) {
+              if (_isShortDramaMode && _shortDramaSwitchSeq > 0) {
+                unawaited(
+                  _switchToShortDramaAt(
+                    _shortDramaQueueIndex,
+                    forceReload: true,
+                  ),
+                );
+                return;
+              }
+              if (widget.vodLoader != null) {
+                unawaited(_loadDeferredVodDetail());
+                return;
+              }
             }
+            unawaited(_loadCurrentMedia());
           },
           icon: Icon(Icons.refresh_rounded, size: compact ? 15 : 18),
           label: Text('重试', style: TextStyle(fontSize: compact ? 12 : 13)),
@@ -8030,6 +9475,10 @@ class _PlayerPageState extends State<PlayerPage> {
               visualDensity: compact ? VisualDensity.compact : null,
             ),
             onPressed: () {
+              if (_isShortDramaMode && MediaQuery.sizeOf(context).width < 840) {
+                _showShortDramaPanelSheet(PlayerRightTab.sources);
+                return;
+              }
               setState(() {
                 _isRightPanelCollapsed = false;
                 _rightTab = PlayerRightTab.sources;
@@ -8037,6 +9486,22 @@ class _PlayerPageState extends State<PlayerPage> {
             },
             icon: Icon(Icons.swap_horiz_rounded, size: compact ? 15 : 18),
             label: Text('换源', style: TextStyle(fontSize: compact ? 12 : 13)),
+          ),
+        if (_isShortDramaMode && _hasNextShortDrama)
+          FilledButton.icon(
+            key: const ValueKey('player_error_next_drama_btn'),
+            style: FilledButton.styleFrom(
+              padding: btnPadding,
+              minimumSize: btnMinSize,
+              visualDensity: compact ? VisualDensity.compact : null,
+            ),
+            onPressed: () =>
+                unawaited(_switchToShortDramaAt(_shortDramaQueueIndex + 1)),
+            icon: Icon(Icons.skip_next_rounded, size: compact ? 16 : 18),
+            label: Text(
+              '连刷下一部',
+              style: TextStyle(fontSize: compact ? 12 : 13),
+            ),
           ),
         if (_isImmersive)
           TextButton(
@@ -8280,6 +9745,69 @@ class _PlayerPageState extends State<PlayerPage> {
               );
             },
           ),
+          if (widget.isLiveMode)
+            ValueListenableBuilder<int>(
+              valueListenable: _liveMetricsNotifier,
+              builder: (_, _, _) {
+                final metricsLabel = PlayerPage.formatLiveStreamMetricsLabel(
+                  width: _mpvVideoWidth,
+                  height: _mpvVideoHeight,
+                  fps: _mpvVideoFps,
+                  compact: isCompactStage,
+                );
+                if (metricsLabel.isEmpty) {
+                  return const SizedBox.shrink();
+                }
+                final isUhd = (_mpvVideoWidth ?? 0) >= 3840 ||
+                    (_mpvVideoHeight ?? 0) >= 2160;
+                final isFhd = !isUhd &&
+                    ((_mpvVideoWidth ?? 0) >= 1920 ||
+                        (_mpvVideoHeight ?? 0) >= 1080);
+                return Padding(
+                  padding: const EdgeInsets.only(right: 8),
+                  child: Tooltip(
+                    message: '点击查看详细统计信息 (I)',
+                    child: InkWell(
+                      key: const ValueKey('live_stream_metrics_badge'),
+                      onTap: _toggleStatsOverlay,
+                      borderRadius: BorderRadius.circular(8),
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 8,
+                          vertical: 3.5,
+                        ),
+                        decoration: BoxDecoration(
+                          color: isUhd
+                              ? KineoColors.red.withValues(alpha: 0.85)
+                              : (isFhd
+                                  ? KineoColors.gold.withValues(alpha: 0.22)
+                                  : Colors.white.withValues(alpha: 0.14)),
+                          borderRadius: BorderRadius.circular(8),
+                          border: Border.all(
+                            color: isUhd
+                                ? KineoColors.red.withValues(alpha: 0.9)
+                                : (isFhd
+                                    ? KineoColors.gold.withValues(alpha: 0.55)
+                                    : KineoColors.hairline),
+                          ),
+                        ),
+                        child: Text(
+                          metricsLabel,
+                          style: TextStyle(
+                            color: isUhd
+                                ? Colors.white
+                                : (isFhd ? KineoColors.gold : Colors.white),
+                            fontSize: 11,
+                            fontWeight: FontWeight.w700,
+                            fontFeatures: const [FontFeature.tabularFigures()],
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                );
+              },
+            ),
           if (_qualityLabel.isNotEmpty)
             InkWell(
               onTap: _canSwitchQualityOrRoute
@@ -8428,22 +9956,25 @@ class _PlayerPageState extends State<PlayerPage> {
       child: Column(
         mainAxisSize: MainAxisSize.min,
         children: [
-          if (!widget.isLiveMode)
+          if (_supportsTimelineSeek)
             PlayerProgressBar(
               duration: _duration,
               positionListenable: _osdPositionNotifier,
               bufferedListenable: _bufferedPositionNotifier,
-              skipConfig: _skipConfig,
-              chapters: _chapters,
-              abLoopStart: _abLoopStartMs != null
+              skipConfig:
+                  widget.isLiveMode ? SkipIntroOutroConfig.empty : _skipConfig,
+              chapters: widget.isLiveMode ? const [] : _chapters,
+              abLoopStart: (!widget.isLiveMode && _abLoopStartMs != null)
                   ? Duration(milliseconds: _abLoopStartMs!)
                   : null,
-              abLoopEnd: _abLoopEndMs != null
+              abLoopEnd: (!widget.isLiveMode && _abLoopEndMs != null)
                   ? Duration(milliseconds: _abLoopEndMs!)
                   : null,
-              heatmapData:
-                  _danmakuSettings.heatmapEnabled ? _danmakuHeatmap : null,
-              showHeatmap: _danmakuSettings.heatmapEnabled,
+              heatmapData: (!widget.isLiveMode && _danmakuSettings.heatmapEnabled)
+                  ? _danmakuHeatmap
+                  : null,
+              showHeatmap:
+                  !widget.isLiveMode && _danmakuSettings.heatmapEnabled,
               compact: isCompactStage,
               onSeekStart: (target) {
                 _isDraggingSlider = true;
@@ -8486,7 +10017,7 @@ class _PlayerPageState extends State<PlayerPage> {
                   ),
                   tooltip: '上一集 (P)',
                 ),
-              if (!widget.isLiveMode)
+              if (_supportsTimelineSeek)
                 IconButton(
                   key: const ValueKey('osd_rewind_10_btn'),
                   style: compactIconStyle,
@@ -8518,7 +10049,7 @@ class _PlayerPageState extends State<PlayerPage> {
                 ),
                 tooltip: _isPlaying ? '暂停 (Space)' : '播放 (Space)',
               ),
-              if (!widget.isLiveMode)
+              if (_supportsTimelineSeek)
                 IconButton(
                   key: const ValueKey('osd_forward_10_btn'),
                   style: compactIconStyle,
@@ -8646,6 +10177,16 @@ class _PlayerPageState extends State<PlayerPage> {
                             ),
                           ],
                         ] else ...[
+                          if (_isLiveCatchupPlaying) ...[
+                            _OsdPillButton(
+                              key: const ValueKey('osd_speed_btn'),
+                              compact: isCompactStage,
+                              label: _speed == 1.0 ? '倍速' : '${_speed}x',
+                              highlighted: (_speed - 1.0).abs() > 0.01,
+                              onTap: _showSpeedSheet,
+                            ),
+                            SizedBox(width: isCompactStage ? 5 : 6),
+                          ],
                           _OsdPillButton(
                             compact: isCompactStage,
                             label: _aspectLabel,
@@ -8797,6 +10338,99 @@ class _MoreSectionLabel extends StatelessWidget {
         color: palette.textSecondary,
         fontSize: 12.5,
         fontWeight: FontWeight.w600,
+      ),
+    );
+  }
+}
+
+class _MoreCardGroup extends StatelessWidget {
+  const _MoreCardGroup({
+    required this.palette,
+    required this.children,
+  });
+
+  final KineoPalette palette;
+  final List<Widget> children;
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      decoration: BoxDecoration(
+        color: palette.surfaceElevated,
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: palette.hairline),
+      ),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          for (var i = 0; i < children.length; i++) ...[
+            if (i > 0)
+              Divider(
+                height: 1,
+                indent: 12,
+                endIndent: 12,
+                color: palette.hairline,
+              ),
+            children[i],
+          ],
+        ],
+      ),
+    );
+  }
+}
+
+class _MoreSwitchRow extends StatelessWidget {
+  const _MoreSwitchRow({
+    required this.switchKey,
+    required this.icon,
+    required this.title,
+    required this.value,
+    required this.palette,
+    required this.onChanged,
+    this.iconColor,
+  });
+
+  final Key switchKey;
+  final IconData icon;
+  final Color? iconColor;
+  final String title;
+  final bool value;
+  final KineoPalette palette;
+  final ValueChanged<bool> onChanged;
+
+  @override
+  Widget build(BuildContext context) {
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+      child: Row(
+        children: [
+          Icon(
+            icon,
+            size: 18,
+            color: iconColor ?? palette.textSecondary,
+          ),
+          const SizedBox(width: 10),
+          Expanded(
+            child: Text(
+              title,
+              style: TextStyle(
+                color: palette.textPrimary,
+                fontSize: 13.5,
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+          ),
+          Transform.scale(
+            scale: 0.82,
+            alignment: Alignment.centerRight,
+            child: Switch(
+              key: switchKey,
+              value: value,
+              activeTrackColor: palette.red,
+              onChanged: onChanged,
+            ),
+          ),
+        ],
       ),
     );
   }
@@ -9495,6 +11129,133 @@ class _RecommendationSourceSheetState
           onTap: busy ? null : () => _selectCandidate(item),
         );
       },
+    );
+  }
+}
+
+/// Concise bottom sheet for switching video quality variants and playback routes.
+class PlayerQualityRouteSheet extends StatelessWidget {
+  const PlayerQualityRouteSheet({
+    super.key,
+    required this.variants,
+    required this.selectedVariantIndex,
+    required this.routes,
+    required this.selectedRouteIndex,
+    required this.onSelectVariant,
+    required this.onSelectRoute,
+  });
+
+  final List<StreamVariant> variants;
+  final int selectedVariantIndex;
+  final List<PlaySource> routes;
+  final int selectedRouteIndex;
+  final ValueChanged<int> onSelectVariant;
+  final ValueChanged<int> onSelectRoute;
+
+  @override
+  Widget build(BuildContext context) {
+    final sp = context.kineo;
+    final hasQualities = variants.length > 1;
+    final hasRoutes = routes.length > 1;
+    final sheetTitle = (hasQualities && hasRoutes)
+        ? '清晰度与线路切换'
+        : (hasQualities ? '清晰度切换' : '线路切换');
+
+    return SafeArea(
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(20, 16, 20, 20),
+        child: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                sheetTitle,
+                style: TextStyle(
+                  color: sp.textPrimary,
+                  fontSize: 17,
+                  fontWeight: FontWeight.w700,
+                ),
+              ),
+              if (hasQualities) ...[
+                if (hasRoutes) ...[
+                  const SizedBox(height: 14),
+                  Text(
+                    '清晰度',
+                    style: TextStyle(
+                      color: sp.textSecondary,
+                      fontSize: 12.5,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                  const SizedBox(height: 10),
+                ] else
+                  const SizedBox(height: 14),
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  children: [
+                    for (var i = 0; i < variants.length; i++)
+                      ChoiceChip(
+                        label: Text(
+                          PlayerPage.formatQualityLabel(variants[i].label),
+                        ),
+                        selected: i == selectedVariantIndex,
+                        selectedColor: sp.red,
+                        backgroundColor: sp.surfaceElevated,
+                        labelStyle: TextStyle(
+                          color: i == selectedVariantIndex
+                              ? Colors.white
+                              : sp.textPrimary,
+                          fontSize: 12.5,
+                          fontWeight: i == selectedVariantIndex
+                              ? FontWeight.w700
+                              : FontWeight.w500,
+                        ),
+                        onSelected: (_) => onSelectVariant(i),
+                      ),
+                  ],
+                ),
+              ],
+              if (hasRoutes) ...[
+                if (hasQualities) ...[
+                  const SizedBox(height: 18),
+                  Text(
+                    '播放线路',
+                    style: TextStyle(
+                      color: sp.textSecondary,
+                      fontSize: 12.5,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                  const SizedBox(height: 10),
+                ] else
+                  const SizedBox(height: 14),
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  children: [
+                    for (var i = 0; i < routes.length; i++)
+                      ChoiceChip(
+                        label: Text(routes[i].name),
+                        selected: i == selectedRouteIndex,
+                        selectedColor: sp.red,
+                        backgroundColor: sp.surfaceElevated,
+                        labelStyle: TextStyle(
+                          color: i == selectedRouteIndex
+                              ? Colors.white
+                              : sp.textPrimary,
+                          fontSize: 12.5,
+                        ),
+                        onSelected: (_) => onSelectRoute(i),
+                      ),
+                  ],
+                ),
+              ],
+            ],
+          ),
+        ),
+      ),
     );
   }
 }

@@ -6,6 +6,7 @@ import 'package:file_picker/file_picker.dart';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
+import '../../core/metadata/media_meta_service.dart';
 import '../../core/models/playback_models.dart';
 import '../../core/models/vod_item.dart';
 import '../../core/player/download_manager.dart';
@@ -266,9 +267,6 @@ class _LibraryPageState extends State<LibraryPage> {
     final favorites = storage.isInitialized
         ? storage.getFavorites()
         : const <FavoriteItem>[];
-    final columns = isWide
-        ? (MediaQuery.sizeOf(context).width >= 1240 ? 6 : 5)
-        : 3;
 
     final viewPadding = MediaQuery.paddingOf(context);
     return ValueListenableBuilder<List<DownloadTask>>(
@@ -447,8 +445,8 @@ class _LibraryPageState extends State<LibraryPage> {
               const SizedBox(height: 18),
               Expanded(
                 child: switch (_segment) {
-                  0 => _buildHistoryGrid(p, history, columns, isWide),
-                  1 => _buildFavoritesGrid(p, favorites, columns, isWide),
+                  0 => _buildHistoryGrid(p, history, isWide),
+                  1 => _buildFavoritesGrid(p, favorites, isWide),
                   _ => _buildDownloadsList(p, downloads),
                 },
               ),
@@ -708,15 +706,18 @@ class _LibraryPageState extends State<LibraryPage> {
         (!poster.startsWith('http://') && !poster.startsWith('https://'))) {
       return fallback;
     }
+    final displayPoster = PosterCard.resolveDisplayPosterUrl(poster);
     return ClipRRect(
       borderRadius: BorderRadius.circular(10),
       child: SizedBox(
         width: 56,
         height: 74,
         child: CachedNetworkImage(
-          imageUrl: poster,
+          imageUrl: displayPoster,
+          httpHeaders: MediaMetaService.imageHeadersFor(displayPoster),
           fit: BoxFit.cover,
-          memCacheWidth: 160,
+          filterQuality: FilterQuality.medium,
+          memCacheWidth: 256,
           errorWidget: (_, _, _) => fallback,
         ),
       ),
@@ -726,7 +727,6 @@ class _LibraryPageState extends State<LibraryPage> {
   Widget _buildHistoryGrid(
     KineoPalette p,
     List<WatchHistoryItem> history,
-    int columns,
     bool isWide,
   ) {
     if (history.isEmpty) {
@@ -752,11 +752,9 @@ class _LibraryPageState extends State<LibraryPage> {
     return GridView.builder(
       padding: const EdgeInsets.only(bottom: 32),
       addAutomaticKeepAlives: false,
-      gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
-        crossAxisCount: columns,
-        mainAxisSpacing: 18,
-        crossAxisSpacing: isWide ? 16 : 12,
-        childAspectRatio: isWide ? 0.54 : 0.48,
+      gridDelegate: PosterCard.gridDelegate(
+        isWide: isWide,
+        childAspectRatio: isWide ? 0.52 : 0.48,
       ),
       itemCount: history.length,
       itemBuilder: (_, idx) {
@@ -822,7 +820,6 @@ class _LibraryPageState extends State<LibraryPage> {
   Widget _buildFavoritesGrid(
     KineoPalette p,
     List<FavoriteItem> favorites,
-    int columns,
     bool isWide,
   ) {
     if (favorites.isEmpty) {
@@ -848,11 +845,9 @@ class _LibraryPageState extends State<LibraryPage> {
     return GridView.builder(
       padding: const EdgeInsets.only(bottom: 32),
       addAutomaticKeepAlives: false,
-      gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
-        crossAxisCount: columns,
-        mainAxisSpacing: 18,
-        crossAxisSpacing: isWide ? 16 : 12,
-        childAspectRatio: isWide ? 0.56 : 0.50,
+      gridDelegate: PosterCard.gridDelegate(
+        isWide: isWide,
+        childAspectRatio: isWide ? 0.52 : 0.48,
       ),
       itemCount: favorites.length,
       itemBuilder: (_, idx) {

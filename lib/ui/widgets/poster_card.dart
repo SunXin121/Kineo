@@ -1,3 +1,5 @@
+import 'dart:math' as math;
+
 import 'package:cached_network_image/cached_network_image.dart';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
@@ -58,8 +60,65 @@ class PosterCard extends StatefulWidget {
   static bool isSuspiciousTinyImage(int width, int height) =>
       width <= 16 || height <= 16;
 
+  /// Shared vertical spacing for poster walls (Home / Browse / Library).
+  static const double gridMainAxisSpacing = 18.0;
+
+  /// Shared max tile width matching [HomePage] so Browse (片库) and Library
+  /// (片单) always keep identical cover sizes across mobile, desktop, and TV.
+  static double gridMaxCrossAxisExtent(bool isWide) => isWide ? 185.0 : 135.0;
+
+  /// Shared horizontal spacing for poster walls.
+  static double gridCrossAxisSpacing(bool isWide) => isWide ? 16.0 : 12.0;
+
+  /// Builds the unified adaptive poster wall [SliverGridDelegate] used by
+  /// [HomePage], [BrowsePage], and [LibraryPage].
+  static SliverGridDelegateWithMaxCrossAxisExtent gridDelegate({
+    required bool isWide,
+    double childAspectRatio = 0.56,
+  }) {
+    return SliverGridDelegateWithMaxCrossAxisExtent(
+      maxCrossAxisExtent: gridMaxCrossAxisExtent(isWide),
+      mainAxisSpacing: gridMainAxisSpacing,
+      crossAxisSpacing: gridCrossAxisSpacing(isWide),
+      childAspectRatio: childAspectRatio,
+    );
+  }
+
+  /// Computes the exact column count laid out by [gridDelegate] for a given
+  /// [crossAxisExtent] (mirroring Flutter's [SliverGridDelegateWithMaxCrossAxisExtent]).
+  static int gridColumnCount(
+    double crossAxisExtent, {
+    required bool isWide,
+  }) {
+    if (!crossAxisExtent.isFinite || crossAxisExtent <= 0) return 1;
+    final stride =
+        gridMaxCrossAxisExtent(isWide) + gridCrossAxisSpacing(isWide);
+    return math.max(1, (crossAxisExtent / stride).ceil());
+  }
+
+  /// Upgrades Douban small poster thumbnails (`s_ratio_poster`, ~270px wide)
+  /// to medium posters (`m_ratio_poster`, ~540px wide) at render time so CMS /
+  /// pan sites and persisted history covers stay crisp on desktop & HiDPI.
+  static String resolveDisplayPosterUrl(String rawUrl) {
+    final url = rawUrl.trim();
+    if (url.isEmpty) return '';
+    final uri = Uri.tryParse(url);
+    if (uri == null) return url;
+    final host = uri.host.toLowerCase();
+    if ((host == 'doubanio.com' || host.endsWith('.doubanio.com')) &&
+        url.contains('/view/photo/s_ratio_poster/')) {
+      return url.replaceFirst(
+        '/view/photo/s_ratio_poster/',
+        '/view/photo/m_ratio_poster/',
+      );
+    }
+    return url;
+  }
+
   /// Computes a device-pixel-aware decoded bitmap width for a 2:3 poster card,
-  /// preventing 2000x3000 source posters (24 MB RGBA each) from bloating RAM.
+  /// preventing 2000x3000 source posters (24 MB RGBA each) from bloating RAM
+  /// while keeping enough supersampling headroom for crisp mipmapped rendering
+  /// on 1x–3x displays and 1.04x hover scaling.
   static int resolveMemCacheWidth({
     double? logicalWidth,
     required double devicePixelRatio,
@@ -72,7 +131,14 @@ class PosterCard extends StatefulWidget {
     final safeDpr = devicePixelRatio.isFinite && devicePixelRatio > 0
         ? devicePixelRatio
         : 1.0;
-    return (baseWidth * safeDpr).round().clamp(200, 540);
+    // Keep >=3.2x logical width on 1x–2x screens (576px for desktop cards,
+    // leaving 540px Douban posters untouched by software codec downscale) and
+    // 1.5x physical pixels on 3x phones, quantized to 64px steps so live
+    // window resizes never thrash Flutter's ImageCache.
+    final effectiveScale = math.max(safeDpr * 1.5, 3.2);
+    final raw = (baseWidth * effectiveScale).ceil();
+    final bucketed = ((raw + 63) ~/ 64) * 64;
+    return bucketed.clamp(384, 576);
   }
 
   /// Builds a concise corner badge distinguishing `直连` vs `网盘` (including
@@ -134,11 +200,10 @@ class PosterCard extends StatefulWidget {
 }
 
 class _PosterCardState extends State<PosterCard> {
-  static const int _maxPosterDiskCacheWidth = 640;
-
   bool _hovered = false;
   bool _focused = false;
   bool _pressed = false;
+  bool _fallbackToOriginalUrl = false;
   String? _reportedInvalidUrl;
 
   late String _displayTitle;
@@ -181,6 +246,7 @@ class _PosterCardState extends State<PosterCard> {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.posterUrl.trim() != widget.posterUrl.trim()) {
       _reportedInvalidUrl = null;
+      _fallbackToOriginalUrl = false;
     }
     if (oldWidget.title != widget.title ||
         oldWidget.remarks != widget.remarks ||
@@ -216,10 +282,7 @@ class _PosterCardState extends State<PosterCard> {
     final parsedScore = _parsedScore;
     final hasProgress = widget.progress != null && widget.progress! > 0;
     final sourceBadge = _sourceBadge;
-    final cacheWidth = PosterCard.resolveMemCacheWidth(
-      logicalWidth: widget.width,
-      devicePixelRatio: MediaQuery.devicePixelRatioOf(context),
-    );
+    final dpr = MediaQuery.devicePixelRatioOf(context);
 
     return RepaintBoundary(
       child: Focus(
@@ -291,7 +354,31 @@ class _PosterCardState extends State<PosterCard> {
                         child: Stack(
                           fit: StackFit.expand,
                           children: [
-                            _buildPosterImage(p, cacheWidth),
+                            if (widget.width != null)
+                              _buildPosterImage(
+                                p,
+                                PosterCard.resolveMemCacheWidth(
+                                  logicalWidth: widget.width,
+                                  devicePixelRatio: dpr,
+                                ),
+                              )
+                            else
+                              LayoutBuilder(
+                                builder: (_, constraints) {
+                                  final resolvedWidth =
+                                      constraints.maxWidth.isFinite &&
+                                              constraints.maxWidth > 0
+                                          ? constraints.maxWidth
+                                          : null;
+                                  return _buildPosterImage(
+                                    p,
+                                    PosterCard.resolveMemCacheWidth(
+                                      logicalWidth: resolvedWidth,
+                                      devicePixelRatio: dpr,
+                                    ),
+                                  );
+                                },
+                              ),
                             // Subtle bottom vignette for crisp badge readability
                             const IgnorePointer(
                               child: DecoratedBox(
@@ -501,8 +588,24 @@ class _PosterCardState extends State<PosterCard> {
     );
   }
 
+  void _handlePosterLoadFailure({
+    required String rawUrl,
+    required bool usingUpgraded,
+  }) {
+    if (usingUpgraded) {
+      if (!_fallbackToOriginalUrl) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (!mounted || _fallbackToOriginalUrl) return;
+          setState(() => _fallbackToOriginalUrl = true);
+        });
+      }
+      return;
+    }
+    _notifyPosterInvalid(rawUrl);
+  }
+
   Widget _buildPosterImage(KineoPalette p, int cacheWidth) {
-    final url = widget.posterUrl.trim();
+    final rawUrl = widget.posterUrl.trim();
     if (widget.debugImageProvider != null) {
       return _GuardedPosterImage(
         imageProvider: ResizeImage.resizeIfNeeded(
@@ -512,19 +615,22 @@ class _PosterCardState extends State<PosterCard> {
         ),
         placeholder: _buildPlaceholder(p),
         onInvalidImage: () => _notifyPosterInvalid(
-          url.isNotEmpty ? url : 'debug://poster',
+          rawUrl.isNotEmpty ? rawUrl : 'debug://poster',
         ),
       );
     }
-    if (url.isEmpty || PosterUrlSanitizer.isPlaceholderUrl(url)) {
+    if (rawUrl.isEmpty || PosterUrlSanitizer.isPlaceholderUrl(rawUrl)) {
       return _buildPlaceholder(p);
     }
+    final upgradedUrl = PosterCard.resolveDisplayPosterUrl(rawUrl);
+    final usingUpgraded = !_fallbackToOriginalUrl && upgradedUrl != rawUrl;
+    final url = usingUpgraded ? upgradedUrl : rawUrl;
     return CachedNetworkImage(
       imageUrl: url,
       httpHeaders: MediaMetaService.imageHeadersFor(url),
       memCacheWidth: cacheWidth,
-      maxWidthDiskCache: _maxPosterDiskCacheWidth,
       fit: BoxFit.cover,
+      filterQuality: FilterQuality.medium,
       fadeInDuration: const Duration(milliseconds: 180),
       imageBuilder: (_, imageProvider) => _GuardedPosterImage(
         imageProvider: ResizeImage.resizeIfNeeded(
@@ -533,11 +639,17 @@ class _PosterCardState extends State<PosterCard> {
           imageProvider,
         ),
         placeholder: _buildPlaceholder(p),
-        onInvalidImage: () => _notifyPosterInvalid(url),
+        onInvalidImage: () => _handlePosterLoadFailure(
+          rawUrl: rawUrl,
+          usingUpgraded: usingUpgraded,
+        ),
       ),
       placeholder: (_, _) => _buildPlaceholder(p),
       errorWidget: (_, _, _) {
-        _notifyPosterInvalid(url);
+        _handlePosterLoadFailure(
+          rawUrl: rawUrl,
+          usingUpgraded: usingUpgraded,
+        );
         return _buildPlaceholder(p);
       },
     );
@@ -680,6 +792,7 @@ class _GuardedPosterImageState extends State<_GuardedPosterImage> {
     return Image(
       image: widget.imageProvider,
       fit: BoxFit.cover,
+      filterQuality: FilterQuality.medium,
       width: double.infinity,
       height: double.infinity,
       gaplessPlayback: true,

@@ -53,7 +53,7 @@ class _EpgMapIndex {
 
 /// XMLTV (plain `.xml` and GZIP `.xml.gz`) Electronic Program Guide service
 /// with 6-hour RAM + disk caching, background-isolate zero-DOM streaming
-/// extraction, active time-window pruning (`-2h .. +24h`), shared alias lists,
+/// extraction, active time-window pruning (`-7d .. +24h`), shared alias lists,
 /// and O(1) indexed + O(log P) binary-searched Chinese IPTV channel queries.
 class EpgService {
   EpgService({
@@ -65,8 +65,9 @@ class EpgService {
   static const int maxMemoryFeeds = 4;
   static const int memoryTtlMs = 6 * 60 * 60 * 1000;
   static const int isolateThresholdBytes = 64 * 1024;
-  static const Duration defaultPastWindow = Duration(hours: 2);
+  static const Duration defaultPastWindow = Duration(days: 7);
   static const Duration defaultFutureWindow = Duration(hours: 24);
+  static const int _diskCacheFormatVersion = 3;
   static const String defaultIptvUa = 'AptvPlayer/1.4.10';
 
   final StorageService storage;
@@ -261,7 +262,7 @@ class EpgService {
   /// - Tolerates bare `&` in titles/descriptions natively with zero full-string
   ///   regex copies.
   /// - Prunes expired & far-future programmes outside `[now - pastWindow,
-  ///   now + futureWindow]` (`-2h .. +24h` by default) BEFORE allocating
+  ///   now + futureWindow]` (`-7d .. +24h` by default) BEFORE allocating
   ///   [EpgProgram] instances.
   /// - Deduplicates & shares sorted `List<EpgProgram>` references across all
   ///   normalized channel alias keys.
@@ -1149,7 +1150,7 @@ class EpgService {
     });
 
     return jsonEncode({
-      'v': 2,
+      'v': _diskCacheFormatVersion,
       'lists': uniqueLists,
       'keys': keyToIdx,
     });
@@ -1162,9 +1163,14 @@ class EpgService {
     final index = _EpgMapIndex();
     final out = <String, List<EpgProgram>>{};
 
-    if (decoded['v'] == 2 &&
+    if (decoded['v'] is num &&
         decoded['lists'] is List &&
         decoded['keys'] is Map) {
+      // Invalidate older v2 caches (which were pruned to -2h) so multi-day
+      // catch-up history refreshes cleanly into v3 (-7d .. +24h).
+      if ((decoded['v'] as num).toInt() != _diskCacheFormatVersion) {
+        return const {};
+      }
       final rawLists = decoded['lists'] as List;
       final parsedLists = <List<EpgProgram>>[];
       for (final rawList in rawLists) {

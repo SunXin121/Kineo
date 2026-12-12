@@ -20,7 +20,7 @@ env:
 
 jobs:
   build-windows:
-    name: Build Windows (x64 Portable)
+    name: Build Windows (x64 Portable ZIP & Setup EXE)
     runs-on: windows-latest
     steps:
       - name: Checkout repository
@@ -75,11 +75,87 @@ jobs:
           Compress-Archive -Path "$releaseDir\*" -DestinationPath $zipPath -Force
           Get-Item $zipPath | Format-List Name, Length
 
-      - name: Upload Windows artifact
+      - name: Package Windows Inno Setup installer
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $releaseDir = 'build\windows\x64\runner\Release'
+          if (-not (Test-Path "$releaseDir\Kineo.exe")) {
+            throw "Expected Kineo.exe not found in $releaseDir"
+          }
+
+          $iscc = $null
+          $isccCmd = Get-Command iscc -ErrorAction SilentlyContinue
+          if ($isccCmd) {
+            $iscc = $isccCmd.Source
+          } else {
+            $candidates = @()
+            if (${env:ProgramFiles(x86)}) {
+              $candidates += Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe'
+            }
+            if ($env:ProgramFiles) {
+              $candidates += Join-Path $env:ProgramFiles 'Inno Setup 6\ISCC.exe'
+            }
+            foreach ($candidate in $candidates) {
+              if (Test-Path $candidate) {
+                $iscc = $candidate
+                break
+              }
+            }
+          }
+          if (-not $iscc) {
+            choco install -y innosetup --no-progress
+            if ($LASTEXITCODE -ne 0) {
+              throw "choco install innosetup failed with exit code $LASTEXITCODE"
+            }
+            $isccCmd = Get-Command iscc -ErrorAction SilentlyContinue
+            if ($isccCmd) {
+              $iscc = $isccCmd.Source
+            } elseif (${env:ProgramFiles(x86)} -and (Test-Path (Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe'))) {
+              $iscc = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe'
+            } else {
+              throw 'ISCC.exe is still unavailable after installation'
+            }
+          }
+          Write-Host "Using Inno Setup compiler at $iscc"
+
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          $tag = $env:RELEASE_TAG
+          $appVersion = $tag -replace '^[vV]', ''
+          if ([string]::IsNullOrWhiteSpace($appVersion)) {
+            $appVersion = '0.0.0'
+          }
+          $numericVersion = '0.0.0.0'
+          if ($appVersion -match '^(\d+)\.(\d+)\.(\d+)(?:\.(\d+))?') {
+            $buildPart = if ($Matches[4]) { $Matches[4] } else { '0' }
+            $numericVersion = "$($Matches[1]).$($Matches[2]).$($Matches[3]).$buildPart"
+          } elseif ($appVersion -match '^(\d+)\.(\d+)') {
+            $numericVersion = "$($Matches[1]).$($Matches[2]).0.0"
+          }
+
+          $setupBase = "Kineo-$tag-windows-x64-setup"
+          & $iscc `
+            "/DAppVersion=$appVersion" `
+            "/DNumericVersion=$numericVersion" `
+            "/DOutputBaseFilename=$setupBase" `
+            'windows\installer\kineo.iss'
+          if ($LASTEXITCODE -ne 0) {
+            throw "ISCC failed with exit code $LASTEXITCODE"
+          }
+
+          $setupPath = "dist\$setupBase.exe"
+          if (-not (Test-Path $setupPath)) {
+            throw "Expected installer not found at $setupPath"
+          }
+          Get-Item $setupPath | Format-List Name, Length
+
+      - name: Upload Windows artifacts
         uses: actions/upload-artifact@v4
         with:
           name: windows-x64
-          path: dist/Kineo-*-windows-x64.zip
+          path: |
+            dist/Kineo-*-windows-x64.zip
+            dist/Kineo-*-windows-x64-setup.exe
           if-no-files-found: error
 
   build-macos:
@@ -422,6 +498,7 @@ jobs:
           set -euo pipefail
           cd release-artifacts
           EXPECTED_FILES=(
+            "Kineo-${RELEASE_TAG}-windows-x64-setup.exe"
             "Kineo-${RELEASE_TAG}-windows-x64.zip"
             "Kineo-${RELEASE_TAG}-macos-arm64.dmg"
             "Kineo-${RELEASE_TAG}-linux-x64.tar.gz"
@@ -444,6 +521,7 @@ jobs:
           name: Kineo ${{ github.ref_name }}
           generate_release_notes: true
           files: |
+            release-artifacts/Kineo-*-windows-x64-setup.exe
             release-artifacts/Kineo-*-windows-x64.zip
             release-artifacts/Kineo-*-macos-arm64.dmg
             release-artifacts/Kineo-*-linux-x64.tar.gz

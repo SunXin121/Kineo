@@ -7,6 +7,7 @@ import '../../core/models/vod_item.dart';
 import '../../core/utils/poster_url_sanitizer.dart';
 import '../../core/utils/title_cleaner.dart';
 import '../theme/kineo_theme.dart';
+import 'poster_card.dart';
 
 /// MoonTV-Desktop style Row 3 scraped metadata showcase below the embedded
 /// player: 2:3 cover poster on the left + big title, favorite heart, quick
@@ -565,9 +566,11 @@ class _PlayerMediaShowcaseState extends State<PlayerMediaShowcase> {
     required String posterUrl,
     required double width,
   }) {
-    final cacheWidth = (width * MediaQuery.devicePixelRatioOf(context))
-        .round()
-        .clamp(180, 480);
+    final displayUrl = PosterCard.resolveDisplayPosterUrl(posterUrl);
+    final cacheWidth = PosterCard.resolveMemCacheWidth(
+      logicalWidth: width,
+      devicePixelRatio: MediaQuery.devicePixelRatioOf(context),
+    );
     return SizedBox(
       width: width,
       child: AspectRatio(
@@ -587,13 +590,13 @@ class _PlayerMediaShowcaseState extends State<PlayerMediaShowcase> {
           ),
           child: ClipRRect(
             borderRadius: BorderRadius.circular(11),
-            child: posterUrl.isNotEmpty
+            child: displayUrl.isNotEmpty
                 ? CachedNetworkImage(
-                    imageUrl: posterUrl,
-                    httpHeaders: MediaMetaService.imageHeadersFor(posterUrl),
+                    imageUrl: displayUrl,
+                    httpHeaders: MediaMetaService.imageHeadersFor(displayUrl),
                     memCacheWidth: cacheWidth,
-                    maxWidthDiskCache: 640,
                     fit: BoxFit.cover,
+                    filterQuality: FilterQuality.medium,
                     placeholder: (_, _) => _posterFallback(p),
                     errorWidget: (_, _, _) => _posterFallback(p),
                   )

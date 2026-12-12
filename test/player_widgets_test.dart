@@ -8,6 +8,7 @@ import 'package:kineo/core/player/download_manager.dart';
 import 'package:kineo/core/player/player_preferences.dart';
 import 'package:kineo/core/player/player_utils.dart';
 import 'package:kineo/core/player/subtitle_service.dart';
+import 'package:kineo/ui/pages/player_page.dart';
 import 'package:kineo/ui/theme/kineo_theme.dart';
 import 'package:kineo/ui/widgets/danmaku_canvas.dart';
 import 'package:kineo/ui/widgets/player/player_gesture_layer.dart';
@@ -1261,6 +1262,262 @@ void main() {
         await tester.tap(find.byKey(const ValueKey('offline_delete_dl-1')));
         expect(pausedId, 'dl-1');
         expect(deletedId, 'dl-1');
+      },
+    );
+  });
+
+  group('Player quality sheet & speed telemetry formatting', () {
+    test('formatQualityLabel strips redundant proxy/account descriptions', () {
+      expect(PlayerPage.formatQualityLabel('4K 原画'), '4K 原画');
+      expect(PlayerPage.formatQualityLabel('4K 流畅'), '4K 流畅');
+      expect(PlayerPage.formatQualityLabel('超清'), '超清');
+      expect(PlayerPage.formatQualityLabel('高清'), '高清');
+      expect(PlayerPage.formatQualityLabel('流畅'), '流畅');
+      expect(PlayerPage.formatQualityLabel('4K 原画 · 8路加速'), '4K 原画');
+      expect(PlayerPage.formatQualityLabel('1080P · 免限速代理'), '1080P');
+      expect(PlayerPage.formatQualityLabel('自动 · 原画 (SVIP)'), '原画');
+      expect(PlayerPage.formatQualityLabel('自动 · 1080P(免限速)'), '1080P');
+      expect(PlayerPage.formatQualityLabel('1080P(免限速)'), '1080P');
+    });
+
+    test('formatTopTelemetryLabel displays pure speed without 8路加速 prefix', () {
+      expect(
+        PlayerPage.formatTopTelemetryLabel(
+          isResolving: false,
+          isBuffering: false,
+          bufferingPercent: 0,
+          speedBps: 3.8 * 1024 * 1024,
+          isLiveMode: false,
+          duration: const Duration(minutes: 60),
+          position: const Duration(minutes: 1),
+          bufferedPosition: const Duration(minutes: 2),
+        ),
+        '3.8 MB/s',
+      );
+      expect(
+        PlayerPage.formatTopTelemetryLabel(
+          isResolving: false,
+          isBuffering: false,
+          bufferingPercent: 0,
+          speedBps: 512 * 1024,
+          isLiveMode: false,
+          duration: const Duration(minutes: 60),
+          position: const Duration(minutes: 1),
+          bufferedPosition: const Duration(minutes: 2),
+        ),
+        '512 KB/s',
+      );
+      expect(
+        PlayerPage.formatTopTelemetryLabel(
+          isResolving: false,
+          isBuffering: true,
+          bufferingPercent: 40,
+          speedBps: 2.5 * 1024 * 1024,
+          isLiveMode: false,
+          duration: const Duration(minutes: 60),
+          position: const Duration(minutes: 1),
+          bufferedPosition: const Duration(minutes: 1),
+        ),
+        '缓冲中 · 2.5 MB/s',
+      );
+      expect(
+        PlayerPage.formatTopTelemetryLabel(
+          isResolving: true,
+          isBuffering: false,
+          bufferingPercent: 0,
+          speedBps: 3.8 * 1024 * 1024,
+          isLiveMode: false,
+          duration: Duration.zero,
+          position: Duration.zero,
+          bufferedPosition: Duration.zero,
+        ),
+        '解析中',
+      );
+    });
+
+    test('formatLiveStreamMetricsLabel formats resolution and fps cleanly', () {
+      expect(
+        PlayerPage.formatLiveStreamMetricsLabel(
+          width: 1920,
+          height: 1080,
+          fps: 50.0,
+        ),
+        '1920×1080 · 50fps',
+      );
+      expect(
+        PlayerPage.formatLiveStreamMetricsLabel(
+          width: 3840,
+          height: 2160,
+          fps: 59.94,
+        ),
+        '3840×2160 · 59.94fps',
+      );
+      expect(
+        PlayerPage.formatLiveStreamMetricsLabel(
+          width: 1920,
+          height: 1080,
+          fps: 24.99,
+          compact: true,
+        ),
+        '1080P · 25fps',
+      );
+      expect(
+        PlayerPage.formatLiveStreamMetricsLabel(
+          width: 3840,
+          height: 2160,
+          fps: 60.0,
+          compact: true,
+        ),
+        '4K · 60fps',
+      );
+      expect(
+        PlayerPage.formatLiveStreamMetricsLabel(
+          width: 1280,
+          height: 720,
+          fps: null,
+        ),
+        '1280×720',
+      );
+      expect(
+        PlayerPage.formatLiveStreamMetricsLabel(
+          width: null,
+          height: null,
+          fps: 29.97,
+        ),
+        '29.97fps',
+      );
+      expect(
+        PlayerPage.formatLiveStreamMetricsLabel(
+          width: 0,
+          height: 0,
+          fps: 0,
+        ),
+        '',
+      );
+    });
+
+    test('PlayerTechStats falls back to container-fps when estimated-vf-fps is missing', () {
+      final stats = PlayerTechStats.fromPropertyMap({
+        'video-params/w': '1920',
+        'video-params/h': '1080',
+        'estimated-vf-fps': 'unavailable',
+        'container-fps': '50.000',
+      });
+      expect(stats.resolutionLabel, '1920x1080');
+      expect(stats.fps, closeTo(50.0, 0.01));
+      expect(stats.fpsLabel, '50.00 fps');
+    });
+
+    testWidgets(
+      'PlayerQualityRouteSheet hides redundant subtitle & proxy suffixes when switching qualities',
+      (tester) async {
+        int? selectedVariant;
+        await tester.pumpWidget(
+          _wrapApp(
+            PlayerQualityRouteSheet(
+              variants: const [
+                StreamVariant(
+                  label: '4K 原画',
+                  url: 'https://cdn.example/raw.mkv',
+                  useLocalProxy: true,
+                ),
+                StreamVariant(
+                  label: '4K 流畅',
+                  url: 'https://cdn.example/4k.m3u8',
+                ),
+                StreamVariant(
+                  label: '超清',
+                  url: 'https://cdn.example/super.m3u8',
+                ),
+                StreamVariant(
+                  label: '高清',
+                  url: 'https://cdn.example/high.m3u8',
+                ),
+                StreamVariant(
+                  label: '流畅',
+                  url: 'https://cdn.example/low.m3u8',
+                ),
+              ],
+              selectedVariantIndex: 0,
+              routes: const [
+                PlaySource(
+                  name: '夸克原画',
+                  episodes: [PlayEpisode(name: '正片', url: 'https://pan.quark.cn/s/demo')],
+                ),
+              ],
+              selectedRouteIndex: 0,
+              onSelectVariant: (i) => selectedVariant = i,
+              onSelectRoute: (_) {},
+            ),
+          ),
+        );
+
+        expect(find.text('清晰度切换'), findsOneWidget);
+        expect(find.textContaining('8路加速'), findsNothing);
+        expect(find.textContaining('8 路原画'), findsNothing);
+        expect(find.textContaining('免限速'), findsNothing);
+        expect(find.text('清晰度'), findsNothing);
+        expect(find.text('4K 原画'), findsOneWidget);
+        expect(find.text('4K 流畅'), findsOneWidget);
+        expect(find.text('超清'), findsOneWidget);
+        expect(find.text('高清'), findsOneWidget);
+        expect(find.text('流畅'), findsOneWidget);
+
+        await tester.tap(find.text('4K 流畅'));
+        await tester.pump();
+        expect(selectedVariant, 1);
+      },
+    );
+
+    testWidgets(
+      'PlayerQualityRouteSheet renders clean labels when both qualities and routes exist',
+      (tester) async {
+        int? selectedRoute;
+        await tester.pumpWidget(
+          _wrapApp(
+            PlayerQualityRouteSheet(
+              variants: const [
+                StreamVariant(
+                  label: '自动 · 原画 (SVIP)',
+                  url: 'https://d.pcs.baidu.com/file/orig',
+                  useLocalProxy: true,
+                ),
+                StreamVariant(
+                  label: '1080P(免限速)',
+                  url: 'https://pan.baidu.com/api/streaming?type=M3U8_AUTO_1080',
+                  useLocalProxy: true,
+                ),
+                StreamVariant(
+                  label: '720P',
+                  url: 'https://pan.baidu.com/api/streaming?type=M3U8_AUTO_720',
+                  useLocalProxy: true,
+                ),
+              ],
+              selectedVariantIndex: 0,
+              routes: const [
+                PlaySource(name: '百度网盘', episodes: []),
+                PlaySource(name: '夸克网盘', episodes: []),
+              ],
+              selectedRouteIndex: 0,
+              onSelectVariant: (_) {},
+              onSelectRoute: (i) => selectedRoute = i,
+            ),
+          ),
+        );
+
+        expect(find.text('清晰度与线路切换'), findsOneWidget);
+        expect(find.text('清晰度'), findsOneWidget);
+        expect(find.text('播放线路'), findsOneWidget);
+        expect(find.text('原画'), findsOneWidget);
+        expect(find.text('1080P'), findsOneWidget);
+        expect(find.text('720P'), findsOneWidget);
+        expect(find.textContaining('SVIP'), findsNothing);
+        expect(find.textContaining('免限速'), findsNothing);
+        expect(find.textContaining('8路加速'), findsNothing);
+
+        await tester.tap(find.text('夸克网盘'));
+        await tester.pump();
+        expect(selectedRoute, 1);
       },
     );
   });

@@ -832,6 +832,8 @@ abstract final class PlayRecordMatcher {
       tmdbId: tmdbId,
       mediaType: mediaType,
       episodeProgress: epProgress,
+      isShortDrama:
+          primary.isShortDrama || siblings.any((s) => s.isShortDrama),
     );
   }
 

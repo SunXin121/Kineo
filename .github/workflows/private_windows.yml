@@ -90,10 +90,86 @@ jobs:
           Compress-Archive -Path "$releaseDir\*" -DestinationPath $zipPath -Force
           Get-Item $zipPath | Format-List Name, Length
 
-      - name: Upload private Windows artifact
+      - name: Package private Windows Inno Setup installer
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $releaseDir = 'build\windows\x64\runner\Release'
+          if (-not (Test-Path "$releaseDir\Kineo.exe")) {
+            throw "Expected Kineo.exe not found in $releaseDir"
+          }
+
+          $iscc = $null
+          $isccCmd = Get-Command iscc -ErrorAction SilentlyContinue
+          if ($isccCmd) {
+            $iscc = $isccCmd.Source
+          } else {
+            $candidates = @()
+            if (${env:ProgramFiles(x86)}) {
+              $candidates += Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe'
+            }
+            if ($env:ProgramFiles) {
+              $candidates += Join-Path $env:ProgramFiles 'Inno Setup 6\ISCC.exe'
+            }
+            foreach ($candidate in $candidates) {
+              if (Test-Path $candidate) {
+                $iscc = $candidate
+                break
+              }
+            }
+          }
+          if (-not $iscc) {
+            choco install -y innosetup --no-progress
+            if ($LASTEXITCODE -ne 0) {
+              throw "choco install innosetup failed with exit code $LASTEXITCODE"
+            }
+            $isccCmd = Get-Command iscc -ErrorAction SilentlyContinue
+            if ($isccCmd) {
+              $iscc = $isccCmd.Source
+            } elseif (${env:ProgramFiles(x86)} -and (Test-Path (Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe'))) {
+              $iscc = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe'
+            } else {
+              throw 'ISCC.exe is still unavailable after installation'
+            }
+          }
+          Write-Host "Using Inno Setup compiler at $iscc"
+
+          $appVersion = '0.0.0'
+          $pubspec = Get-Content -Path 'pubspec.yaml' -Raw
+          if ($pubspec -match '(?m)^version:\s*([^\s+#]+)') {
+            $appVersion = $Matches[1].Trim()
+          }
+          $numericVersion = '0.0.0.0'
+          if ($appVersion -match '^(\d+)\.(\d+)\.(\d+)(?:\.(\d+))?') {
+            $buildPart = if ($Matches[4]) { $Matches[4] } else { '0' }
+            $numericVersion = "$($Matches[1]).$($Matches[2]).$($Matches[3]).$buildPart"
+          } elseif ($appVersion -match '^(\d+)\.(\d+)') {
+            $numericVersion = "$($Matches[1]).$($Matches[2]).0.0"
+          }
+
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          $setupBase = 'Kineo-windows-x64-private-setup'
+          & $iscc `
+            "/DAppVersion=$appVersion" `
+            "/DNumericVersion=$numericVersion" `
+            "/DOutputBaseFilename=$setupBase" `
+            'windows\installer\kineo.iss'
+          if ($LASTEXITCODE -ne 0) {
+            throw "ISCC failed with exit code $LASTEXITCODE"
+          }
+
+          $setupPath = "dist\$setupBase.exe"
+          if (-not (Test-Path $setupPath)) {
+            throw "Expected installer not found at $setupPath"
+          }
+          Get-Item $setupPath | Format-List Name, Length
+
+      - name: Upload private Windows artifacts
         uses: actions/upload-artifact@v4
         with:
           name: Kineo-windows-x64-private
-          path: dist/Kineo-windows-x64-private.zip
+          path: |
+            dist/Kineo-windows-x64-private.zip
+            dist/Kineo-windows-x64-private-setup.exe
           retention-days: 7
           if-no-files-found: error

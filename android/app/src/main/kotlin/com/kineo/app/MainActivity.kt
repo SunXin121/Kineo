@@ -15,6 +15,7 @@ import android.media.session.MediaSession
 import android.media.session.PlaybackState
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
+import android.net.Uri
 import android.os.BatteryManager
 import android.os.Build
 import android.os.Handler
@@ -176,7 +177,27 @@ class MainActivity : FlutterActivity() {
             "showAirPlayPicker" -> {
                 result.success(false)
             }
+            "openUrl" -> {
+                val url = call.argument<String>("url")?.trim().orEmpty()
+                result.success(openExternalUrl(url))
+            }
             else -> result.notImplemented()
+        }
+    }
+
+    private fun openExternalUrl(rawUrl: String): Boolean {
+        if (rawUrl.isEmpty()) return false
+        return try {
+            val uri = Uri.parse(rawUrl)
+            val scheme = uri.scheme?.lowercase()
+            if (scheme != "http" && scheme != "https") return false
+            val intent = Intent(Intent.ACTION_VIEW, uri).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            startActivity(intent)
+            true
+        } catch (_: Exception) {
+            false
         }
     }
 

@@ -347,6 +347,61 @@ http://plain.example.com/live.m3u8
         isFalse,
       );
     });
+
+    test('auto-detects /PLTV/ carrier catch-up, avoids ?& suffix, and respects catchup="none"', () {
+      const m3u = '''#EXTM3U x-tvg-url="https://epg.test/e.xml"
+#EXTINF:-1 group-title="央视",CCTV1
+http://ott.mobaibox.com/PLTV/4/224/3221228581/index.m3u8
+#EXTINF:-1 group-title="央视",CCTV2
+http://[2409:8087:8:21::18]:6610/otttv.bj.chinamobile.com/PLTV/88888888/224/3221226893/1.m3u8?
+#EXTINF:-1 catchup="none" group-title="央视",CCTV3
+http://ott.mobaibox.com/PLTV/4/224/3221228583/index.m3u8
+#EXTINF:-1 group-title="卫视",浙江卫视
+https://ali-m-l.cztv.com/channels/lantian/channel001/1080p.m3u8
+''';
+      final playlist = LiveEngine().parseWithMeta(m3u);
+      final cctv = playlist.groups.firstWhere((g) => g.name == '央视').channels;
+      final sat = playlist.groups.firstWhere((g) => g.name == '卫视').channels;
+
+      final c1 = cctv[0];
+      final c2 = cctv[1];
+      final c3 = cctv[2];
+      final zj = sat[0];
+
+      expect(c1.supportsCatchup, isTrue);
+      expect(c1.catchup, 'append');
+      expect(c1.catchupDays, 7);
+
+      final start = DateTime(2026, 12, 10, 20, 0, 0);
+      final end = DateTime(2026, 12, 10, 20, 30, 0);
+      expect(
+        buildCatchupUrl(c1, start, end),
+        'http://ott.mobaibox.com/PLTV/4/224/3221228581/index.m3u8?playseek=20261210200000-20261210203000',
+      );
+      expect(
+        buildCatchupUrl(c2, start, end),
+        'http://[2409:8087:8:21::18]:6610/otttv.bj.chinamobile.com/PLTV/88888888/224/3221226893/1.m3u8?playseek=20261210200000-20261210203000',
+      );
+      expect(c3.supportsCatchup, isFalse);
+      expect(c3.supportsCatchupForLine(0), isFalse);
+      expect(buildCatchupUrl(c3, start, end), isNull);
+      expect(zj.supportsCatchup, isFalse);
+
+      // Mixed multi-line channel: plain line 0 + /PLTV/ line 1
+      const mixed = LiveChannel(
+        name: 'CCTV5',
+        urls: [
+          'https://cdn.example/cctv5.m3u8',
+          'http://ott.mobaibox.com/PLTV/3/224/3221228502/index.m3u8',
+        ],
+      );
+      expect(mixed.supportsCatchupForLine(0), isFalse);
+      expect(mixed.supportsCatchupForLine(1), isTrue);
+      expect(
+        buildCatchupUrl(mixed, start, end, lineIndex: 1),
+        'http://ott.mobaibox.com/PLTV/3/224/3221228502/index.m3u8?playseek=20261210200000-20261210203000',
+      );
+    });
   });
 
   group('LivePage Favorites, Pinned Tab & Channel Number Badges', () {
@@ -659,41 +714,16 @@ http://plain.example.com/live.m3u8
     });
   });
 
-  group('SettingsPage Global Player Preferences & Offline Cache', () {
+  group('SettingsPage Streamlined Layout & About Placement', () {
     testWidgets(
-      'persists extended speed, aspect ratio, PlayerPreferences toggles, subtitle style & clears offline cache',
+      'omits player-owned playback & cache settings and places About after Config Backup',
       (tester) async {
         tester.view.physicalSize = const Size(1280, 900);
         tester.view.devicePixelRatio = 1.0;
         addTearDown(tester.view.resetPhysicalSize);
         addTearDown(tester.view.resetDevicePixelRatio);
 
-        late _FakeDownloadManager fakeDm;
-        final env = await _createEnv(
-          downloadManagerBuilder: (storage) {
-            fakeDm = _FakeDownloadManager(
-              storage: storage,
-              fakeCacheBytes: 256 * 1024 * 1024,
-              initialTasks: [
-                DownloadTask(
-                  id: 'cached_1',
-                  vodKey: 's1::1',
-                  title: '缓存影片',
-                  episodeName: '正片',
-                  episodeIndex: 0,
-                  sourceUrl: 'https://cdn.example/a.mp4',
-                  localPath: '/tmp/a.mp4',
-                  status: DownloadStatus.completed,
-                  progress: 1.0,
-                  totalBytes: 256 * 1024 * 1024,
-                  downloadedBytes: 256 * 1024 * 1024,
-                  createdAt: 1700000000000,
-                ),
-              ],
-            );
-            return fakeDm;
-          },
-        );
+        final env = await _createEnv();
         addTearDown(() {
           env.manager.dispose();
           env.tempDir.deleteSync(recursive: true);
@@ -707,115 +737,37 @@ http://plain.example.com/live.m3u8
         );
         await tester.pumpAndSettle();
 
-        Future<void> scrollAndTap(Finder finder) async {
-          await tester.ensureVisible(finder);
-          await tester.pumpAndSettle();
-          await tester.tap(finder);
-          await tester.pumpAndSettle();
-        }
-
-        // Toggle autoNextEpisode (true -> false)
-        await scrollAndTap(
-          find.byKey(const ValueKey('settings_auto_next_switch')),
-        );
-        expect(env.storage.getPlayerPreferences().autoNextEpisode, isFalse);
-
-        // Toggle cellularWarningEnabled (true -> false)
-        await scrollAndTap(
-          find.byKey(const ValueKey('settings_cellular_warning_switch')),
-        );
-        expect(
-          env.storage.getPlayerPreferences().cellularWarningEnabled,
-          isFalse,
-        );
-
-        // Toggle danmakuProtectSubtitle (true -> false)
-        await scrollAndTap(
-          find.byKey(const ValueKey('settings_danmaku_protect_subtitle_switch')),
-        );
-        expect(
-          env.storage.getPlayerPreferences().danmakuProtectSubtitle,
-          isFalse,
-        );
-
-        // Toggle audioPassthrough (false -> true)
-        await scrollAndTap(
-          find.byKey(const ValueKey('settings_audio_passthrough_switch')),
-        );
-        expect(env.storage.getPlayerPreferences().audioPassthrough, isTrue);
-
-        // Extended speeds: verify 0.5x, 1.75x, 2.5x exist & persist 1.75x
-        expect(find.byKey(const ValueKey('settings_speed_0.5')), findsOneWidget);
-        expect(find.byKey(const ValueKey('settings_speed_2.5')), findsOneWidget);
-        await scrollAndTap(find.byKey(const ValueKey('settings_speed_1.75')));
-        expect(env.storage.defaultSpeed, closeTo(1.75, 0.001));
-
-        // Extended aspect ratios: 拉伸 ('fill') & 去黑边 ('crop21_9')
-        expect(find.byKey(const ValueKey('settings_aspect_fill')), findsOneWidget);
-        await scrollAndTap(
-          find.byKey(const ValueKey('settings_aspect_crop21_9')),
-        );
-        expect(env.storage.aspectRatioMode, 'crop21_9');
-
-        // Long-press speed 3.0x
-        await scrollAndTap(
-          find.byKey(const ValueKey('settings_long_press_speed_3.0')),
-        );
-        expect(
-          env.storage.getPlayerPreferences().longPressSpeed,
-          closeTo(3.0, 0.001),
-        );
-
-        // Subtitle font size & opacity sliders exist and update preferences
-        final fontSliderFinder =
-            find.byKey(const ValueKey('settings_subtitle_font_slider'));
-        await tester.ensureVisible(fontSliderFinder);
-        await tester.pumpAndSettle();
-        final fontSlider = tester.widget<Slider>(fontSliderFinder);
-        fontSlider.onChanged!(36.0);
-        await tester.pumpAndSettle();
-        expect(
-          env.storage.getPlayerPreferences().subtitleStyle.fontSize,
-          closeTo(36.0, 0.01),
-        );
-
-        final opacitySliderFinder =
-            find.byKey(const ValueKey('settings_subtitle_opacity_slider'));
-        await tester.ensureVisible(opacitySliderFinder);
-        await tester.pumpAndSettle();
-        final opacitySlider = tester.widget<Slider>(opacitySliderFinder);
-        opacitySlider.onChanged!(0.8);
-        await tester.pumpAndSettle();
-        expect(
-          env.storage.getPlayerPreferences().subtitleStyle.backgroundOpacity,
-          closeTo(0.8, 0.01),
-        );
-
-        // Offline cache size displayed & clear all works
-        final cacheTextFinder =
-            find.byKey(const ValueKey('settings_offline_cache_size_text'));
-        await tester.ensureVisible(cacheTextFinder);
-        await tester.pumpAndSettle();
-        expect(find.textContaining('256.0 MB'), findsOneWidget);
-
-        await scrollAndTap(
-          find.byKey(const ValueKey('settings_clear_offline_cache_btn')),
-        );
-        await tester.tap(
-          find.byKey(const ValueKey('settings_confirm_clear_offline_btn')),
-        );
-        await tester.pumpAndSettle();
-
-        expect(fakeDm.clearedAll, isTrue);
-        expect(find.textContaining('0 B'), findsOneWidget);
-
-        // Relocated '弹幕设置' section still omitted
+        // Player-owned controls and caches are removed from SettingsPage.
+        expect(find.text('播放器与关于'), findsNothing);
+        expect(find.text('启用 GPU 硬件解码'), findsNothing);
+        expect(find.text('自动连播下一集'), findsNothing);
+        expect(find.text('移动网络 (4G/5G) 播放提醒'), findsNothing);
+        expect(find.text('弹幕防挡字幕'), findsNothing);
+        expect(find.text('音频源码直通 (Dolby / DTS)'), findsNothing);
+        expect(find.text('默认倍速'), findsNothing);
+        expect(find.text('默认画面比例'), findsNothing);
+        expect(find.text('长按倍速默认档位'), findsNothing);
+        expect(find.text('默认字幕样式快捷调节'), findsNothing);
+        expect(find.text('外挂字幕缓存'), findsNothing);
+        expect(find.textContaining('离线缓存空间'), findsNothing);
         expect(find.text('弹幕设置'), findsNothing);
+
+        // About section is placed below 配置备份与恢复.
+        expect(find.text('配置备份与恢复'), findsOneWidget);
+        expect(find.text('关于'), findsOneWidget);
+        expect(
+          tester.getTopLeft(find.text('关于')).dy,
+          greaterThan(tester.getTopLeft(find.text('配置备份与恢复')).dy),
+        );
+        expect(
+          find.byKey(const ValueKey('settings_check_update_btn')),
+          findsOneWidget,
+        );
         expect(tester.takeException(), isNull);
       },
     );
 
-    testWidgets('renders extended player settings cleanly on narrow mobile screen',
+    testWidgets('renders About & update controls cleanly on narrow mobile screen',
         (tester) async {
       tester.view.physicalSize = const Size(390, 844);
       tester.view.devicePixelRatio = 1.0;
@@ -837,7 +789,7 @@ http://plain.example.com/live.m3u8
       await tester.pumpAndSettle();
 
       await tester.ensureVisible(
-        find.byKey(const ValueKey('settings_clear_offline_cache_btn')),
+        find.byKey(const ValueKey('settings_check_update_btn')),
       );
       await tester.pumpAndSettle();
       expect(tester.takeException(), isNull);

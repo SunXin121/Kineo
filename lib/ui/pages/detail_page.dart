@@ -8,6 +8,7 @@ import '../../core/history/play_record_matcher.dart';
 import '../../core/models/media_meta.dart';
 import '../../core/models/playback_models.dart';
 import '../../core/models/vod_item.dart';
+import '../../core/sources/duanju_engine.dart';
 import '../../core/sources/source_manager.dart';
 import '../../core/utils/title_cleaner.dart';
 import '../theme/kineo_theme.dart';
@@ -25,12 +26,14 @@ class DetailPage extends StatefulWidget {
     super.key,
     required this.sourceManager,
     required this.initialItem,
+    this.isShortDrama = false,
     this.onSearchSameTitle,
     this.onOpenCloudSettings,
   });
 
   final SourceManager sourceManager;
   final VodItem initialItem;
+  final bool isShortDrama;
   final ValueChanged<String>? onSearchSameTitle;
   final VoidCallback? onOpenCloudSettings;
 
@@ -356,6 +359,9 @@ class _DetailPageState extends State<DetailPage> {
     );
   }
 
+  bool get _isShortDrama =>
+      widget.isShortDrama || DuanjuEngine.isDuanjuVod(_vod);
+
   Future<void> _openPlayer({
     required int routeIndex,
     required int episodeIndex,
@@ -376,6 +382,7 @@ class _DetailPageState extends State<DetailPage> {
           initialEpisodeIndex: episodeIndex,
           initialPositionMs: positionMs,
           initialMeta: _meta,
+          isShortDrama: _isShortDrama,
           onOpenCloudSettings: () {
             Navigator.of(context).maybePop();
             widget.onOpenCloudSettings?.call();
@@ -820,6 +827,7 @@ class _DetailPageState extends State<DetailPage> {
           initialEpisodeIndex: synced?.episodeIndex ?? 0,
           initialPositionMs: synced?.positionMs ?? 0,
           initialMeta: _meta,
+          isShortDrama: _isShortDrama || DuanjuEngine.isDuanjuVod(panVod),
           onOpenCloudSettings: () {
             Navigator.of(context).maybePop();
             widget.onOpenCloudSettings?.call();

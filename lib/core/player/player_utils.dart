@@ -113,12 +113,16 @@ class PlayerTechStats {
       return v.isFinite && v > 0 ? v : 0.0;
     }
 
+    final vfFps = parseDouble('estimated-vf-fps');
+    final containerFps = parseDouble('container-fps');
+    final resolvedFps = vfFps > 0 ? vfFps : containerFps;
+
     return PlayerTechStats(
       videoCodec: clean('video-codec'),
       audioCodec: clean('audio-codec'),
       videoBitrateBps: parseInt('video-bitrate'),
       audioBitrateBps: parseInt('audio-bitrate'),
-      fps: parseDouble('estimated-vf-fps'),
+      fps: resolvedFps,
       droppedFrames: parseInt('frame-drop-count'),
       hwdec: clean('hwdec-current'),
       width: parseInt('video-params/w'),
@@ -210,6 +214,7 @@ const List<String> kMpvTechStatProperties = [
   'video-bitrate',
   'audio-bitrate',
   'estimated-vf-fps',
+  'container-fps',
   'frame-drop-count',
   'hwdec-current',
   'video-params/w',
@@ -238,6 +243,55 @@ Future<PlayerTechStats> collectMpvStats(
     }),
   );
   return PlayerTechStats.fromPropertyMap(map, proxySpeedBps: proxySpeedBps);
+}
+
+/// Lightweight live-stream video resolution & frame-rate snapshot read from
+/// `libmpv` (`estimated-vf-fps` with `container-fps` fallback, plus optional
+/// `video-params/w` & `video-params/h` fallback).
+Future<({int width, int height, double fps})> collectLiveStreamMetrics(
+  NativePlayer platform, {
+  bool includeDimensions = true,
+}) async {
+  Future<String> readProp(String prop) async {
+    try {
+      final raw = (await platform.getProperty(prop)).trim();
+      if (raw.isEmpty || raw == 'unavailable' || raw == 'null' || raw == 'nil') {
+        return '';
+      }
+      return raw;
+    } catch (_) {
+      return '';
+    }
+  }
+
+  final props = <String>[
+    'estimated-vf-fps',
+    'container-fps',
+    if (includeDimensions) 'video-params/w',
+    if (includeDimensions) 'video-params/h',
+  ];
+  final values = await Future.wait(props.map(readProp));
+
+  double parseFps(String raw) {
+    final v = double.tryParse(raw) ?? 0.0;
+    return v.isFinite && v > 0.5 && v <= 240.0 ? v : 0.0;
+  }
+
+  int parseDim(String raw) {
+    final v = (double.tryParse(raw) ?? 0.0).round();
+    return v > 0 ? v : 0;
+  }
+
+  final vfFps = parseFps(values[0]);
+  final containerFps = parseFps(values[1]);
+  final w = includeDimensions ? parseDim(values[2]) : 0;
+  final h = includeDimensions ? parseDim(values[3]) : 0;
+
+  return (
+    width: w,
+    height: h,
+    fps: vfFps > 0 ? vfFps : containerFps,
+  );
 }
 
 /// Reads and parses MKV / MP4 chapters directly from [platform]'s `chapter-list`.

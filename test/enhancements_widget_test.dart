@@ -8,9 +8,12 @@ import 'package:kineo/core/sources/epg_service.dart';
 import 'package:kineo/core/sources/live_engine.dart';
 import 'package:kineo/core/sources/source_manager.dart';
 import 'package:kineo/core/storage/storage_service.dart';
+import 'package:kineo/ui/pages/browse_page.dart';
 import 'package:kineo/ui/pages/duanju_page.dart';
+import 'package:kineo/ui/pages/home_page.dart';
 import 'package:kineo/ui/pages/live_page.dart';
 import 'package:kineo/ui/pages/settings_page.dart';
+import 'package:kineo/ui/shell/kineo_shell.dart';
 import 'package:kineo/ui/theme/kineo_theme.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
@@ -171,7 +174,9 @@ void main() {
     expect(find.text('已发现 1 个短剧源'), findsOneWidget);
     expect(find.text('逆袭人生80集'), findsAtLeastNWidgets(1));
 
-    // 2. SettingsPage renders VOD M3U8 Ad Filter, Default EPG, and Subtitle cache controls
+    // 2. SettingsPage renders Default EPG and About section (while omitting
+    //    removed VOD M3U8 Ad Filter section, default-on PanSou toggles, and
+    //    player-owned subtitle cache controls)
     await tester.pumpWidget(
       MaterialApp(
         theme: KineoTheme.dark(),
@@ -182,11 +187,16 @@ void main() {
     );
     await tester.pumpAndSettle();
     expect(find.text('默认 EPG 节目单'), findsOneWidget);
-    expect(find.text('VOD M3U8 去广告引擎'), findsOneWidget);
+    expect(find.text('VOD M3U8 去广告引擎'), findsNothing);
+    expect(find.text('启用 VOD M3U8 去广告过滤'), findsNothing);
+    expect(find.text('自定义广告分片关键词（逗号分隔）'), findsNothing);
+    expect(find.text('优先显示已绑定网盘'), findsNothing);
+    expect(find.text('自动测活过滤失效链接'), findsNothing);
     expect(
       find.byKey(const ValueKey('settings_clear_subtitle_cache_btn')),
-      findsOneWidget,
+      findsNothing,
     );
+    expect(find.byKey(const ValueKey('settings_about_section')), findsOneWidget);
 
     // 3. LivePage renders EPG program preview & executes batch probe showing 42ms badge
     await manager.addCustomLiveSource(
@@ -301,6 +311,190 @@ void main() {
     await tester.tap(probeBtn);
     await tester.pumpAndSettle();
     expect(find.byKey(const ValueKey('live_sort_latency_pill')), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets(
+      'KineoShell exposes dedicated 短剧 sidebar tab and HomePage 更多 buttons navigate to 片库 & 短剧',
+      (tester) async {
+    tester.view.physicalSize = const Size(1280, 900);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    SharedPreferences.setMockInitialValues({});
+    final tempDir = Directory.systemTemp.createTempSync('kineo_duanju_nav_');
+    addTearDown(() => tempDir.deleteSync(recursive: true));
+
+    final manager = (await tester.runAsync(() async {
+      final storage = StorageService(supportDirectory: tempDir);
+      await storage.init();
+      await storage.setDoubanScrapeEnabled(false);
+
+      const cmsSite = SiteConfig(
+        key: 'dj_nav_site',
+        name: '短剧导航站',
+        type: SiteType.cmsJson,
+        apiUrl: 'https://dj-nav.test/api',
+      );
+      await storage.saveSites([cmsSite]);
+      await storage.setActiveSiteKey('dj_nav_site');
+      await storage.writeHomeSnapshot(
+        'dj_nav_site',
+        const HomePageData(
+          categories: [
+            VodCategory(typeId: '1', typeName: '电影'),
+            VodCategory(typeId: '99', typeName: '短剧'),
+          ],
+          items: [
+            VodItem(
+              id: 'm1',
+              siteKey: 'dj_nav_site',
+              siteName: '短剧导航站',
+              title: '星海漫游',
+              remarks: 'HD',
+            ),
+          ],
+        ),
+      );
+
+      final cms = _StubCmsEngine(
+        homes: {
+          'dj_nav_site': const HomePageData(
+            categories: [
+              VodCategory(typeId: '1', typeName: '电影'),
+              VodCategory(typeId: '99', typeName: '短剧'),
+            ],
+            items: [
+              VodItem(
+                id: 'm1',
+                siteKey: 'dj_nav_site',
+                siteName: '短剧导航站',
+                title: '星海漫游',
+                remarks: 'HD',
+              ),
+            ],
+          ),
+        },
+        categories: {
+          'dj_nav_site::1::1': const [
+            VodItem(
+              id: 'm1',
+              siteKey: 'dj_nav_site',
+              siteName: '短剧导航站',
+              title: '星海漫游',
+              remarks: 'HD',
+            ),
+          ],
+          'dj_nav_site::99::1': const [
+            VodItem(
+              id: 'd1',
+              siteKey: 'dj_nav_site',
+              siteName: '短剧导航站',
+              title: '重生豪门千金',
+              remarks: '全80集',
+            ),
+          ],
+        },
+      );
+
+      final mgr = SourceManager(storage: storage, cmsEngine: cms);
+      await mgr.init();
+      return mgr;
+    }))!;
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: KineoTheme.dark(),
+        home: KineoShell(
+          sourceManager: manager,
+          debugDisableNativePlayer: true,
+        ),
+      ),
+    );
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+
+    // 1. HomePage replaces "短剧聚合" with "更多" in 热门推荐 header and displays 热门短剧 below.
+    expect(find.byType(HomePage), findsOneWidget);
+    expect(find.text('短剧聚合'), findsNothing);
+    expect(find.byKey(const ValueKey('home_browse_more_btn')), findsOneWidget);
+    expect(find.text('热门短剧'), findsOneWidget);
+    expect(find.byKey(const ValueKey('home_duanju_more_btn')), findsOneWidget);
+
+    // Scroll down to ensure the 热门短剧 section & card are in view.
+    await tester.scrollUntilVisible(
+      find.byKey(const ValueKey('home_duanju_dj_nav_site::d1')),
+      200,
+      scrollable: find.byType(Scrollable).first,
+    );
+    await tester.pump();
+    expect(find.text('重生豪门千金'), findsAtLeastNWidgets(1));
+
+    // 2. Clicking "更多" on 热门短剧 navigates to the dedicated 短剧 sidebar tab (index 2).
+    await tester.ensureVisible(
+      find.byKey(const ValueKey('home_duanju_more_btn')),
+    );
+    await tester.tap(find.byKey(const ValueKey('home_duanju_more_btn')));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(
+      tester.widget<IndexedStack>(find.byType(IndexedStack)).index,
+      2,
+    );
+    expect(find.byType(DuanjuPage), findsOneWidget);
+    expect(find.text('短剧聚合'), findsOneWidget);
+    // Dedicated sidebar tab has no route back arrow.
+    expect(
+      find.descendant(
+        of: find.byType(DuanjuPage),
+        matching: find.byIcon(Icons.arrow_back_rounded),
+      ),
+      findsNothing,
+    );
+
+    // 3. Return to Home via sidebar icon, then click 热门推荐's "更多" -> jumps to 片库 (index 1).
+    await tester.tap(find.byIcon(Icons.home_outlined));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(
+      tester.widget<IndexedStack>(find.byType(IndexedStack)).index,
+      0,
+    );
+
+    await tester.ensureVisible(
+      find.byKey(const ValueKey('home_browse_more_btn')),
+    );
+    await tester.tap(find.byKey(const ValueKey('home_browse_more_btn')));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(
+      tester.widget<IndexedStack>(find.byType(IndexedStack)).index,
+      1,
+    );
+    expect(find.byType(BrowsePage), findsOneWidget);
+    expect(tester.takeException(), isNull);
+
+    // 4. Verify mobile narrow viewport (390x844) renders 7-tab bottom bar,
+    // HomePage (with 热门推荐 + 热门短剧), and DuanjuPage with zero overflow.
+    tester.view.physicalSize = const Size(390, 844);
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: KineoTheme.dark(),
+        home: KineoShell(
+          key: const ValueKey('mobile_duanju_shell'),
+          sourceManager: manager,
+          debugDisableNativePlayer: true,
+        ),
+      ),
+    );
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(find.text('短剧'), findsOneWidget);
+    await tester.tap(find.text('短剧'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(find.byType(DuanjuPage), findsOneWidget);
     expect(tester.takeException(), isNull);
   });
 }
