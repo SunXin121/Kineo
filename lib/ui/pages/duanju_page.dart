@@ -3,18 +3,16 @@ import 'dart:async';
 import 'package:material_ui/material_ui.dart';
 
 import '../../core/models/playback_models.dart';
+import '../../core/models/site_config.dart';
 import '../../core/models/vod_item.dart';
-import '../../core/sources/duanju_engine.dart';
 import '../../core/sources/source_manager.dart';
 import '../theme/kineo_theme.dart';
 import '../widgets/poster_card.dart';
 import '../widgets/tv_focusable.dart';
 
-/// Dedicated Short Drama (短剧聚合) cinema discovery hub.
-/// Auto-detects short-drama categories across all enabled CMS and Pan HTML
-/// sites, aggregates deduplicated hot recommendations, supports per-source
-/// & sub-category infinite-scroll browsing, and searches across all discovered
-/// short-drama sources concurrently.
+/// Dedicated Short Drama (短剧专区) discovery page backed exclusively by
+/// user-configured [SourceManager.duanjuSources] (separated from regular VOD
+/// sites, mirroring how [LivePage] manages [SourceManager.liveSources]).
 class DuanjuPage extends StatefulWidget {
   const DuanjuPage({
     super.key,
@@ -42,19 +40,20 @@ class _DuanjuPageState extends State<DuanjuPage> {
   final ScrollController _scrollController = ScrollController();
   final TextEditingController _searchCtrl = TextEditingController();
 
-  List<DuanjuSourceInfo> _sources = const [];
+  int _selectedSourceIdx = 0;
+  List<VodCategory> _categories = const [];
+  List<VodItem> _homeItems = const [];
   final List<VodItem> _items = [];
-  int _selectedSourceIdx = -1; // -1 = aggregated hot recommends across all sources
-  String _selectedSubTypeId = '';
+  String _selectedTypeId = '';
   int _page = 1;
-  bool _isDetecting = false;
   bool _isLoading = false;
   bool _hasMore = false;
   String _error = '';
   int _requestSeq = 0;
-  String _lastSitesSig = '';
+  String _lastDuanjuSig = '';
+  String _loadedSourceKey = '';
 
-  // Remote short-drama source search state
+  // Remote search state across dedicated short-drama sources
   StreamSubscription<SearchChunk>? _searchSub;
   int _searchSeq = 0;
   String _searchDraft = '';
@@ -65,17 +64,21 @@ class _DuanjuPageState extends State<DuanjuPage> {
 
   bool get _isSearchMode => _activeSearchQuery.isNotEmpty;
 
-  String _computeSitesSig() => widget.sourceManager.sites
-      .map((s) => '${s.key}:${s.enabled}')
+  List<SiteConfig> get _enabledSources => widget.sourceManager.duanjuSources
+      .where((s) => s.enabled)
+      .toList(growable: false);
+
+  String _computeDuanjuSig() => widget.sourceManager.duanjuSources
+      .map((s) => '${s.key}:${s.enabled}:${s.apiUrl}:${s.name}')
       .join('|');
 
   @override
   void initState() {
     super.initState();
-    _lastSitesSig = _computeSitesSig();
+    _lastDuanjuSig = _computeDuanjuSig();
     widget.sourceManager.addListener(_onManagerChanged);
     _scrollController.addListener(_onScroll);
-    _detectAndLoad();
+    _syncAndLoad();
   }
 
   @override
@@ -90,125 +93,190 @@ class _DuanjuPageState extends State<DuanjuPage> {
 
   void _onManagerChanged() {
     if (!mounted) return;
-    final nextSig = _computeSitesSig();
-    if (nextSig != _lastSitesSig) {
-      _lastSitesSig = nextSig;
-      unawaited(_detectAndLoad());
+    final nextSig = _computeDuanjuSig();
+    if (nextSig != _lastDuanjuSig) {
+      _lastDuanjuSig = nextSig;
+      _syncAndLoad();
     }
   }
 
   void _onScroll() {
-    if (_isSearchMode || _selectedSourceIdx < 0 || _isLoading || !_hasMore) {
-      return;
-    }
+    if (_isSearchMode || _isLoading || !_hasMore) return;
     if (!_scrollController.hasClients) return;
+    final sources = _enabledSources;
+    if (sources.isEmpty) return;
+    final safeIdx = _selectedSourceIdx.clamp(0, sources.length - 1);
     final pos = _scrollController.position;
     if (pos.pixels >= pos.maxScrollExtent - 360) {
-      _loadSourcePage(append: true);
+      unawaited(
+        _loadCategoryPage(
+          sources[safeIdx],
+          _selectedTypeId,
+          append: true,
+        ),
+      );
     }
   }
 
-  Future<void> _detectAndLoad({bool forceRefresh = false}) async {
+  void _syncAndLoad({bool forceRefresh = false}) {
+    final sources = _enabledSources;
+    if (sources.isEmpty) {
+      _requestSeq++;
+      _searchSub?.cancel();
+      _searchSub = null;
+      setState(() {
+        _selectedSourceIdx = 0;
+        _loadedSourceKey = '';
+        _categories = const [];
+        _homeItems = const [];
+        _items.clear();
+        _selectedTypeId = '';
+        _page = 1;
+        _isLoading = false;
+        _hasMore = false;
+        _error = '';
+        _searchChunks.clear();
+        _isSearching = false;
+      });
+      return;
+    }
+
+    var safeIdx = _selectedSourceIdx.clamp(0, sources.length - 1);
+    if (_loadedSourceKey.isNotEmpty) {
+      final preservedIdx =
+          sources.indexWhere((s) => s.key == _loadedSourceKey);
+      if (preservedIdx >= 0) {
+        safeIdx = preservedIdx;
+      }
+    }
+
+    final target = sources[safeIdx];
+    if (_isSearchMode) {
+      setState(() => _selectedSourceIdx = safeIdx);
+      unawaited(_submitSearch(_activeSearchQuery));
+      return;
+    }
+
+    if (forceRefresh || target.key != _loadedSourceKey) {
+      unawaited(_loadSource(safeIdx, forceRefresh: forceRefresh));
+    } else {
+      setState(() => _selectedSourceIdx = safeIdx);
+    }
+  }
+
+  Future<void> _loadSource(int index, {bool forceRefresh = false}) async {
+    final sources = _enabledSources;
+    if (sources.isEmpty) return;
+    final safeIdx = index.clamp(0, sources.length - 1);
+    final source = sources[safeIdx];
     final seq = ++_requestSeq;
+
     setState(() {
-      _isDetecting = true;
+      _selectedSourceIdx = safeIdx;
+      _loadedSourceKey = source.key;
+      _categories = const [];
+      _homeItems = const [];
+      _items.clear();
+      _selectedTypeId = '';
+      _page = 1;
+      _isLoading = true;
+      _hasMore = false;
       _error = '';
     });
 
     try {
-      final detected = await widget.sourceManager
-          .detectDuanjuSources(forceRefresh: forceRefresh);
+      final home = await widget.sourceManager.loadDuanjuSourceHome(
+        source,
+        forceRefresh: forceRefresh,
+      );
       if (!mounted || seq != _requestSeq) return;
-      setState(() {
-        _sources = detected;
-        _isDetecting = false;
-        if (_selectedSourceIdx >= detected.length) {
-          _selectedSourceIdx = -1;
-          _selectedSubTypeId = '';
-        }
-      });
 
-      if (detected.isEmpty) {
-        _searchSub?.cancel();
-        _searchSub = null;
+      final dedupedHome = <VodItem>[];
+      final seen = <String>{};
+      for (final item in home.items) {
+        if (seen.add(item.vodKey)) {
+          dedupedHome.add(item);
+        }
+      }
+
+      if (dedupedHome.isNotEmpty || home.categories.isEmpty) {
         setState(() {
-          _items.clear();
-          _searchChunks.clear();
-          _isSearching = false;
-          _hasMore = false;
+          _categories = home.categories;
+          _homeItems = List<VodItem>.unmodifiable(dedupedHome);
+          _items
+            ..clear()
+            ..addAll(dedupedHome);
+          _selectedTypeId = '';
+          _page = 1;
+          _hasMore = dedupedHome.isNotEmpty && source.type != SiteType.panHtml;
+          _isLoading = false;
         });
         return;
       }
 
-      if (_isSearchMode) {
-        await _submitSearch(_activeSearchQuery);
-        return;
-      }
-
-      if (_selectedSourceIdx < 0) {
-        await _loadAggregatedRecommends(forceRefresh: forceRefresh);
-      } else {
-        await _loadSourcePage(append: false);
-      }
+      // Source returned category list without home feed items -> auto-load category #1.
+      final firstCat = home.categories.first;
+      setState(() {
+        _categories = home.categories;
+        _homeItems = const [];
+        _selectedTypeId = firstCat.typeId;
+        _page = 1;
+        _hasMore = true;
+      });
+      await _loadCategoryPage(
+        source,
+        firstCat.typeId,
+        append: false,
+        seqOverride: seq,
+      );
     } catch (e) {
       if (!mounted || seq != _requestSeq) return;
       setState(() {
-        _isDetecting = false;
-        _error = '扫描短剧源失败：$e';
+        _isLoading = false;
+        _hasMore = false;
+        _error = '加载短剧源「${source.name}」失败：$e';
       });
     }
   }
 
-  Future<void> _loadAggregatedRecommends({bool forceRefresh = false}) async {
-    final seq = ++_requestSeq;
-    setState(() {
-      _selectedSourceIdx = -1;
-      _selectedSubTypeId = '';
-      _isLoading = true;
-      _error = '';
-      _hasMore = false;
-    });
+  Future<void> _selectCategory(String typeId) async {
+    final sources = _enabledSources;
+    if (sources.isEmpty) return;
+    final safeIdx = _selectedSourceIdx.clamp(0, sources.length - 1);
+    final source = sources[safeIdx];
 
-    try {
-      final list = await widget.sourceManager.loadDuanjuRecommends(
-        limit: 36,
-        forceRefresh: forceRefresh,
-      );
-      if (!mounted || seq != _requestSeq) return;
+    if (typeId.isEmpty && _homeItems.isNotEmpty) {
+      _requestSeq++;
       setState(() {
+        _selectedTypeId = '';
+        _page = 1;
+        _error = '';
+        _isLoading = false;
+        _hasMore = source.type != SiteType.panHtml;
         _items
           ..clear()
-          ..addAll(list);
-        _isLoading = false;
+          ..addAll(_homeItems);
       });
-    } catch (e) {
-      if (!mounted || seq != _requestSeq) return;
-      setState(() {
-        _isLoading = false;
-        _error = '加载热门短剧失败：$e';
-      });
-    }
-  }
-
-  Future<void> _selectSource(int idx, {String subTypeId = ''}) async {
-    if (idx < 0 || idx >= _sources.length) {
-      await _loadAggregatedRecommends();
       return;
     }
+
     setState(() {
-      _selectedSourceIdx = idx;
-      _selectedSubTypeId = subTypeId;
+      _selectedTypeId = typeId;
       _page = 1;
       _hasMore = true;
+      _error = '';
     });
-    await _loadSourcePage(append: false);
+    await _loadCategoryPage(source, typeId, append: false);
   }
 
-  Future<void> _loadSourcePage({required bool append}) async {
-    if (_selectedSourceIdx < 0 || _selectedSourceIdx >= _sources.length) return;
-    final src = _sources[_selectedSourceIdx];
+  Future<void> _loadCategoryPage(
+    SiteConfig source,
+    String typeId, {
+    required bool append,
+    int? seqOverride,
+  }) async {
     final nextPage = append ? _page + 1 : 1;
-    final seq = ++_requestSeq;
+    final seq = seqOverride ?? ++_requestSeq;
 
     setState(() {
       _isLoading = true;
@@ -217,8 +285,8 @@ class _DuanjuPageState extends State<DuanjuPage> {
 
     try {
       final list = await widget.sourceManager.loadDuanjuPage(
-        src,
-        typeId: _selectedSubTypeId.isNotEmpty ? _selectedSubTypeId : src.typeId,
+        source,
+        typeId: typeId,
         page: nextPage,
       );
       if (!mounted || seq != _requestSeq) return;
@@ -241,7 +309,7 @@ class _DuanjuPageState extends State<DuanjuPage> {
       setState(() {
         _isLoading = false;
         _hasMore = false;
-        if (!append) _error = '加载「${src.siteName}」短剧失败：$e';
+        if (!append) _error = '加载「${source.name}」短剧失败：$e';
       });
     }
   }
@@ -260,12 +328,10 @@ class _DuanjuPageState extends State<DuanjuPage> {
       _searchChunks.clear();
       _searchSourceFilterKey = '';
     });
-    if (_items.isEmpty && _sources.isNotEmpty && !_isLoading) {
-      if (_selectedSourceIdx < 0) {
-        unawaited(_loadAggregatedRecommends());
-      } else {
-        unawaited(_loadSourcePage(append: false));
-      }
+    final sources = _enabledSources;
+    if (_items.isEmpty && sources.isNotEmpty && !_isLoading) {
+      final safeIdx = _selectedSourceIdx.clamp(0, sources.length - 1);
+      unawaited(_loadSource(safeIdx));
     }
   }
 
@@ -295,19 +361,7 @@ class _DuanjuPageState extends State<DuanjuPage> {
       _searchSourceFilterKey = '';
     });
 
-    var sources = _sources;
-    if (sources.isEmpty) {
-      try {
-        sources = await widget.sourceManager.detectDuanjuSources();
-        if (!mounted || seq != _searchSeq) return;
-        setState(() => _sources = sources);
-      } catch (_) {
-        if (!mounted || seq != _searchSeq) return;
-        setState(() => _isSearching = false);
-        return;
-      }
-    }
-
+    final sources = _enabledSources;
     if (sources.isEmpty) {
       if (mounted && seq == _searchSeq) {
         setState(() => _isSearching = false);
@@ -315,19 +369,14 @@ class _DuanjuPageState extends State<DuanjuPage> {
       return;
     }
 
-    // Prioritize the currently browsed short-drama source first while searching
-    // all discovered short-drama sources concurrently.
-    final orderedSources = <DuanjuSourceInfo>[];
-    if (_selectedSourceIdx >= 0 && _selectedSourceIdx < sources.length) {
-      orderedSources.add(sources[_selectedSourceIdx]);
-      for (var i = 0; i < sources.length; i++) {
-        if (i != _selectedSourceIdx) {
-          orderedSources.add(sources[i]);
-        }
-      }
-    } else {
-      orderedSources.addAll(sources);
-    }
+    // Prioritize the currently selected short-drama source first while
+    // searching all configured short-drama sources concurrently.
+    final safeIdx = _selectedSourceIdx.clamp(0, sources.length - 1);
+    final orderedSources = <SiteConfig>[
+      sources[safeIdx],
+      for (var i = 0; i < sources.length; i++)
+        if (i != safeIdx) sources[i],
+    ];
 
     _searchSub = widget.sourceManager
         .searchDuanjuSources(kw, sources: orderedSources)
@@ -388,6 +437,23 @@ class _DuanjuPageState extends State<DuanjuPage> {
       return;
     }
     (widget.onPlayShortDrama ?? widget.onOpenDetail)(list[index]);
+  }
+
+  void _handleRefresh() {
+    if (_isSearchMode) {
+      unawaited(_submitSearch(_activeSearchQuery));
+      return;
+    }
+    final sources = _enabledSources;
+    if (sources.isEmpty) return;
+    final safeIdx = _selectedSourceIdx.clamp(0, sources.length - 1);
+    if (_selectedTypeId.isEmpty) {
+      unawaited(_loadSource(safeIdx, forceRefresh: true));
+    } else {
+      unawaited(
+        _loadCategoryPage(sources[safeIdx], _selectedTypeId, append: false),
+      );
+    }
   }
 
   Widget _buildSearchField(KineoPalette p) {
@@ -464,10 +530,9 @@ class _DuanjuPageState extends State<DuanjuPage> {
     final p = context.kineo;
     final isWide = KineoBreakpoints.isWide(context);
     final viewPadding = MediaQuery.paddingOf(context);
-    final activeSource = (_selectedSourceIdx >= 0 &&
-            _selectedSourceIdx < _sources.length)
-        ? _sources[_selectedSourceIdx]
-        : null;
+    final sources = _enabledSources;
+    final safeSourceIdx =
+        sources.isEmpty ? 0 : _selectedSourceIdx.clamp(0, sources.length - 1);
     final allSearchItems =
         _isSearchMode ? _collectSearchResults() : const <VodItem>[];
     final visibleItems = _isSearchMode
@@ -508,14 +573,14 @@ class _DuanjuPageState extends State<DuanjuPage> {
                       Icon(Icons.bolt_rounded, color: p.red, size: 22),
                       const SizedBox(width: 6),
                       Text(
-                        '短剧聚合',
+                        '短剧专区',
                         style: TextStyle(
                           color: p.textPrimary,
                           fontSize: isWide ? 20 : 18,
                           fontWeight: FontWeight.w800,
                         ),
                       ),
-                      if (_sources.isNotEmpty) ...[
+                      if (sources.isNotEmpty) ...[
                         const SizedBox(width: 8),
                         Flexible(
                           child: Container(
@@ -529,7 +594,7 @@ class _DuanjuPageState extends State<DuanjuPage> {
                               borderRadius: BorderRadius.circular(20),
                             ),
                             child: Text(
-                              '已发现 ${_sources.length} 个短剧源',
+                              '${sources.length} 个短剧源',
                               maxLines: 1,
                               overflow: TextOverflow.ellipsis,
                               style: TextStyle(
@@ -544,7 +609,7 @@ class _DuanjuPageState extends State<DuanjuPage> {
                     ],
                   ),
                 ),
-                if (isWide)
+                if (isWide && (sources.isNotEmpty || _isSearchMode))
                   SizedBox(
                     width: 248,
                     height: 36,
@@ -575,41 +640,41 @@ class _DuanjuPageState extends State<DuanjuPage> {
                     ),
                   ),
                 ],
-                const SizedBox(width: 8),
-                OutlinedButton.icon(
-                  key: const ValueKey('duanju_rescan_btn'),
-                  style: isWide
-                      ? null
-                      : OutlinedButton.styleFrom(
-                          visualDensity: VisualDensity.compact,
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 10,
-                            vertical: 6,
+                if (sources.isNotEmpty) ...[
+                  const SizedBox(width: 8),
+                  OutlinedButton.icon(
+                    key: const ValueKey('duanju_refresh_btn'),
+                    style: isWide
+                        ? null
+                        : OutlinedButton.styleFrom(
+                            visualDensity: VisualDensity.compact,
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 10,
+                              vertical: 6,
+                            ),
+                            minimumSize: const Size(0, 34),
                           ),
-                          minimumSize: const Size(0, 34),
-                        ),
-                  onPressed: _isDetecting
-                      ? null
-                      : () => _detectAndLoad(forceRefresh: true),
-                  icon: _isDetecting
-                      ? SizedBox(
-                          width: 14,
-                          height: 14,
-                          child: CircularProgressIndicator(
-                            strokeWidth: 2,
-                            color: p.red,
-                          ),
-                        )
-                      : const Icon(Icons.radar_rounded, size: 16),
-                  label: Text(
-                    _isDetecting ? '扫描中...' : '重新扫描',
-                    style: isWide ? null : const TextStyle(fontSize: 12.5),
+                    onPressed: _isLoading ? null : _handleRefresh,
+                    icon: _isLoading && !_isSearchMode
+                        ? SizedBox(
+                            width: 14,
+                            height: 14,
+                            child: CircularProgressIndicator(
+                              strokeWidth: 2,
+                              color: p.red,
+                            ),
+                          )
+                        : const Icon(Icons.refresh_rounded, size: 16),
+                    label: Text(
+                      '刷新',
+                      style: isWide ? null : const TextStyle(fontSize: 12.5),
+                    ),
                   ),
-                ),
+                ],
               ],
             ),
 
-            if (!isWide && (_sources.isNotEmpty || _isSearchMode)) ...[
+            if (!isWide && (sources.isNotEmpty || _isSearchMode)) ...[
               const SizedBox(height: 10),
               SizedBox(
                 height: 38,
@@ -635,7 +700,7 @@ class _DuanjuPageState extends State<DuanjuPage> {
                   Expanded(
                     child: Text(
                       _isSearching
-                          ? '正在搜索 ${_sources.length} 个短剧源「$_activeSearchQuery」· 已找到 ${allSearchItems.length} 部'
+                          ? '正在搜索 ${sources.length} 个短剧源「$_activeSearchQuery」· 已找到 ${allSearchItems.length} 部'
                           : '搜索「$_activeSearchQuery」· 共找到 ${allSearchItems.length} 部短剧'
                               '${_searchChunks.isNotEmpty ? '（${_searchChunks.length} 个源）' : ''}',
                       maxLines: 1,
@@ -659,7 +724,7 @@ class _DuanjuPageState extends State<DuanjuPage> {
                       minimumSize: const Size(0, 28),
                     ),
                     onPressed: _clearSearch,
-                    child: const Text('返回推荐', style: TextStyle(fontSize: 12)),
+                    child: const Text('返回短剧', style: TextStyle(fontSize: 12)),
                   ),
                 ],
               ),
@@ -706,7 +771,7 @@ class _DuanjuPageState extends State<DuanjuPage> {
                   ),
                 ),
               ],
-            ] else if (_sources.isNotEmpty) ...[
+            ] else if (sources.isNotEmpty) ...[
               const SizedBox(height: 12),
               SizedBox(
                 height: 44,
@@ -714,43 +779,27 @@ class _DuanjuPageState extends State<DuanjuPage> {
                   scrollDirection: Axis.horizontal,
                   addAutomaticKeepAlives: false,
                   padding: const EdgeInsets.symmetric(vertical: 4),
-                  itemCount: _sources.length + 1,
+                  itemCount: sources.length,
                   separatorBuilder: (_, _) => const SizedBox(width: 8),
                   itemBuilder: (_, idx) {
-                    if (idx == 0) {
-                      return KineoFocusPill(
-                        key: const ValueKey('duanju_src_all'),
-                        label: '热门聚合',
-                        selected: _selectedSourceIdx == -1,
-                        fontSize: 12.5,
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 14,
-                          vertical: 7,
-                        ),
-                        onSelect: () => _loadAggregatedRecommends(),
-                      );
-                    }
-                    final i = idx - 1;
                     return KineoFocusPill(
-                      key: ValueKey('duanju_src_$i'),
-                      label:
-                          '${_sources[i].siteName} · ${_sources[i].typeName}',
-                      selected: _selectedSourceIdx == i,
+                      key: ValueKey('duanju_src_$idx'),
+                      label: sources[idx].name,
+                      selected: safeSourceIdx == idx,
+                      autoSelectOnFocus: false,
                       fontSize: 12.5,
                       padding: const EdgeInsets.symmetric(
                         horizontal: 14,
                         vertical: 7,
                       ),
-                      onSelect: () => _selectSource(i),
+                      onSelect: () => _loadSource(idx),
                     );
                   },
                 ),
               ),
             ],
 
-            if (!_isSearchMode &&
-                activeSource != null &&
-                activeSource.subCategories.isNotEmpty) ...[
+            if (!_isSearchMode && _categories.isNotEmpty) ...[
               const SizedBox(height: 6),
               SizedBox(
                 height: 38,
@@ -758,37 +807,38 @@ class _DuanjuPageState extends State<DuanjuPage> {
                   scrollDirection: Axis.horizontal,
                   addAutomaticKeepAlives: false,
                   padding: const EdgeInsets.symmetric(vertical: 3),
-                  itemCount: activeSource.subCategories.length + 1,
+                  itemCount: _homeItems.isNotEmpty
+                      ? _categories.length + 1
+                      : _categories.length,
                   separatorBuilder: (_, _) => const SizedBox(width: 6),
                   itemBuilder: (_, idx) {
-                    if (idx == 0) {
+                    if (_homeItems.isNotEmpty && idx == 0) {
                       return KineoFocusPill(
-                        label: activeSource.typeName,
-                        selected: _selectedSubTypeId.isEmpty,
+                        key: const ValueKey('duanju_cat_all'),
+                        label: '全部',
+                        selected: _selectedTypeId.isEmpty,
                         fontSize: 11.5,
                         selectedColor: p.secondarySelectedBg,
                         padding: const EdgeInsets.symmetric(
                           horizontal: 12,
                           vertical: 5,
                         ),
-                        onSelect: () =>
-                            _selectSource(_selectedSourceIdx, subTypeId: ''),
+                        onSelect: () => _selectCategory(''),
                       );
                     }
-                    final sub = activeSource.subCategories[idx - 1];
+                    final cat =
+                        _categories[_homeItems.isNotEmpty ? idx - 1 : idx];
                     return KineoFocusPill(
-                      label: sub.typeName,
-                      selected: _selectedSubTypeId == sub.typeId,
+                      key: ValueKey('duanju_cat_${cat.typeId}'),
+                      label: cat.typeName,
+                      selected: _selectedTypeId == cat.typeId,
                       fontSize: 11.5,
                       selectedColor: p.secondarySelectedBg,
                       padding: const EdgeInsets.symmetric(
                         horizontal: 12,
                         vertical: 5,
                       ),
-                      onSelect: () => _selectSource(
-                        _selectedSourceIdx,
-                        subTypeId: sub.typeId,
-                      ),
+                      onSelect: () => _selectCategory(cat.typeId),
                     );
                   },
                 ),
@@ -798,7 +848,7 @@ class _DuanjuPageState extends State<DuanjuPage> {
             const SizedBox(height: 14),
 
             Expanded(
-              child: _buildBody(p, isWide, visibleItems),
+              child: _buildBody(p, isWide, sources, visibleItems),
             ),
           ],
         ),
@@ -806,19 +856,55 @@ class _DuanjuPageState extends State<DuanjuPage> {
     );
   }
 
-  Widget _buildBody(KineoPalette p, bool isWide, List<VodItem> visibleItems) {
-    if (_isDetecting && _items.isEmpty && !_isSearchMode) {
+  Widget _buildBody(
+    KineoPalette p,
+    bool isWide,
+    List<SiteConfig> sources,
+    List<VodItem> visibleItems,
+  ) {
+    if (sources.isEmpty) {
       return Center(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            CircularProgressIndicator(color: p.red),
-            const SizedBox(height: 14),
-            Text(
-              '正在并发嗅探站源中的短剧分类...',
-              style: TextStyle(color: p.textSecondary, fontSize: 13.5),
-            ),
-          ],
+        child: Padding(
+          padding: const EdgeInsets.all(28),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(Icons.bolt_rounded, color: p.textMuted, size: 48),
+              const SizedBox(height: 12),
+              Text(
+                '尚未添加短剧源',
+                style: TextStyle(
+                  color: p.textPrimary,
+                  fontSize: 16.5,
+                  fontWeight: FontWeight.w700,
+                ),
+              ),
+              const SizedBox(height: 6),
+              Text(
+                '请在设置中添加短剧源，或将已有站源移至短剧源',
+                textAlign: TextAlign.center,
+                style: TextStyle(
+                  color: p.textSecondary,
+                  fontSize: 13,
+                ),
+              ),
+              if (widget.onGoSettings != null) ...[
+                const SizedBox(height: 16),
+                FilledButton.icon(
+                  key: const ValueKey('duanju_go_settings_btn'),
+                  onPressed: () {
+                    if (widget.showBackButton &&
+                        Navigator.of(context).canPop()) {
+                      Navigator.of(context).pop();
+                    }
+                    widget.onGoSettings!.call();
+                  },
+                  icon: const Icon(Icons.settings_rounded, size: 16),
+                  label: const Text('前往设置添加短剧源'),
+                ),
+              ],
+            ],
+          ),
         ),
       );
     }
@@ -837,59 +923,11 @@ class _DuanjuPageState extends State<DuanjuPage> {
             ),
             const SizedBox(height: 14),
             OutlinedButton.icon(
-              onPressed: () => _detectAndLoad(forceRefresh: true),
+              onPressed: _handleRefresh,
               icon: const Icon(Icons.refresh_rounded, size: 16),
               label: const Text('重试'),
             ),
           ],
-        ),
-      );
-    }
-
-    if (_sources.isEmpty) {
-      return Center(
-        child: Padding(
-          padding: const EdgeInsets.all(28),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Icon(Icons.bolt_rounded, color: p.textMuted, size: 48),
-              const SizedBox(height: 12),
-              Text(
-                '暂未发现包含短剧分类的站源',
-                style: TextStyle(
-                  color: p.textPrimary,
-                  fontSize: 16.5,
-                  fontWeight: FontWeight.w700,
-                ),
-              ),
-              const SizedBox(height: 16),
-              Wrap(
-                spacing: 10,
-                runSpacing: 8,
-                alignment: WrapAlignment.center,
-                children: [
-                  OutlinedButton.icon(
-                    onPressed: () => _detectAndLoad(forceRefresh: true),
-                    icon: const Icon(Icons.radar_rounded, size: 16),
-                    label: const Text('重新扫描'),
-                  ),
-                  if (widget.onGoSettings != null)
-                    FilledButton.icon(
-                      onPressed: () {
-                        if (widget.showBackButton &&
-                            Navigator.of(context).canPop()) {
-                          Navigator.of(context).pop();
-                        }
-                        widget.onGoSettings!.call();
-                      },
-                      icon: const Icon(Icons.settings_rounded, size: 16),
-                      label: const Text('前往设置导入站源'),
-                    ),
-                ],
-              ),
-            ],
-          ),
         ),
       );
     }
@@ -903,7 +941,7 @@ class _DuanjuPageState extends State<DuanjuPage> {
               CircularProgressIndicator(color: p.red),
               const SizedBox(height: 14),
               Text(
-                '正在并发搜索 ${_sources.length} 个短剧源「$_activeSearchQuery」...',
+                '正在并发搜索 ${sources.length} 个短剧源「$_activeSearchQuery」...',
                 textAlign: TextAlign.center,
                 style: TextStyle(color: p.textSecondary, fontSize: 13.5),
               ),
@@ -927,7 +965,7 @@ class _DuanjuPageState extends State<DuanjuPage> {
               OutlinedButton.icon(
                 onPressed: _clearSearch,
                 icon: const Icon(Icons.close_rounded, size: 16),
-                label: const Text('返回热门短剧'),
+                label: const Text('返回短剧列表'),
               ),
             ],
           ),
@@ -940,7 +978,7 @@ class _DuanjuPageState extends State<DuanjuPage> {
       if (visibleItems.isEmpty) {
         return Center(
           child: Text(
-            '当前短剧分类暂无片单',
+            '当前短剧源暂无片单',
             style: TextStyle(color: p.textSecondary, fontSize: 13.5),
           ),
         );

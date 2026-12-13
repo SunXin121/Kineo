@@ -44,7 +44,11 @@ class DefaultSubscriptionBootstrap {
         b64,
         baseUrl: url.isNotEmpty ? url : null,
       );
-      if (result.sites.isEmpty) return false;
+      if (result.sites.isEmpty &&
+          result.duanjuSources.isEmpty &&
+          result.lives.isEmpty) {
+        return false;
+      }
       return await _mergeBuiltinSubscription(manager, result, url: url);
     } catch (_) {
       return false;
@@ -78,7 +82,9 @@ class DefaultSubscriptionBootstrap {
     final shouldMigrateUrl =
         url.isNotEmpty && isOfficialBuiltinSubUrl(currentSub, url) && currentSub != url;
 
-    if (manager.sites.isEmpty) {
+    if (manager.sites.isEmpty &&
+        manager.duanjuSources.isEmpty &&
+        manager.liveSources.isEmpty) {
       await manager.applySubscriptionResult(
         result,
         subscriptionUrl: shouldMigrateUrl || currentSub.isEmpty ? url : null,
@@ -117,6 +123,32 @@ class DefaultSubscriptionBootstrap {
       }
     }
 
+    final existingDuanjuByKey = <String, SiteConfig>{
+      for (final s in manager.duanjuSources) s.key: s,
+    };
+    var duanjuChanged = false;
+    final mergedDuanju = <SiteConfig>[];
+    final builtinDuanjuKeys = <String>{};
+    for (final builtin in result.duanjuSources) {
+      builtinDuanjuKeys.add(builtin.key);
+      final prev = existingDuanjuByKey[builtin.key];
+      if (prev == null) {
+        duanjuChanged = true;
+        mergedDuanju.add(builtin);
+      } else {
+        final updated = builtin.copyWith(enabled: prev.enabled);
+        if (_siteDiffers(prev, updated)) {
+          duanjuChanged = true;
+        }
+        mergedDuanju.add(updated);
+      }
+    }
+    for (final prev in manager.duanjuSources) {
+      if (!builtinDuanjuKeys.contains(prev.key)) {
+        mergedDuanju.add(prev);
+      }
+    }
+
     final existingLiveUrls = {for (final l in manager.liveSources) l.url};
     final mergedLives = List<LiveSourceConfig>.from(manager.liveSources);
     var livesChanged = false;
@@ -127,10 +159,13 @@ class DefaultSubscriptionBootstrap {
       }
     }
 
-    if (!changed && !livesChanged && !shouldMigrateUrl) return false;
+    if (!changed && !duanjuChanged && !livesChanged && !shouldMigrateUrl) {
+      return false;
+    }
 
     await manager.applyMergedBuiltinSubscription(
-      sites: mergedSites,
+      sites: changed ? mergedSites : const [],
+      duanjuSources: duanjuChanged ? mergedDuanju : null,
       lives: livesChanged ? mergedLives : null,
       subscriptionUrl: shouldMigrateUrl ? url : null,
     );
@@ -168,7 +203,9 @@ class DefaultSubscriptionBootstrap {
     try {
       final fetcher = remoteFetcher ?? manager.subscriptionLoader.loadFromUrl;
       final result = await fetcher(url);
-      if (result.sites.isEmpty) {
+      if (result.sites.isEmpty &&
+          result.duanjuSources.isEmpty &&
+          result.lives.isEmpty) {
         return false;
       }
       return await _mergeBuiltinSubscription(manager, result, url: url);

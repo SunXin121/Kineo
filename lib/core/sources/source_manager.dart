@@ -119,6 +119,9 @@ class SourceManager extends ChangeNotifier {
   List<SiteConfig>? _unmodifiableSitesCache;
   List<SiteConfig>? _allBrowsableSitesCache;
   Map<String, SiteConfig>? _sitesByKeyCache;
+  List<SiteConfig> _duanjuSources = const [];
+  List<SiteConfig>? _unmodifiableDuanjuSourcesCache;
+  Map<String, SiteConfig>? _duanjuSourcesByKeyCache;
   List<LiveSourceConfig> _liveSources = const [];
   List<LiveSourceConfig>? _unmodifiableLiveSourcesCache;
   String _activeSiteKey = '';
@@ -143,6 +146,14 @@ class SourceManager extends ChangeNotifier {
     _sitesByKeyCache = null;
   }
 
+  void _updateDuanjuSources(List<SiteConfig> next) {
+    _duanjuSources = next;
+    _unmodifiableDuanjuSourcesCache = null;
+    _duanjuSourcesByKeyCache = null;
+    _duanjuEngine.invalidateCache();
+    _duanjuCacheVersion++;
+  }
+
   void _updateLiveSources(List<LiveSourceConfig> next) {
     _liveSources = next;
     _unmodifiableLiveSourcesCache = null;
@@ -151,6 +162,11 @@ class SourceManager extends ChangeNotifier {
   Map<String, SiteConfig> get _sitesByKey =>
       _sitesByKeyCache ??= <String, SiteConfig>{
         for (final s in _sites) s.key: s,
+      };
+
+  Map<String, SiteConfig> get _duanjuSourcesByKey =>
+      _duanjuSourcesByKeyCache ??= <String, SiteConfig>{
+        for (final s in _duanjuSources) s.key: s,
       };
 
   PanResolver get panResolver => _panResolver;
@@ -247,25 +263,18 @@ class SourceManager extends ChangeNotifier {
   }
 
   int _duanjuCacheVersion = 0;
-  String _lastDetectedDuanjuSig = '';
   int get duanjuCacheVersion => _duanjuCacheVersion;
 
-  Future<List<DuanjuSourceInfo>> detectDuanjuSources({
+  Future<HomePageData> loadDuanjuSourceHome(
+    SiteConfig source, {
     bool forceRefresh = false,
-  }) async {
-    final detected = await _duanjuEngine.detectSources(
-      _sites,
+    bool allowNetwork = true,
+  }) {
+    return _duanjuEngine.fetchSourceHome(
+      source,
       forceRefresh: forceRefresh,
+      allowNetwork: allowNetwork,
     );
-    final nextSig = detected
-        .map((d) => '${d.siteKey}:${d.typeId}:${d.subCategories.length}')
-        .join('|');
-    if (forceRefresh || nextSig != _lastDetectedDuanjuSig) {
-      _lastDetectedDuanjuSig = nextSig;
-      _duanjuCacheVersion++;
-      notifyListeners();
-    }
-    return detected;
   }
 
   Future<List<VodItem>> loadDuanjuRecommends({
@@ -274,7 +283,7 @@ class SourceManager extends ChangeNotifier {
     bool allowNetworkProbe = true,
   }) {
     return _duanjuEngine.fetchRecommends(
-      _sites,
+      _duanjuSources,
       limit: limit,
       forceRefresh: forceRefresh,
       allowNetworkProbe: allowNetworkProbe,
@@ -282,95 +291,28 @@ class SourceManager extends ChangeNotifier {
   }
 
   Future<List<VodItem>> loadDuanjuPage(
-    DuanjuSourceInfo source, {
-    String? typeId,
+    SiteConfig source, {
+    String typeId = '',
     int page = 1,
-  }) async {
-    final site = _findSiteByKey(source.siteKey);
-    if (site == null) return const [];
-    final effectiveTypeId =
-        (typeId != null && typeId.trim().isNotEmpty) ? typeId.trim() : source.typeId;
-    return _duanjuEngine.fetchPage(site, effectiveTypeId, page: page);
+  }) {
+    return _duanjuEngine.fetchPage(source, typeId, page: page);
   }
 
-  /// Concurrently searches discovered short-drama sources for [keyword].
-  /// When [sources] is omitted, detects enabled short-drama sources first.
+  /// Concurrently searches configured dedicated short-drama sources for [keyword].
   Stream<SearchChunk> searchDuanjuSources(
     String keyword, {
-    List<DuanjuSourceInfo>? sources,
+    List<SiteConfig>? sources,
     int concurrency = 4,
   }) {
     final kw = keyword.trim();
     if (kw.isEmpty) {
       return const Stream<SearchChunk>.empty();
     }
-    if (sources != null) {
-      return _duanjuEngine.searchSources(
-        _sites,
-        sources,
-        kw,
-        concurrency: concurrency,
-      );
-    }
-
-    final controller = StreamController<SearchChunk>();
-    StreamSubscription<SearchChunk>? innerSub;
-    var cancelled = false;
-    controller.onCancel = () {
-      cancelled = true;
-      innerSub?.cancel();
-    };
-
-    () async {
-      try {
-        final detected = await detectDuanjuSources();
-        if (cancelled || controller.isClosed) return;
-        if (detected.isEmpty) {
-          controller.add(
-            const SearchChunk(
-              siteKey: '',
-              siteName: '',
-              isPanSite: false,
-              items: [],
-              completed: true,
-            ),
-          );
-          await controller.close();
-          return;
-        }
-        innerSub = _duanjuEngine
-            .searchSources(
-              _sites,
-              detected,
-              kw,
-              concurrency: concurrency,
-            )
-            .listen(
-              (chunk) {
-                if (!cancelled && !controller.isClosed) {
-                  controller.add(chunk);
-                }
-              },
-              onError: (Object err, StackTrace st) {
-                if (!cancelled && !controller.isClosed) {
-                  controller.addError(err, st);
-                }
-              },
-              onDone: () {
-                if (!controller.isClosed) {
-                  controller.close();
-                }
-              },
-            );
-      } catch (e, st) {
-        if (!cancelled && !controller.isClosed) {
-          controller.addError(e, st);
-          await controller.close();
-        }
-      }
-    }();
-
-    return controller.stream;
+    return _duanjuEngine.searchSources(
+      sources ?? _duanjuSources,
+      kw,
+      concurrency: concurrency,
+    );
   }
 
   /// Expands a cloud share link (e.g. from PanSou or direct URL paste) into a
@@ -455,8 +397,20 @@ class SourceManager extends ChangeNotifier {
         ..._sites,
       ]);
 
+  /// Dedicated short-drama sources managed separately from regular VOD [sites].
+  List<SiteConfig> get duanjuSources => _unmodifiableDuanjuSourcesCache ??=
+      List<SiteConfig>.unmodifiable(_duanjuSources);
+
   List<LiveSourceConfig> get liveSources => _unmodifiableLiveSourcesCache ??=
       List<LiveSourceConfig>.unmodifiable(_liveSources);
+
+  /// Returns `true` when [siteKey] belongs to a configured dedicated short-drama
+  /// source in [duanjuSources].
+  bool isDuanjuSiteKey(String siteKey) {
+    final trimmed = siteKey.trim();
+    if (trimmed.isEmpty) return false;
+    return _duanjuSourcesByKey.containsKey(trimmed);
+  }
   String get activeSiteKey => _activeSiteKey;
   HomePageData get homeData => _homeData;
   bool get isLoadingHome => _isLoadingHome;
@@ -482,7 +436,7 @@ class SourceManager extends ChangeNotifier {
     if (trimmed == 'pansou' || trimmed.startsWith('pansou:')) {
       return true;
     }
-    final matched = _sitesByKey[trimmed];
+    final matched = _sitesByKey[trimmed] ?? _duanjuSourcesByKey[trimmed];
     if (matched != null) return matched.type == SiteType.panHtml;
     if (isWoggPrioritySite(siteName: trimmed, siteKey: trimmed)) {
       return true;
@@ -510,6 +464,14 @@ class SourceManager extends ChangeNotifier {
       _sortSitesByOrder(
         storage
             .getSites()
+            .where((s) => !DoubanDiscoveryEngine.isDoubanSiteKey(s.key))
+            .toList(),
+      ),
+    );
+    _updateDuanjuSources(
+      _sortSitesByOrder(
+        storage
+            .getDuanjuSources()
             .where((s) => !DoubanDiscoveryEngine.isDoubanSiteKey(s.key))
             .toList(),
       ),
@@ -551,6 +513,14 @@ class SourceManager extends ChangeNotifier {
             .toList(),
       ),
     );
+    _updateDuanjuSources(
+      _sortSitesByOrder(
+        storage
+            .getDuanjuSources()
+            .where((s) => !DoubanDiscoveryEngine.isDoubanSiteKey(s.key))
+            .toList(),
+      ),
+    );
     _updateLiveSources(storage.getLiveSources());
     _themeMode = storage.themeMode;
     _activeSiteKey = storage.activeSiteKey.trim();
@@ -565,8 +535,6 @@ class SourceManager extends ChangeNotifier {
     _pansouService.clearToken();
     _pancheckService.clearCache();
     _epgService.clearMemoryCache();
-    _duanjuEngine.invalidateCache();
-    unawaited(storage.clearDuanjuSourcesCache().catchError((_) {}));
 
     final current = activeSite;
     if (current != null) {
@@ -630,10 +598,11 @@ class SourceManager extends ChangeNotifier {
         replaceExisting: replaceExisting,
       );
 
-  /// Merges updated built-in sites/lives during app upgrades while preserving
-  /// the user's current `activeSiteKey` and any custom sites/lives.
+  /// Merges updated built-in sites/duanju/lives during app upgrades while
+  /// preserving the user's current `activeSiteKey` and any custom sources.
   Future<void> applyMergedBuiltinSubscription({
     required List<SiteConfig> sites,
+    List<SiteConfig>? duanjuSources,
     List<LiveSourceConfig>? lives,
     String? subscriptionUrl,
   }) async {
@@ -650,6 +619,16 @@ class SourceManager extends ChangeNotifier {
       );
       await storage.saveSites(_sites);
     }
+    if (duanjuSources != null && duanjuSources.isNotEmpty) {
+      _updateDuanjuSources(
+        _sortSitesByOrder(
+          duanjuSources
+              .where((s) => !DoubanDiscoveryEngine.isDoubanSiteKey(s.key))
+              .toList(),
+        ),
+      );
+      await storage.saveDuanjuSources(_duanjuSources);
+    }
     if (lives != null && lives.isNotEmpty) {
       _updateLiveSources(lives);
       await storage.saveLiveSources(_liveSources);
@@ -659,17 +638,58 @@ class SourceManager extends ChangeNotifier {
 
   /// Adds or replaces a single custom site manually.
   Future<void> addCustomSite(SiteConfig site) async {
+    var effectiveSite = site;
+    if (_duanjuSourcesByKey.containsKey(effectiveSite.key)) {
+      var suffix = 2;
+      while (_duanjuSourcesByKey.containsKey('${effectiveSite.key}_$suffix') ||
+          _sitesByKey.containsKey('${effectiveSite.key}_$suffix')) {
+        suffix++;
+      }
+      effectiveSite = effectiveSite.copyWith(key: '${effectiveSite.key}_$suffix');
+    }
     final updated = List<SiteConfig>.from(_sites)
-      ..removeWhere((s) => s.key == site.key);
-    updated.insert(0, site);
+      ..removeWhere((s) => s.key == effectiveSite.key);
+    updated.insert(0, effectiveSite);
     _updateSites(updated);
     await storage.saveSites(_sites);
-    _duanjuEngine.invalidateCache();
-    unawaited(storage.clearDuanjuSourcesCache().catchError((_) {}));
     if (_activeSiteKey.isEmpty) {
-      _activeSiteKey = site.key;
+      _activeSiteKey = effectiveSite.key;
       await storage.setActiveSiteKey(_activeSiteKey);
     }
+    notifyListeners();
+  }
+
+  /// Adds or replaces a single dedicated short-drama source manually.
+  Future<void> addCustomDuanjuSource(SiteConfig source) async {
+    final normUrl = _normalizeSourceUrl(source.apiUrl);
+    final updated = List<SiteConfig>.from(_duanjuSources)
+      ..removeWhere(
+        (s) =>
+            s.key == source.key ||
+            (normUrl.isNotEmpty && _normalizeSourceUrl(s.apiUrl) == normUrl),
+      );
+    final occupiedKeys = <String>{
+      for (final s in _sites) s.key,
+      for (final s in updated) s.key,
+    };
+    var uniqueKey = source.key.trim().isNotEmpty
+        ? source.key.trim()
+        : 'duanju_${updated.length}';
+    if (occupiedKeys.contains(uniqueKey)) {
+      var candidate = 'duanju_$uniqueKey';
+      var suffix = 2;
+      while (occupiedKeys.contains(candidate)) {
+        candidate = 'duanju_${uniqueKey}_$suffix';
+        suffix++;
+      }
+      uniqueKey = candidate;
+    }
+    final nextOrder = updated.isEmpty
+        ? 0
+        : updated.map((s) => s.order).reduce((a, b) => a > b ? a : b) + 1;
+    updated.add(source.copyWith(key: uniqueKey, order: nextOrder));
+    _updateDuanjuSources(updated);
+    await storage.saveDuanjuSources(_duanjuSources);
     notifyListeners();
   }
 
@@ -687,8 +707,6 @@ class SourceManager extends ChangeNotifier {
       ..removeWhere((s) => s.key == siteKey);
     _updateSites(updated);
     await storage.saveSites(_sites);
-    _duanjuEngine.invalidateCache();
-    unawaited(storage.clearDuanjuSourcesCache().catchError((_) {}));
     if (_activeSiteKey == siteKey) {
       _activeSiteKey = _sites.isNotEmpty ? _sites.first.key : '';
       await storage.setActiveSiteKey(_activeSiteKey);
@@ -698,6 +716,77 @@ class SourceManager extends ChangeNotifier {
           : const HomePageData();
     }
     notifyListeners();
+  }
+
+  Future<void> removeDuanjuSource(String siteKey) async {
+    final updated = List<SiteConfig>.from(_duanjuSources)
+      ..removeWhere((s) => s.key == siteKey);
+    _updateDuanjuSources(updated);
+    await storage.saveDuanjuSources(_duanjuSources);
+    notifyListeners();
+  }
+
+  /// Moves a site from regular VOD [sites] into dedicated [duanjuSources].
+  Future<bool> moveSiteToDuanju(String siteKey) async {
+    final target = _sitesByKey[siteKey];
+    if (target == null) return false;
+
+    final nextSites = List<SiteConfig>.from(_sites)
+      ..removeWhere((s) => s.key == siteKey);
+    _updateSites(nextSites);
+    await storage.saveSites(_sites);
+
+    if (_activeSiteKey == siteKey) {
+      _activeSiteKey = _sites.isNotEmpty
+          ? _sites.first.key
+          : DoubanDiscoveryEngine.siteKey;
+      await storage.setActiveSiteKey(_activeSiteKey);
+      _homeData = await storage.readHomeSnapshot(_activeSiteKey) ??
+          const HomePageData();
+    }
+
+    final normUrl = _normalizeSourceUrl(target.apiUrl);
+    final nextDuanju = List<SiteConfig>.from(_duanjuSources)
+      ..removeWhere(
+        (s) =>
+            s.key == target.key ||
+            (normUrl.isNotEmpty && _normalizeSourceUrl(s.apiUrl) == normUrl),
+      );
+    final nextOrder = nextDuanju.isEmpty
+        ? 0
+        : nextDuanju.map((s) => s.order).reduce((a, b) => a > b ? a : b) + 1;
+    nextDuanju.add(target.copyWith(order: nextOrder));
+    _updateDuanjuSources(nextDuanju);
+    await storage.saveDuanjuSources(_duanjuSources);
+    notifyListeners();
+    return true;
+  }
+
+  /// Moves a dedicated short-drama source from [duanjuSources] back to [sites].
+  Future<bool> moveDuanjuToSite(String siteKey) async {
+    final target = _duanjuSourcesByKey[siteKey];
+    if (target == null) return false;
+
+    final nextDuanju = List<SiteConfig>.from(_duanjuSources)
+      ..removeWhere((s) => s.key == siteKey);
+    _updateDuanjuSources(nextDuanju);
+    await storage.saveDuanjuSources(_duanjuSources);
+
+    final normUrl = _normalizeSourceUrl(target.apiUrl);
+    final nextSites = List<SiteConfig>.from(_sites)
+      ..removeWhere(
+        (s) =>
+            s.key == target.key ||
+            (normUrl.isNotEmpty && _normalizeSourceUrl(s.apiUrl) == normUrl),
+      );
+    final nextOrder = nextSites.isEmpty
+        ? 0
+        : nextSites.map((s) => s.order).reduce((a, b) => a > b ? a : b) + 1;
+    nextSites.add(target.copyWith(order: nextOrder));
+    _updateSites(_sortSitesByOrder(nextSites));
+    await storage.saveSites(_sites);
+    notifyListeners();
+    return true;
   }
 
   Future<void> removeLiveSource(String url) async {
@@ -1559,6 +1648,8 @@ class SourceManager extends ChangeNotifier {
 
     var addedSites = 0;
     var skippedDupSites = 0;
+    var addedDuanju = 0;
+    var skippedDupDuanju = 0;
     var addedLives = 0;
     var skippedDupLives = 0;
 
@@ -1570,8 +1661,6 @@ class SourceManager extends ChangeNotifier {
         _updateSites(_sortSitesByOrder(filtered));
         addedSites = _sites.length;
         await storage.saveSites(_sites);
-        _duanjuEngine.invalidateCache();
-        unawaited(storage.clearDuanjuSourcesCache().catchError((_) {}));
         if (_activeSiteKey.isEmpty) {
           _activeSiteKey = DoubanDiscoveryEngine.siteKey;
           await storage.setActiveSiteKey(_activeSiteKey);
@@ -1581,15 +1670,28 @@ class SourceManager extends ChangeNotifier {
           await storage.setActiveSiteKey(_activeSiteKey);
         }
       }
+      if (result.duanjuSources.isNotEmpty) {
+        final filtered = result.duanjuSources
+            .where((s) => !DoubanDiscoveryEngine.isDoubanSiteKey(s.key))
+            .toList();
+        _updateDuanjuSources(_sortSitesByOrder(filtered));
+        addedDuanju = _duanjuSources.length;
+        await storage.saveDuanjuSources(_duanjuSources);
+      }
       if (result.lives.isNotEmpty) {
         _updateLiveSources(result.lives);
         addedLives = _liveSources.length;
         await storage.saveLiveSources(_liveSources);
       }
     } else {
+      final allOccupiedKeys = <String>{
+        for (final s in _sites) s.key,
+        for (final s in _duanjuSources) s.key,
+      };
+
       if (result.sites.isNotEmpty) {
         final mergedSites = List<SiteConfig>.from(_sites);
-        final existingKeys = <String>{for (final s in mergedSites) s.key};
+        final existingSiteKeys = <String>{for (final s in mergedSites) s.key};
         final existingUrls = <String>{
           for (final s in mergedSites)
             if (_normalizeSourceUrl(s.apiUrl).isNotEmpty)
@@ -1605,7 +1707,7 @@ class SourceManager extends ChangeNotifier {
           final normUrl = _normalizeSourceUrl(incoming.apiUrl);
           final isDuplicate = normUrl.isNotEmpty
               ? existingUrls.contains(normUrl)
-              : existingKeys.contains(incoming.key);
+              : existingSiteKeys.contains(incoming.key);
           if (isDuplicate) {
             skippedDupSites++;
             continue;
@@ -1614,14 +1716,15 @@ class SourceManager extends ChangeNotifier {
           var uniqueKey = incoming.key.trim().isNotEmpty
               ? incoming.key.trim()
               : 'site_$nextOrder';
-          if (existingKeys.contains(uniqueKey)) {
+          if (allOccupiedKeys.contains(uniqueKey)) {
             var suffix = 2;
-            while (existingKeys.contains('${uniqueKey}_$suffix')) {
+            while (allOccupiedKeys.contains('${uniqueKey}_$suffix')) {
               suffix++;
             }
             uniqueKey = '${uniqueKey}_$suffix';
           }
-          existingKeys.add(uniqueKey);
+          allOccupiedKeys.add(uniqueKey);
+          existingSiteKeys.add(uniqueKey);
           if (normUrl.isNotEmpty) existingUrls.add(normUrl);
           mergedSites.add(incoming.copyWith(key: uniqueKey, order: nextOrder++));
           addedSites++;
@@ -1630,12 +1733,58 @@ class SourceManager extends ChangeNotifier {
         if (addedSites > 0) {
           _updateSites(_sortSitesByOrder(mergedSites));
           await storage.saveSites(_sites);
-          _duanjuEngine.invalidateCache();
-          unawaited(storage.clearDuanjuSourcesCache().catchError((_) {}));
           if (_activeSiteKey.isEmpty) {
             _activeSiteKey = DoubanDiscoveryEngine.siteKey;
             await storage.setActiveSiteKey(_activeSiteKey);
           }
+        }
+      }
+
+      if (result.duanjuSources.isNotEmpty) {
+        final mergedDuanju = List<SiteConfig>.from(_duanjuSources);
+        final existingDuanjuKeys = <String>{for (final s in mergedDuanju) s.key};
+        final existingDuanjuUrls = <String>{
+          for (final s in mergedDuanju)
+            if (_normalizeSourceUrl(s.apiUrl).isNotEmpty)
+              _normalizeSourceUrl(s.apiUrl),
+        };
+        var nextOrder = mergedDuanju.isEmpty
+            ? 0
+            : mergedDuanju.map((s) => s.order).reduce((a, b) => a > b ? a : b) +
+                1;
+
+        for (final incoming in result.duanjuSources) {
+          if (DoubanDiscoveryEngine.isDoubanSiteKey(incoming.key)) continue;
+          final normUrl = _normalizeSourceUrl(incoming.apiUrl);
+          final isDuplicate = normUrl.isNotEmpty
+              ? existingDuanjuUrls.contains(normUrl)
+              : existingDuanjuKeys.contains(incoming.key);
+          if (isDuplicate) {
+            skippedDupDuanju++;
+            continue;
+          }
+
+          var uniqueKey = incoming.key.trim().isNotEmpty
+              ? incoming.key.trim()
+              : 'duanju_$nextOrder';
+          if (allOccupiedKeys.contains(uniqueKey)) {
+            var suffix = 2;
+            while (allOccupiedKeys.contains('${uniqueKey}_$suffix')) {
+              suffix++;
+            }
+            uniqueKey = '${uniqueKey}_$suffix';
+          }
+          allOccupiedKeys.add(uniqueKey);
+          existingDuanjuKeys.add(uniqueKey);
+          if (normUrl.isNotEmpty) existingDuanjuUrls.add(normUrl);
+          mergedDuanju
+              .add(incoming.copyWith(key: uniqueKey, order: nextOrder++));
+          addedDuanju++;
+        }
+
+        if (addedDuanju > 0) {
+          _updateDuanjuSources(_sortSitesByOrder(mergedDuanju));
+          await storage.saveDuanjuSources(_duanjuSources);
         }
       }
 
@@ -1667,14 +1816,18 @@ class SourceManager extends ChangeNotifier {
     return result.copyWith(
       addedSitesCount: addedSites,
       skippedDuplicateSitesCount: skippedDupSites,
+      addedDuanjuSourcesCount: addedDuanju,
+      skippedDuplicateDuanjuSourcesCount: skippedDupDuanju,
       addedLivesCount: addedLives,
       skippedDuplicateLivesCount: skippedDupLives,
     );
   }
 
-  SiteConfig? siteByKey(String key) => _sitesByKey[key];
+  SiteConfig? siteByKey(String key) =>
+      _sitesByKey[key] ?? _duanjuSourcesByKey[key];
 
-  SiteConfig? _findSiteByKey(String key) => _sitesByKey[key];
+  SiteConfig? _findSiteByKey(String key) =>
+      _sitesByKey[key] ?? _duanjuSourcesByKey[key];
 
   @override
   void dispose() {

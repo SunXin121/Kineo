@@ -751,10 +751,10 @@ https://main.cdn/v1/seg005.ts
   });
 
   // ===========================================================================
-  // 4. Short Drama (短剧聚合) Engine
+  // 4. Short Drama (短剧源) Engine
   // ===========================================================================
   group('DuanjuEngine', () {
-    test('detects short-drama categories across CMS + Pan sites, caches, and deduplicates recommends',
+    test('loads dedicated CMS + Pan short-drama sources, caches homes, and deduplicates recommends',
         () async {
       SharedPreferences.setMockInitialValues({});
       final tempDir = Directory.systemTemp.createTempSync('kineo_duanju_');
@@ -767,52 +767,42 @@ https://main.cdn/v1/seg005.ts
       expect(DuanjuEngine.isDuanjuCategoryName('微短剧'), isTrue);
       expect(DuanjuEngine.isDuanjuCategoryName('电影'), isFalse);
 
-      const cmsSite = SiteConfig(
-        key: 'cms1',
-        name: '极速资源',
+      const cmsDuanju = SiteConfig(
+        key: 'dj_cms1',
+        name: '红果短剧',
         type: SiteType.cmsJson,
         apiUrl: 'https://cms1.test/api.php/provide/vod',
       );
-      const panSite = SiteConfig(
-        key: 'pan1',
-        name: '玩偶4K',
+      const panDuanju = SiteConfig(
+        key: 'dj_pan1',
+        name: '网盘短剧站',
         type: SiteType.panHtml,
         apiUrl: 'https://pan1.test',
-      );
-      const normalSite = SiteConfig(
-        key: 'cms2',
-        name: '纯电影站',
-        type: SiteType.cmsJson,
-        apiUrl: 'https://cms2.test/api.php/provide/vod',
       );
 
       final cms = _StubCmsEngine(
         homes: {
-          'cms1': const HomePageData(
+          'dj_cms1': const HomePageData(
             categories: [
-              VodCategory(typeId: '1', typeName: '电影'),
-              VodCategory(typeId: '28', typeName: '短剧'),
-              VodCategory(typeId: '29', typeName: '反转爽剧'),
+              VodCategory(typeId: '28', typeName: '都市'),
+              VodCategory(typeId: '29', typeName: '古装'),
             ],
-          ),
-          'cms2': const HomePageData(
-            categories: [VodCategory(typeId: '1', typeName: '电影')],
           ),
         },
         categories: {
-          'cms1::28::1': const [
+          'dj_cms1::28::1': const [
             VodItem(
               id: 'd1',
-              siteKey: 'cms1',
-              siteName: '极速资源',
+              siteKey: 'dj_cms1',
+              siteName: '红果短剧',
               title: '《龙王赘婿归来》',
               posterUrl: '',
               remarks: '全80集',
             ),
             VodItem(
               id: 'd2',
-              siteKey: 'cms1',
-              siteName: '极速资源',
+              siteKey: 'dj_cms1',
+              siteName: '红果短剧',
               title: '闪婚总裁太宠我',
               posterUrl: 'https://img.test/d2.jpg',
               remarks: '全60集',
@@ -822,16 +812,16 @@ https://main.cdn/v1/seg005.ts
       );
       final pan = _StubPanSiteEngine(
         homes: {
-          'pan1': const HomePageData(
+          'dj_pan1': const HomePageData(
             categories: [VodCategory(typeId: '6', typeName: '热门短剧')],
           ),
         },
         categories: {
-          'pan1::6::1': const [
+          'dj_pan1::6::1': const [
             VodItem(
               id: 'p1',
-              siteKey: 'pan1',
-              siteName: '玩偶4K',
+              siteKey: 'dj_pan1',
+              siteName: '网盘短剧站',
               title: '龙王赘婿归来',
               posterUrl: 'https://img.test/d1_hd.jpg',
               remarks: '4K全集',
@@ -846,15 +836,10 @@ https://main.cdn/v1/seg005.ts
         panSiteEngine: pan,
       );
 
-      final detected =
-          await engine.detectSources([cmsSite, panSite, normalSite]);
-      expect(detected.length, 2);
-      expect(detected[0].siteKey, 'cms1');
-      expect(detected[0].typeId, '28');
-      expect(detected[0].subCategories.length, 1);
-      expect(detected[1].siteKey, 'pan1');
+      final cmsHome = await engine.fetchSourceHome(cmsDuanju);
+      expect(cmsHome.categories.map((c) => c.typeName).toList(), ['都市', '古装']);
 
-      final recs = await engine.fetchRecommends([cmsSite, panSite, normalSite]);
+      final recs = await engine.fetchRecommends([cmsDuanju, panDuanju]);
       expect(recs.length, 2);
       expect(recs.first.posterUrl, 'https://img.test/d1_hd.jpg');
       expect(recs.last.title, '闪婚总裁太宠我');

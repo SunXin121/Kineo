@@ -454,25 +454,28 @@ class _SettingsPageState extends State<SettingsPage> {
 
   static String _formatAdditiveImportMessage(SubscriptionImportResult res) {
     final addedSites = res.effectiveAddedSitesCount;
+    final addedDuanju = res.effectiveAddedDuanjuSourcesCount;
     final addedLives = res.effectiveAddedLivesCount;
-    final dupTotal =
-        res.skippedDuplicateSitesCount + res.skippedDuplicateLivesCount;
+    final dupTotal = res.skippedDuplicateSitesCount +
+        res.skippedDuplicateDuanjuSourcesCount +
+        res.skippedDuplicateLivesCount;
 
-    if (addedSites == 0 && addedLives == 0) {
+    if (addedSites == 0 && addedDuanju == 0 && addedLives == 0) {
       if (dupTotal > 0) {
         final jarNote = res.skippedJarCount > 0
             ? '（已跳过 ${res.skippedJarCount} 个安卓 .jar 站源）'
             : '';
-        return '所导入的站源或直播源均已存在，未重复添加$jarNote';
+        return '所导入的站源、短剧源或直播源均已存在，未重复添加$jarNote';
       }
       if (res.skippedJarCount > 0) {
         return '未发现可用的跨平台站源，已跳过 ${res.skippedJarCount} 个安卓 .jar 站源';
       }
-      return '未发现可用的跨平台站源或直播源';
+      return '未发现可用的跨平台站源、短剧源或直播源';
     }
 
     final addedParts = <String>[
       if (addedSites > 0) '新增 $addedSites 个站源',
+      if (addedDuanju > 0) '新增 $addedDuanju 个短剧源',
       if (addedLives > 0) '新增 $addedLives 个直播源',
     ];
     final notes = <String>[
@@ -521,6 +524,24 @@ class _SettingsPageState extends State<SettingsPage> {
     await widget.sourceManager.addCustomSite(site);
     await widget.sourceManager.setActiveSite(site.key);
     _toast('已添加站源「${site.name}」');
+  }
+
+  Future<void> _showAddDuanjuDialog() async {
+    final result = await showDialog<
+        ({String name, String url, SiteType type, String danmakuUrl})>(
+      context: context,
+      builder: (_) => const _AddSiteDialog(isDuanju: true),
+    );
+    if (!mounted || result == null) return;
+
+    final source = widget.sourceManager.subscriptionLoader.buildCustomSite(
+      name: result.name.isNotEmpty ? result.name : result.url,
+      apiUrl: result.url,
+      type: result.type,
+      danmakuUrl: result.danmakuUrl,
+    );
+    await widget.sourceManager.addCustomDuanjuSource(source);
+    _toast('已添加短剧源「${source.name}」');
   }
 
   Future<void> _showAddLiveDialog() async {
@@ -588,8 +609,8 @@ class _SettingsPageState extends State<SettingsPage> {
     try {
       final res = widget.sourceManager.subscriptionLoader
           .parseSubscriptionText(trimmed);
-      if (res.sites.isEmpty && res.lives.isEmpty) {
-        _toast('导入失败：JSON 中未识别到有效站源或直播源');
+      if (res.sites.isEmpty && res.duanjuSources.isEmpty && res.lives.isEmpty) {
+        _toast('导入失败：JSON 中未识别到有效站源、短剧源或直播源');
         return;
       }
       final applied = await widget.sourceManager.applySubscriptionResult(res);
@@ -1038,6 +1059,7 @@ class _SettingsPageState extends State<SettingsPage> {
     final storage = widget.sourceManager.storage;
     final initialized = storage.isInitialized;
     final sites = widget.sourceManager.sites;
+    final duanjuSources = widget.sourceManager.duanjuSources;
     final activeKey = widget.sourceManager.activeSite?.key ?? '';
     final lives = widget.sourceManager.liveSources;
     final viewPadding = MediaQuery.paddingOf(context);
@@ -1110,8 +1132,7 @@ class _SettingsPageState extends State<SettingsPage> {
                         ],
                       ),
                       const SizedBox(height: 12),
-                      _ResponsiveThreeButtonBar(
-                        flexes: const [1, 1, 1],
+                      _ResponsiveFourButtonBar(
                         buttons: [
                           (compact) => OutlinedButton.icon(
                                 key: const ValueKey('settings_paste_json_btn'),
@@ -1141,6 +1162,24 @@ class _SettingsPageState extends State<SettingsPage> {
                                 ),
                                 label: Text(
                                   '添加站源',
+                                  maxLines: 1,
+                                  softWrap: false,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: compact
+                                      ? const TextStyle(fontSize: 12)
+                                      : null,
+                                ),
+                              ),
+                          (compact) => OutlinedButton.icon(
+                                key: const ValueKey('settings_add_duanju_btn'),
+                                style: compact ? _compactActionBtnStyle : null,
+                                onPressed: _showAddDuanjuDialog,
+                                icon: Icon(
+                                  Icons.bolt_rounded,
+                                  size: compact ? 15 : 17,
+                                ),
+                                label: Text(
+                                  '添加短剧',
                                   maxLines: 1,
                                   softWrap: false,
                                   overflow: TextOverflow.ellipsis,
@@ -1256,6 +1295,36 @@ class _SettingsPageState extends State<SettingsPage> {
                                   child: const Text('设为当前'),
                                 ),
                               IconButton(
+                                key: ValueKey(
+                                  'settings_site_to_duanju_${site.key}',
+                                ),
+                                visualDensity: VisualDensity.compact,
+                                constraints: const BoxConstraints(
+                                  minWidth: 32,
+                                  minHeight: 32,
+                                ),
+                                padding: EdgeInsets.zero,
+                                onPressed: () async {
+                                  final moved = await widget.sourceManager
+                                      .moveSiteToDuanju(site.key);
+                                  if (moved && mounted) {
+                                    _toast('已将「${site.name}」移至短剧源');
+                                  }
+                                },
+                                icon: Icon(
+                                  Icons.bolt_rounded,
+                                  size: 18,
+                                  color: p.textMuted,
+                                ),
+                                tooltip: '移至短剧源',
+                              ),
+                              IconButton(
+                                visualDensity: VisualDensity.compact,
+                                constraints: const BoxConstraints(
+                                  minWidth: 32,
+                                  minHeight: 32,
+                                ),
+                                padding: EdgeInsets.zero,
                                 onPressed: () =>
                                     widget.sourceManager.removeSite(site.key),
                                 icon: Icon(
@@ -1264,6 +1333,110 @@ class _SettingsPageState extends State<SettingsPage> {
                                   color: p.textMuted,
                                 ),
                                 tooltip: '删除站源',
+                              ),
+                            ],
+                          ),
+                        ),
+                    ],
+                    if (duanjuSources.isNotEmpty) ...[
+                      const SizedBox(height: 12),
+                      Text(
+                        '短剧订阅源 (${duanjuSources.length})',
+                        style: TextStyle(
+                          color: p.textSecondary,
+                          fontSize: 12.5,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                      const SizedBox(height: 8),
+                      for (final src in duanjuSources)
+                        Container(
+                          margin: const EdgeInsets.only(bottom: 8),
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 14,
+                            vertical: 10,
+                          ),
+                          decoration: BoxDecoration(
+                            color: p.surfaceElevated,
+                            borderRadius: BorderRadius.circular(12),
+                            border: Border.all(color: p.hairline),
+                          ),
+                          child: Row(
+                            children: [
+                              Icon(
+                                src.isPanSite
+                                    ? Icons.cloud_done_rounded
+                                    : Icons.bolt_rounded,
+                                size: 18,
+                                color: src.isPanSite ? p.gold : p.red,
+                              ),
+                              const SizedBox(width: 10),
+                              Expanded(
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    Text(
+                                      src.name,
+                                      style: TextStyle(
+                                        color: p.textPrimary,
+                                        fontSize: 13.5,
+                                        fontWeight: FontWeight.w600,
+                                      ),
+                                    ),
+                                    Text(
+                                      '${src.type.name} · ${src.apiUrl}',
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: TextStyle(
+                                        color: p.textMuted,
+                                        fontSize: 11.5,
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                              IconButton(
+                                key: ValueKey(
+                                  'settings_duanju_to_site_${src.key}',
+                                ),
+                                visualDensity: VisualDensity.compact,
+                                constraints: const BoxConstraints(
+                                  minWidth: 32,
+                                  minHeight: 32,
+                                ),
+                                padding: EdgeInsets.zero,
+                                onPressed: () async {
+                                  final moved = await widget.sourceManager
+                                      .moveDuanjuToSite(src.key);
+                                  if (moved && mounted) {
+                                    _toast('已将「${src.name}」移至普通站源');
+                                  }
+                                },
+                                icon: Icon(
+                                  Icons.dns_outlined,
+                                  size: 18,
+                                  color: p.textMuted,
+                                ),
+                                tooltip: '移至普通站源',
+                              ),
+                              IconButton(
+                                key: ValueKey(
+                                  'settings_remove_duanju_${src.key}',
+                                ),
+                                visualDensity: VisualDensity.compact,
+                                constraints: const BoxConstraints(
+                                  minWidth: 32,
+                                  minHeight: 32,
+                                ),
+                                padding: EdgeInsets.zero,
+                                onPressed: () => widget.sourceManager
+                                    .removeDuanjuSource(src.key),
+                                icon: Icon(
+                                  Icons.delete_outline_rounded,
+                                  size: 18,
+                                  color: p.textMuted,
+                                ),
+                                tooltip: '删除短剧源',
                               ),
                             ],
                           ),
@@ -1778,7 +1951,7 @@ class _SettingsPageState extends State<SettingsPage> {
   }) {
     final counts = ConfigBackupService.inspectCurrentStorage(storage);
     final summaryText =
-        '${counts.sites} 站源 · ${counts.lives} 直播 · '
+        '${counts.sites} 站源 · ${counts.duanjuSources} 短剧 · ${counts.lives} 直播 · '
         '${counts.credentials} 凭据 · '
         '${counts.watchHistory} 历史 · ${counts.favorites} 收藏';
 
@@ -2102,6 +2275,53 @@ class _SettingsSection extends StatelessWidget {
           ),
         ),
       ),
+    );
+  }
+}
+
+/// Renders 4 action buttons as a balanced 2×2 grid on narrow mobile viewports
+/// (`< 520px`) while relaxing into a natural [Wrap] on wider desktop screens.
+class _ResponsiveFourButtonBar extends StatelessWidget {
+  const _ResponsiveFourButtonBar({
+    required this.buttons,
+  });
+
+  final List<Widget Function(bool compact)> buttons;
+
+  @override
+  Widget build(BuildContext context) {
+    return LayoutBuilder(
+      builder: (_, constraints) {
+        final compact = constraints.maxWidth < 520;
+        if (compact) {
+          return Column(
+            children: [
+              Row(
+                children: [
+                  Expanded(child: buttons[0](true)),
+                  const SizedBox(width: 8),
+                  Expanded(child: buttons[1](true)),
+                ],
+              ),
+              const SizedBox(height: 8),
+              Row(
+                children: [
+                  Expanded(child: buttons[2](true)),
+                  const SizedBox(width: 8),
+                  Expanded(child: buttons[3](true)),
+                ],
+              ),
+            ],
+          );
+        }
+        return Wrap(
+          spacing: 10,
+          runSpacing: 8,
+          children: [
+            for (final builder in buttons) builder(false),
+          ],
+        );
+      },
     );
   }
 }
@@ -2638,7 +2858,9 @@ bool _isValidHttpUrl(String raw) {
 }
 
 class _AddSiteDialog extends StatefulWidget {
-  const _AddSiteDialog();
+  const _AddSiteDialog({this.isDuanju = false});
+
+  final bool isDuanju;
 
   @override
   State<_AddSiteDialog> createState() => _AddSiteDialogState();
@@ -2648,7 +2870,8 @@ class _AddSiteDialogState extends State<_AddSiteDialog> {
   final TextEditingController _nameCtrl = TextEditingController();
   final TextEditingController _urlCtrl = TextEditingController();
   final TextEditingController _danmakuCtrl = TextEditingController();
-  SiteType _selectedType = SiteType.panHtml;
+  late SiteType _selectedType =
+      widget.isDuanju ? SiteType.cmsJson : SiteType.panHtml;
   String _errorText = '';
   String _danmakuError = '';
 
@@ -2686,8 +2909,20 @@ class _AddSiteDialogState extends State<_AddSiteDialog> {
   @override
   Widget build(BuildContext context) {
     final p = context.kineo;
+    final isDuanju = widget.isDuanju;
+    final typeChoices = isDuanju
+        ? const [
+            (SiteType.cmsJson, '苹果 CMS JSON'),
+            (SiteType.cmsXml, '苹果 CMS XML'),
+            (SiteType.panHtml, '网盘目录站 (panHtml)'),
+          ]
+        : const [
+            (SiteType.panHtml, '网盘目录站 (panHtml)'),
+            (SiteType.cmsJson, '苹果 CMS JSON'),
+            (SiteType.cmsXml, '苹果 CMS XML'),
+          ];
     return AlertDialog(
-      title: const Text('手动添加站源'),
+      title: Text(isDuanju ? '添加短剧源' : '手动添加站源'),
       content: SizedBox(
         width: 420,
         child: SingleChildScrollView(
@@ -2696,17 +2931,19 @@ class _AddSiteDialogState extends State<_AddSiteDialog> {
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               TextField(
+                key: const ValueKey('add_site_name_input'),
                 controller: _nameCtrl,
-                decoration: const InputDecoration(
-                  labelText: '站源名称',
-                  hintText: '例如：我的 4K 网盘站',
+                decoration: InputDecoration(
+                  labelText: isDuanju ? '短剧源名称' : '站源名称',
+                  hintText: isDuanju ? '例如：红果短剧' : '例如：我的 4K 网盘站',
                 ),
               ),
               const SizedBox(height: 12),
               TextField(
+                key: const ValueKey('add_site_url_input'),
                 controller: _urlCtrl,
                 decoration: InputDecoration(
-                  labelText: '站源地址 / API URL',
+                  labelText: isDuanju ? '短剧源地址 / API URL' : '站源地址 / API URL',
                   hintText: 'https://...',
                   errorText: _errorText.isNotEmpty ? _errorText : null,
                 ),
@@ -2716,6 +2953,7 @@ class _AddSiteDialogState extends State<_AddSiteDialog> {
               ),
               const SizedBox(height: 12),
               TextField(
+                key: const ValueKey('add_site_danmaku_input'),
                 controller: _danmakuCtrl,
                 decoration: InputDecoration(
                   labelText: '弹幕接口 / 模板（可选）',
@@ -2741,11 +2979,7 @@ class _AddSiteDialogState extends State<_AddSiteDialog> {
                 spacing: 8,
                 runSpacing: 6,
                 children: [
-                  for (final entry in const [
-                    (SiteType.panHtml, '网盘目录站 (panHtml)'),
-                    (SiteType.cmsJson, '苹果 CMS JSON'),
-                    (SiteType.cmsXml, '苹果 CMS XML'),
-                  ])
+                  for (final entry in typeChoices)
                     ChoiceChip(
                       label: Text(entry.$2),
                       selected: _selectedType == entry.$1,
@@ -2771,6 +3005,7 @@ class _AddSiteDialogState extends State<_AddSiteDialog> {
           child: const Text('取消'),
         ),
         FilledButton(
+          key: const ValueKey('add_site_submit_btn'),
           onPressed: _submit,
           child: const Text('添加'),
         ),
@@ -3210,7 +3445,8 @@ class _PasteJsonImportDialogState extends State<_PasteJsonImportDialog> {
           maxLines: 10,
           style: const TextStyle(fontSize: 12.5, height: 1.4),
           decoration: InputDecoration(
-            hintText: '{\n  "sites": [ ... ],\n  "lives": [ ... ]\n}',
+            hintText:
+                '{\n  "sites": [ ... ],\n  "duanjuSources": [ ... ],\n  "lives": [ ... ]\n}',
             errorText: _errorText.isNotEmpty ? _errorText : null,
           ),
           onChanged: (_) {

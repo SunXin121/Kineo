@@ -66,6 +66,7 @@ class LanPushResult {
     required this.ok,
     required this.message,
     this.siteCount = 0,
+    this.duanjuCount = 0,
     this.liveCount = 0,
     this.statusCode,
   });
@@ -73,6 +74,7 @@ class LanPushResult {
   final bool ok;
   final String message;
   final int siteCount;
+  final int duanjuCount;
   final int liveCount;
   final int? statusCode;
 }
@@ -189,24 +191,33 @@ class LanPushServer {
         }
         try {
           final res = await manager.importSubscription(value);
-          if (res.sites.isEmpty && res.lives.isEmpty) {
+          if (res.sites.isEmpty &&
+              res.duanjuSources.isEmpty &&
+              res.lives.isEmpty) {
             return const LanPushResult(
               ok: false,
-              message: '订阅解析完成，但未发现可用的跨平台站源或直播源',
+              message: '订阅解析完成，但未发现可用的跨平台站源、短剧源或直播源',
               statusCode: HttpStatus.badRequest,
             );
           }
           final addedSites = res.effectiveAddedSitesCount;
+          final addedDuanju = res.effectiveAddedDuanjuSourcesCount;
           final addedLives = res.effectiveAddedLivesCount;
           if (addedSites > 0) {
             unawaited(manager.loadHome(forceRefresh: true));
           }
+          final parts = <String>[
+            if (addedSites > 0) '$addedSites 个站源',
+            if (addedDuanju > 0) '$addedDuanju 个短剧源',
+            if (addedLives > 0) '$addedLives 个直播源',
+          ];
           return LanPushResult(
             ok: true,
-            message: addedSites == 0 && addedLives == 0
-                ? '所导入的站源或直播源已存在，未重复添加'
-                : '已新增 $addedSites 个站源、$addedLives 个直播源',
+            message: parts.isEmpty
+                ? '所导入的站源、短剧源或直播源已存在，未重复添加'
+                : '已新增 ${parts.join('、')}',
             siteCount: addedSites,
+            duanjuCount: addedDuanju,
             liveCount: addedLives,
           );
         } catch (e) {
@@ -238,29 +249,39 @@ class LanPushServer {
               ok: true,
               message: importRes.summaryMessage,
               siteCount: importRes.sitesImported,
+              duanjuCount: importRes.duanjuSourcesImported,
               liveCount: importRes.liveSourcesImported,
             );
           }
           final res = manager.subscriptionLoader.parseSubscriptionText(value);
-          if (res.sites.isEmpty && res.lives.isEmpty) {
+          if (res.sites.isEmpty &&
+              res.duanjuSources.isEmpty &&
+              res.lives.isEmpty) {
             return const LanPushResult(
               ok: false,
-              message: 'JSON 内容中未找到有效的站源或直播源',
+              message: 'JSON 内容中未找到有效的站源、短剧源或直播源',
               statusCode: HttpStatus.badRequest,
             );
           }
           final applied = await manager.applySubscriptionResult(res);
           final addedSites = applied.effectiveAddedSitesCount;
+          final addedDuanju = applied.effectiveAddedDuanjuSourcesCount;
           final addedLives = applied.effectiveAddedLivesCount;
           if (addedSites > 0) {
             unawaited(manager.loadHome(forceRefresh: true));
           }
+          final parts = <String>[
+            if (addedSites > 0) '$addedSites 个站源',
+            if (addedDuanju > 0) '$addedDuanju 个短剧源',
+            if (addedLives > 0) '$addedLives 个直播源',
+          ];
           return LanPushResult(
             ok: true,
-            message: addedSites == 0 && addedLives == 0
-                ? '所导入的站源或直播源已存在，未重复添加'
-                : '已新增 $addedSites 个站源、$addedLives 个直播源',
+            message: parts.isEmpty
+                ? '所导入的站源、短剧源或直播源已存在，未重复添加'
+                : '已新增 ${parts.join('、')}',
             siteCount: addedSites,
+            duanjuCount: addedDuanju,
             liveCount: addedLives,
           );
         } catch (e) {
@@ -291,6 +312,7 @@ class LanPushServer {
             ok: true,
             message: importRes.summaryMessage,
             siteCount: importRes.sitesImported,
+            duanjuCount: importRes.duanjuSourcesImported,
             liveCount: importRes.liveSourcesImported,
           );
         } catch (e) {
@@ -584,6 +606,7 @@ class LanPushServer {
       'ok': result.ok,
       'message': result.message,
       'siteCount': result.siteCount,
+      'duanjuCount': result.duanjuCount,
       'liveCount': result.liveCount,
     });
   }

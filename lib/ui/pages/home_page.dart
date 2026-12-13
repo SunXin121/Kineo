@@ -104,8 +104,8 @@ class _HomePageState extends State<HomePage> {
 
   Future<void> _maybeLoadDuanjuRecommends({bool forceRefresh = false}) async {
     if (widget.onOpenDuanju == null) return;
-    final sites = widget.sourceManager.sites;
-    if (sites.isEmpty) {
+    final duanjuSources = widget.sourceManager.duanjuSources;
+    if (duanjuSources.isEmpty) {
       if (_duanjuRecommends.isNotEmpty ||
           _isLoadingDuanju ||
           _lastDuanjuSitesSig.isNotEmpty) {
@@ -117,7 +117,7 @@ class _HomePageState extends State<HomePage> {
       return;
     }
     final sig =
-        '${widget.sourceManager.duanjuCacheVersion}|${sites.map((s) => '${s.key}:${s.enabled}').join('|')}';
+        '${widget.sourceManager.duanjuCacheVersion}|${duanjuSources.map((s) => '${s.key}:${s.enabled}:${s.apiUrl}').join('|')}';
     if (!forceRefresh && sig == _lastDuanjuSitesSig) return;
     _lastDuanjuSitesSig = sig;
     final seq = ++_duanjuLoadSeq;
@@ -718,9 +718,9 @@ class _HomePageState extends State<HomePage> {
                             const SizedBox(width: 8),
                             Flexible(
                               child: Text(
-                                sites.isEmpty
-                                    ? '导入站源后即可自动聚合热门短剧'
-                                    : '暂未发现短剧片单，可前往短剧页面扫描站源',
+                                manager.duanjuSources.isEmpty
+                                    ? '尚未添加短剧源，添加后即可浏览热门短剧'
+                                    : '当前短剧源暂无片单，可前往短剧专区查看',
                                 style: TextStyle(
                                   color: p.textSecondary,
                                   fontSize: 13,
@@ -730,7 +730,9 @@ class _HomePageState extends State<HomePage> {
                           ],
                         ),
                         OutlinedButton(
-                          onPressed: widget.onOpenDuanju,
+                          onPressed: manager.duanjuSources.isEmpty
+                              ? widget.onGoSettings
+                              : widget.onOpenDuanju,
                           style: OutlinedButton.styleFrom(
                             visualDensity: VisualDensity.compact,
                             padding: const EdgeInsets.symmetric(
@@ -738,7 +740,9 @@ class _HomePageState extends State<HomePage> {
                               vertical: 8,
                             ),
                           ),
-                          child: const Text('进入短剧'),
+                          child: Text(
+                            manager.duanjuSources.isEmpty ? '添加短剧源' : '进入短剧',
+                          ),
                         ),
                       ],
                     ),

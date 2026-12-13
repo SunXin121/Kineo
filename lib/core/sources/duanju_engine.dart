@@ -1,5 +1,4 @@
 import 'dart:async';
-import 'dart:convert';
 import 'dart:math';
 
 import 'package:dio/dio.dart';
@@ -12,60 +11,9 @@ import 'cms_source_engine.dart';
 import 'douban_discovery_engine.dart';
 import 'pan_site_engine.dart';
 
-/// Metadata for a discovered site exposing a Short Drama (短剧) category.
-class DuanjuSourceInfo {
-  const DuanjuSourceInfo({
-    required this.siteKey,
-    required this.siteName,
-    required this.siteType,
-    required this.typeId,
-    required this.typeName,
-    this.subCategories = const [],
-  });
-
-  final String siteKey;
-  final String siteName;
-  final SiteType siteType;
-  final String typeId;
-  final String typeName;
-  final List<VodCategory> subCategories;
-
-  bool get isPanSite => siteType == SiteType.panHtml;
-
-  Map<String, dynamic> toJson() => {
-        'siteKey': siteKey,
-        'siteName': siteName,
-        'siteType': siteType.toJsonValue(),
-        'typeId': typeId,
-        'typeName': typeName,
-        if (subCategories.isNotEmpty)
-          'subCategories': subCategories.map((c) => c.toJson()).toList(),
-      };
-
-  factory DuanjuSourceInfo.fromJson(Map<String, dynamic> json) {
-    final subs = <VodCategory>[];
-    if (json['subCategories'] is List) {
-      for (final item in json['subCategories'] as List) {
-        if (item is Map) {
-          subs.add(VodCategory.fromJson(Map<String, dynamic>.from(item)));
-        }
-      }
-    }
-    return DuanjuSourceInfo(
-      siteKey: (json['siteKey'] ?? '').toString(),
-      siteName: (json['siteName'] ?? '').toString(),
-      siteType: SiteType.fromJsonValue(json['siteType']?.toString()),
-      typeId: (json['typeId'] ?? '').toString(),
-      typeName: (json['typeName'] ?? '').toString(),
-      subCategories: subs,
-    );
-  }
-}
-
-/// Short Drama (短剧) auto-discovery and aggregation engine.
-/// Probes enabled CMS and Pan HTML sites concurrently to discover short-drama
-/// categories, caches discovered sources locally, and aggregates deduplicated
-/// recommendations + paginated feeds.
+/// Dedicated Short Drama (短剧源) engine operating strictly on user-configured
+/// short-drama sources (`duanjuSources`) without scanning or aggregating regular
+/// movie/TV VOD sites.
 class DuanjuEngine {
   DuanjuEngine({
     required this.storage,
@@ -77,8 +25,7 @@ class DuanjuEngine {
   final CmsSourceEngine cmsEngine;
   final PanSiteEngine panSiteEngine;
 
-  List<DuanjuSourceInfo>? _memDetected;
-  Future<List<DuanjuSourceInfo>>? _inFlightDetect;
+  final Map<String, HomePageData> _memHomes = {};
 
   static final RegExp _normTitleStripRe =
       RegExp(r'[\s\-_·•《》【】\[\]\(\)（）]+');
@@ -183,60 +130,18 @@ class DuanjuEngine {
     return false;
   }
 
-  /// Returns true when a remote search result [item] from [source] should be
-  /// kept in Short Drama search results (keeps explicit short-drama matches,
-  /// matching source categories, dedicated short-drama sites, and untyped Pan
-  /// HTML cards while excluding movie/TV/variety/anime results on mixed sites).
-  static bool isDuanjuSearchMatch(VodItem item, DuanjuSourceInfo source) {
-    if (isDuanjuVod(item)) return true;
-
-    final itemType = item.typeName.trim().toLowerCase();
-    if (itemType.isNotEmpty) {
-      if (source.typeName.trim().toLowerCase() == itemType) return true;
-      for (final sub in source.subCategories) {
-        if (sub.typeName.trim().toLowerCase() == itemType) return true;
-      }
-    }
-
-    if (isDuanjuCategoryName(source.siteName)) {
-      return !isLikelyNonDuanjuCategoryName(item.typeName);
-    }
-
-    if (itemType.isEmpty) {
-      return true;
-    }
-
-    return !isLikelyNonDuanjuCategoryName(item.typeName);
-  }
-
-  static int _duanjuMatchScore(
-    VodItem item,
-    DuanjuSourceInfo source,
-    String lowerKeyword,
-  ) {
+  static int _searchRelevanceScore(VodItem item, String lowerKeyword) {
     var score = 0;
-    if (isDuanjuVod(item)) {
-      score += 40;
-    } else if (item.typeName.trim().isNotEmpty &&
-        (item.typeName.trim().toLowerCase() ==
-                source.typeName.trim().toLowerCase() ||
-            source.subCategories.any(
-              (c) =>
-                  c.typeName.trim().toLowerCase() ==
-                  item.typeName.trim().toLowerCase(),
-            ))) {
-      score += 35;
-    } else if (isDuanjuCategoryName(source.siteName)) {
-      score += 25;
-    }
-
     final titleLower = item.title.trim().toLowerCase();
     if (titleLower == lowerKeyword) {
-      score += 30;
+      score += 40;
     } else if (titleLower.startsWith(lowerKeyword)) {
-      score += 20;
+      score += 28;
     } else if (titleLower.contains(lowerKeyword)) {
-      score += 12;
+      score += 18;
+    }
+    if (isDuanjuVod(item)) {
+      score += 8;
     }
     if (item.posterUrl.trim().isNotEmpty) {
       score += 4;
@@ -244,124 +149,120 @@ class DuanjuEngine {
     return score;
   }
 
-  /// Auto-detects enabled sites in [sites] that expose a short-drama category.
-  /// Reuses persisted cache when available unless [forceRefresh] is true.
-  /// When [allowNetworkProbe] is false, only checks cached sources and local
-  /// home snapshots without firing live HTTP requests (safe for cold-boot UI).
-  Future<List<DuanjuSourceInfo>> detectSources(
-    List<SiteConfig> sites, {
+  /// Loads categories and initial items for a single dedicated short-drama
+  /// [source]. Uses in-memory cache for fast tab/source switching and falls
+  /// back to persisted local snapshots if offline.
+  Future<HomePageData> fetchSourceHome(
+    SiteConfig source, {
+    bool forceRefresh = false,
+    bool allowNetwork = true,
+    Duration timeout = const Duration(seconds: 10),
+  }) async {
+    if (!forceRefresh) {
+      final mem = _memHomes[source.key];
+      if (mem != null && !mem.isEmpty) {
+        return mem;
+      }
+    }
+
+    if (!allowNetwork) {
+      if (storage.isInitialized) {
+        try {
+          final snap = await storage.readHomeSnapshot(source.key);
+          if (snap != null && !snap.isEmpty) {
+            _memHomes[source.key] = snap;
+            return snap;
+          }
+        } catch (_) {}
+      }
+      return const HomePageData();
+    }
+
+    try {
+      final fresh = await (source.type == SiteType.panHtml
+              ? panSiteEngine.fetchHome(source)
+              : cmsEngine.fetchHome(source))
+          .timeout(timeout);
+      if (!fresh.isEmpty) {
+        _memHomes[source.key] = fresh;
+        if (storage.isInitialized) {
+          unawaited(
+            storage.writeHomeSnapshot(source.key, fresh).catchError((_) {}),
+          );
+        }
+      }
+      return fresh;
+    } catch (_) {
+      if (!forceRefresh && storage.isInitialized) {
+        try {
+          final snap = await storage.readHomeSnapshot(source.key);
+          if (snap != null && !snap.isEmpty) {
+            _memHomes[source.key] = snap;
+            return snap;
+          }
+        } catch (_) {}
+      }
+      rethrow;
+    }
+  }
+
+  /// Fetches paginated items for a single dedicated short-drama [source].
+  /// When [typeId] is empty, fetches the source's unfiltered listing page
+  /// (supported natively by CMS JSON/XML; for Pan HTML page 1 falls back to
+  /// home items).
+  Future<List<VodItem>> fetchPage(
+    SiteConfig source,
+    String typeId, {
+    int page = 1,
+  }) async {
+    final cleanTypeId = typeId.trim();
+    if (source.type == SiteType.panHtml) {
+      if (cleanTypeId.isEmpty) {
+        if (page > 1) return const [];
+        final home = await fetchSourceHome(source);
+        return home.items;
+      }
+      return panSiteEngine.fetchCategory(source, cleanTypeId, page: page);
+    }
+    return cmsEngine.fetchCategory(source, cleanTypeId, page: page);
+  }
+
+  /// Fetches short-drama recommendations exclusively from the configured
+  /// [duanjuSources] (used for HomePage's 热门短剧 preview and PlayerPage's
+  /// continuous binge queue).
+  Future<List<VodItem>> fetchRecommends(
+    List<SiteConfig> duanjuSources, {
+    int limit = 24,
+    int maxSources = 3,
     bool forceRefresh = false,
     bool allowNetworkProbe = true,
-    int concurrency = 6,
-    Duration perSiteTimeout = const Duration(seconds: 6),
   }) async {
-    final enabledSites = sites
+    final enabled = duanjuSources
         .where(
           (s) => s.enabled && !DoubanDiscoveryEngine.isDoubanSiteKey(s.key),
         )
+        .take(maxSources)
         .toList();
-    if (enabledSites.isEmpty) {
-      _memDetected = const [];
-      return const [];
-    }
-
-    final enabledByKey = {for (final s in enabledSites) s.key: s};
-
-    if (!forceRefresh) {
-      final cached = _readCachedSources(enabledByKey);
-      if (cached != null) {
-        _memDetected = cached;
-        return cached;
-      }
-      if (allowNetworkProbe && _inFlightDetect != null) {
-        return _inFlightDetect!;
-      }
-    }
-
-    Future<List<DuanjuSourceInfo>> runProbe() async {
-      final detected = <DuanjuSourceInfo>[];
-      var cursor = 0;
-
-      Future<void> worker() async {
-        while (true) {
-          final idx = cursor++;
-          if (idx >= enabledSites.length) return;
-          final site = enabledSites[idx];
-          final found = await _probeSingleSite(
-            site,
-            forceRefresh: forceRefresh,
-            allowNetworkProbe: allowNetworkProbe,
-            timeout: perSiteTimeout,
-          );
-          if (found != null) {
-            detected.add(found);
-          }
-        }
-      }
-
-      final workerCount = min(concurrency.clamp(1, 8), enabledSites.length);
-      await Future.wait(List.generate(workerCount, (_) => worker()));
-
-      // Preserve user's site ordering.
-      final orderIndex = {
-        for (var i = 0; i < enabledSites.length; i++) enabledSites[i].key: i,
-      };
-      detected.sort(
-        (a, b) => (orderIndex[a.siteKey] ?? 9999)
-            .compareTo(orderIndex[b.siteKey] ?? 9999),
-      );
-
-      final result = List<DuanjuSourceInfo>.unmodifiable(detected);
-      if (allowNetworkProbe || detected.isNotEmpty) {
-        _memDetected = result;
-        if (storage.isInitialized) {
-          await storage.saveDuanjuSourcesCacheRaw(
-            jsonEncode(detected.map((d) => d.toJson()).toList()),
-          );
-        }
-      }
-      return result;
-    }
-
-    if (!forceRefresh && allowNetworkProbe) {
-      late final Future<List<DuanjuSourceInfo>> task;
-      task = runProbe().whenComplete(() {
-        if (identical(_inFlightDetect, task)) {
-          _inFlightDetect = null;
-        }
-      });
-      _inFlightDetect = task;
-      return task;
-    }
-    return runProbe();
-  }
-
-  /// Fetches aggregated, title-deduplicated short-drama recommendations from
-  /// the top [maxSources] detected sources.
-  Future<List<VodItem>> fetchRecommends(
-    List<SiteConfig> sites, {
-    int limit = 24,
-    int maxSources = 4,
-    bool forceRefresh = false,
-    bool allowNetworkProbe = true,
-  }) async {
-    final sources = await detectSources(
-      sites,
-      forceRefresh: forceRefresh,
-      allowNetworkProbe: allowNetworkProbe,
-    );
-    if (sources.isEmpty) return const [];
-
-    final siteMap = {for (final s in sites) s.key: s};
-    final top = sources.take(maxSources).toList();
+    if (enabled.isEmpty) return const [];
 
     final pages = await Future.wait(
-      top.map((src) async {
-        final site = siteMap[src.siteKey];
-        if (site == null) return const <VodItem>[];
+      enabled.map((src) async {
         try {
-          return await fetchPage(site, src.typeId, page: 1)
-              .timeout(const Duration(seconds: 8));
+          final home = await fetchSourceHome(
+            src,
+            forceRefresh: forceRefresh,
+            allowNetwork: allowNetworkProbe,
+            timeout: const Duration(seconds: 8),
+          );
+          if (home.items.isNotEmpty) return home.items;
+          if (home.categories.isNotEmpty && allowNetworkProbe) {
+            return await fetchPage(
+              src,
+              home.categories.first.typeId,
+              page: 1,
+            ).timeout(const Duration(seconds: 8));
+          }
+          return const <VodItem>[];
         } catch (_) {
           return const <VodItem>[];
         }
@@ -389,22 +290,10 @@ class DuanjuEngine {
     return out;
   }
 
-  Future<List<VodItem>> fetchPage(
-    SiteConfig site,
-    String typeId, {
-    int page = 1,
-  }) {
-    if (site.type == SiteType.panHtml) {
-      return panSiteEngine.fetchCategory(site, typeId, page: page);
-    }
-    return cmsEngine.fetchCategory(site, typeId, page: page);
-  }
-
-  /// Concurrently searches the discovered short-drama [sources] for [keyword]
-  /// and streams per-source [SearchChunk]s as each site responds.
+  /// Concurrently searches the configured dedicated short-drama [sources] for
+  /// [keyword] and streams per-source [SearchChunk]s as each source responds.
   Stream<SearchChunk> searchSources(
-    List<SiteConfig> sites,
-    List<DuanjuSourceInfo> sources,
+    List<SiteConfig> sources,
     String keyword, {
     int concurrency = 4,
     Duration perSiteTimeout = const Duration(seconds: 10),
@@ -414,21 +303,16 @@ class DuanjuEngine {
       return const Stream<SearchChunk>.empty();
     }
 
-    final siteByKey = <String, SiteConfig>{
-      for (final s in sites)
-        if (s.enabled &&
-            s.searchable &&
-            !DoubanDiscoveryEngine.isDoubanSiteKey(s.key))
-          s.key: s,
-    };
-
-    final targets = <({SiteConfig site, DuanjuSourceInfo source})>[];
+    final targets = <SiteConfig>[];
     final seenKeys = <String>{};
-    for (final src in sources) {
-      if (!seenKeys.add(src.siteKey)) continue;
-      final site = siteByKey[src.siteKey];
-      if (site != null) {
-        targets.add((site: site, source: src));
+    for (final site in sources) {
+      if (!site.enabled ||
+          !site.searchable ||
+          DoubanDiscoveryEngine.isDoubanSiteKey(site.key)) {
+        continue;
+      }
+      if (seenKeys.add(site.key)) {
+        targets.add(site);
       }
     }
 
@@ -455,9 +339,7 @@ class DuanjuEngine {
         while (!cancelled) {
           final idx = cursor++;
           if (idx >= targets.length) return;
-          final target = targets[idx];
-          final site = target.site;
-          final src = target.source;
+          final site = targets[idx];
           try {
             final rawItems = await (site.type == SiteType.panHtml
                     ? panSiteEngine.searchCancelable(
@@ -475,14 +357,13 @@ class DuanjuEngine {
             final seenVodKeys = <String>{};
             final matched = <VodItem>[];
             for (final item in rawItems) {
-              if (!isDuanjuSearchMatch(item, src)) continue;
               if (seenVodKeys.add(item.vodKey)) {
                 matched.add(item);
               }
             }
             matched.sort(
-              (a, b) => _duanjuMatchScore(b, src, lowerKw)
-                  .compareTo(_duanjuMatchScore(a, src, lowerKw)),
+              (a, b) => _searchRelevanceScore(b, lowerKw)
+                  .compareTo(_searchRelevanceScore(a, lowerKw)),
             );
 
             if (!cancelled && !controller.isClosed) {
@@ -532,93 +413,12 @@ class DuanjuEngine {
     return controller.stream;
   }
 
-  void invalidateCache() {
-    _memDetected = null;
-  }
-
-  List<DuanjuSourceInfo>? _readCachedSources(
-    Map<String, SiteConfig> enabledByKey,
-  ) {
-    if (_memDetected != null) {
-      final valid = _memDetected!
-          .where((d) => enabledByKey.containsKey(d.siteKey) && d.typeId.isNotEmpty)
-          .toList();
-      if (valid.isNotEmpty) return valid;
+  void invalidateCache({String? siteKey}) {
+    if (siteKey != null) {
+      _memHomes.remove(siteKey);
+    } else {
+      _memHomes.clear();
     }
-
-    if (!storage.isInitialized) return null;
-    final raw = storage.getDuanjuSourcesCacheRaw();
-    if (raw.isEmpty) return null;
-    try {
-      final decoded = jsonDecode(raw);
-      if (decoded is! List) return null;
-      final parsed = decoded
-          .whereType<Map>()
-          .map((e) => DuanjuSourceInfo.fromJson(Map<String, dynamic>.from(e)))
-          .where((d) => enabledByKey.containsKey(d.siteKey) && d.typeId.isNotEmpty)
-          .toList();
-      return parsed.isEmpty ? null : parsed;
-    } catch (_) {
-      return null;
-    }
-  }
-
-  Future<DuanjuSourceInfo?> _probeSingleSite(
-    SiteConfig site, {
-    required bool forceRefresh,
-    required bool allowNetworkProbe,
-    required Duration timeout,
-  }) async {
-    List<VodCategory> categories = const [];
-
-    if (!forceRefresh && storage.isInitialized) {
-      try {
-        final snap = await storage.readHomeSnapshot(site.key);
-        if (snap != null && snap.categories.isNotEmpty) {
-          categories = snap.categories;
-        }
-      } catch (_) {}
-    }
-
-    if (categories.isEmpty && allowNetworkProbe) {
-      try {
-        final home = site.type == SiteType.panHtml
-            ? await panSiteEngine.fetchHome(site).timeout(timeout)
-            : await cmsEngine.fetchHome(site).timeout(timeout);
-        categories = home.categories;
-      } catch (_) {
-        return null;
-      }
-    }
-
-    if (categories.isEmpty) return null;
-
-    VodCategory? primary;
-    for (final c in categories) {
-      if (isDuanjuCategoryName(c.typeName)) {
-        // Prefer exact/concise primary category like "短剧" or "热门短剧".
-        if (primary == null ||
-            c.typeName.trim() == '短剧' ||
-            (c.typeName.length < primary.typeName.length &&
-                primary.typeName.trim() != '短剧')) {
-          primary = c;
-        }
-      }
-    }
-    if (primary == null || primary.typeId.isEmpty) return null;
-
-    final subs = categories
-        .where((c) => c.typeId != primary!.typeId && isDuanjuCategoryName(c.typeName))
-        .toList();
-
-    return DuanjuSourceInfo(
-      siteKey: site.key,
-      siteName: site.name,
-      siteType: site.type,
-      typeId: primary.typeId,
-      typeName: primary.typeName,
-      subCategories: subs,
-    );
   }
 
   static String _normalizeDuanjuTitle(String raw) {

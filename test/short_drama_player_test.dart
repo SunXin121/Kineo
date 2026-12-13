@@ -421,8 +421,7 @@ void main() {
           type: SiteType.cmsJson,
           apiUrl: 'https://dj-shell.test/api',
         );
-        await storage.saveSites([site]);
-        await storage.setActiveSiteKey('dj_shell_site');
+        await storage.saveDuanjuSources([site]);
 
         final stubDetail1 = VodItem(
           id: 'd9',
@@ -674,8 +673,7 @@ void main() {
           type: SiteType.cmsJson,
           apiUrl: 'https://dj-auto.test/api',
         );
-        await storage.saveSites([site]);
-        await storage.setActiveSiteKey('dj_auto_site');
+        await storage.saveDuanjuSources([site]);
 
         final drama1 = VodItem(
           id: 'a1',

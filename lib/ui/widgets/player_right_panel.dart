@@ -223,7 +223,10 @@ class _PlayerRightPanelState extends State<PlayerRightPanel> {
     if (_lastSearchedTitle == kw && (_hasSearchedSites || _searchingSites)) {
       return;
     }
-    if (widget.sourceManager.sites.isEmpty) return;
+    final isShortDramaPool = (widget.isShortDrama ||
+            widget.sourceManager.isDuanjuSiteKey(widget.vod.siteKey)) &&
+        widget.sourceManager.duanjuSources.isNotEmpty;
+    if (!isShortDramaPool && widget.sourceManager.sites.isEmpty) return;
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted) {
         _runSiteSearch(kw);
@@ -247,7 +250,16 @@ class _PlayerRightPanelState extends State<PlayerRightPanel> {
       _siteCandidates = const [];
     });
 
-    _searchSub = widget.sourceManager.aggregateSearch(kw).listen(
+    final useDuanjuSources = (widget.isShortDrama ||
+            widget.sourceManager.isDuanjuSiteKey(widget.vod.siteKey)) &&
+        widget.sourceManager.duanjuSources.isNotEmpty;
+    _searchSub = widget.sourceManager
+        .aggregateSearch(
+          kw,
+          sitesOverride:
+              useDuanjuSources ? widget.sourceManager.duanjuSources : null,
+        )
+        .listen(
       (chunk) {
         if (!mounted) return;
         if (chunk.completed) {

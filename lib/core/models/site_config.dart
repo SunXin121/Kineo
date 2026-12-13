@@ -152,16 +152,20 @@ class LiveSourceConfig {
 class SubscriptionImportResult {
   const SubscriptionImportResult({
     this.sites = const [],
+    this.duanjuSources = const [],
     this.lives = const [],
     this.skippedJarCount = 0,
     this.warnings = const [],
     this.addedSitesCount,
     this.skippedDuplicateSitesCount = 0,
+    this.addedDuanjuSourcesCount,
+    this.skippedDuplicateDuanjuSourcesCount = 0,
     this.addedLivesCount,
     this.skippedDuplicateLivesCount = 0,
   });
 
   final List<SiteConfig> sites;
+  final List<SiteConfig> duanjuSources;
   final List<LiveSourceConfig> lives;
   final int skippedJarCount;
   final List<String> warnings;
@@ -173,6 +177,12 @@ class SubscriptionImportResult {
   /// Number of incoming sites skipped because an identical URL already existed.
   final int skippedDuplicateSitesCount;
 
+  /// Number of newly appended short-drama sources when applied in additive mode.
+  final int? addedDuanjuSourcesCount;
+
+  /// Number of incoming short-drama sources skipped because the URL already existed.
+  final int skippedDuplicateDuanjuSourcesCount;
+
   /// Number of newly appended live sources when applied in additive mode.
   final int? addedLivesCount;
 
@@ -180,26 +190,36 @@ class SubscriptionImportResult {
   final int skippedDuplicateLivesCount;
 
   int get effectiveAddedSitesCount => addedSitesCount ?? sites.length;
+  int get effectiveAddedDuanjuSourcesCount =>
+      addedDuanjuSourcesCount ?? duanjuSources.length;
   int get effectiveAddedLivesCount => addedLivesCount ?? lives.length;
 
   SubscriptionImportResult copyWith({
     List<SiteConfig>? sites,
+    List<SiteConfig>? duanjuSources,
     List<LiveSourceConfig>? lives,
     int? skippedJarCount,
     List<String>? warnings,
     int? addedSitesCount,
     int? skippedDuplicateSitesCount,
+    int? addedDuanjuSourcesCount,
+    int? skippedDuplicateDuanjuSourcesCount,
     int? addedLivesCount,
     int? skippedDuplicateLivesCount,
   }) {
     return SubscriptionImportResult(
       sites: sites ?? this.sites,
+      duanjuSources: duanjuSources ?? this.duanjuSources,
       lives: lives ?? this.lives,
       skippedJarCount: skippedJarCount ?? this.skippedJarCount,
       warnings: warnings ?? this.warnings,
       addedSitesCount: addedSitesCount ?? this.addedSitesCount,
       skippedDuplicateSitesCount:
           skippedDuplicateSitesCount ?? this.skippedDuplicateSitesCount,
+      addedDuanjuSourcesCount:
+          addedDuanjuSourcesCount ?? this.addedDuanjuSourcesCount,
+      skippedDuplicateDuanjuSourcesCount: skippedDuplicateDuanjuSourcesCount ??
+          this.skippedDuplicateDuanjuSourcesCount,
       addedLivesCount: addedLivesCount ?? this.addedLivesCount,
       skippedDuplicateLivesCount:
           skippedDuplicateLivesCount ?? this.skippedDuplicateLivesCount,
@@ -208,6 +228,8 @@ class SubscriptionImportResult {
 
   Map<String, dynamic> toJson() => {
         'sites': sites.map((s) => s.toJson()).toList(),
+        if (duanjuSources.isNotEmpty)
+          'duanjuSources': duanjuSources.map((s) => s.toJson()).toList(),
         'lives': lives.map((l) => l.toJson()).toList(),
         'skippedJarCount': skippedJarCount,
         'warnings': warnings,
@@ -219,6 +241,21 @@ class SubscriptionImportResult {
       for (final item in json['sites'] as List) {
         if (item is Map) {
           sites.add(SiteConfig.fromJson(Map<String, dynamic>.from(item)));
+        }
+      }
+    }
+    final duanjuSources = <SiteConfig>[];
+    final rawDuanju = json['duanjuSources'] ??
+        json['duanju_sources'] ??
+        json['duanjus'] ??
+        json['duanju'] ??
+        json['shortDramas'] ??
+        json['short_dramas'];
+    if (rawDuanju is List) {
+      for (final item in rawDuanju) {
+        if (item is Map) {
+          duanjuSources
+              .add(SiteConfig.fromJson(Map<String, dynamic>.from(item)));
         }
       }
     }
@@ -238,6 +275,7 @@ class SubscriptionImportResult {
     }
     return SubscriptionImportResult(
       sites: sites,
+      duanjuSources: duanjuSources,
       lives: lives,
       skippedJarCount: json['skippedJarCount'] is num
           ? (json['skippedJarCount'] as num).toInt()

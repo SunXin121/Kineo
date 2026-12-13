@@ -87,6 +87,7 @@ class StorageService {
   static const String _kSubscriptionUrl = 'kineo.subscription_url';
   static const String _kSitesJson = 'kineo.sites_json';
   static const String _kActiveSiteKey = 'kineo.active_site_key';
+  static const String _kDuanjuSourcesJson = 'kineo.duanju_sources_json';
   static const String _kLiveSourcesJson = 'kineo.live_sources_json';
   static const String _kWatchHistoryJson = 'kineo.watch_history_json';
   static const String _kFavoritesJson = 'kineo.favorites_json';
@@ -107,7 +108,6 @@ class StorageService {
   static const String _kAdFilterConfigJson = 'kineo.player.ad_filter_json';
   static const String _kSkipIntroOutroJson = 'kineo.player.skip_intro_outro_json';
   static const String _kDefaultEpgUrl = 'kineo.live.default_epg_url';
-  static const String _kDuanjuSourcesCacheJson = 'kineo.duanju.sources_cache_json';
   static const String _kPlayerPreferencesJson = 'kineo.player.preferences_json';
   static const String _kDownloadTasksJson = 'kineo.player.download_tasks_json';
 
@@ -120,6 +120,7 @@ class StorageService {
 
   // In-memory parsed caches & O(1) lookup structures
   List<SiteConfig>? _sitesCache;
+  List<SiteConfig>? _duanjuSourcesCache;
   List<LiveSourceConfig>? _liveSourcesCache;
 
   List<WatchHistoryItem>? _rawWatchHistoryMutable;
@@ -401,6 +402,35 @@ class StorageService {
 
   Future<void> setActiveSiteKey(String key) async {
     await _requirePrefs.setString(_kActiveSiteKey, key.trim());
+  }
+
+  List<SiteConfig> getDuanjuSources() {
+    final cached = _duanjuSourcesCache;
+    if (cached != null) return cached;
+    final raw = _requirePrefs.getString(_kDuanjuSourcesJson);
+    if (raw == null || raw.isEmpty) {
+      return _duanjuSourcesCache = const [];
+    }
+    try {
+      final decoded = jsonDecode(raw);
+      if (decoded is! List) return _duanjuSourcesCache = const [];
+      final parsed = List<SiteConfig>.unmodifiable(
+        decoded
+            .whereType<Map>()
+            .map((e) => SiteConfig.fromJson(Map<String, dynamic>.from(e))),
+      );
+      _duanjuSourcesCache = parsed;
+      return parsed;
+    } catch (_) {
+      return _duanjuSourcesCache = const [];
+    }
+  }
+
+  Future<void> saveDuanjuSources(List<SiteConfig> sources) async {
+    final snapshot = List<SiteConfig>.unmodifiable(sources);
+    _duanjuSourcesCache = snapshot;
+    final encoded = jsonEncode(snapshot.map((s) => s.toJson()).toList());
+    await _requirePrefs.setString(_kDuanjuSourcesJson, encoded);
   }
 
   List<LiveSourceConfig> getLiveSources() {
@@ -1484,21 +1514,6 @@ class StorageService {
         await f.delete();
       } catch (_) {}
     }
-  }
-
-  // ---------------------------------------------------------------------------
-  // Short Drama (短剧) Detected Sources Cache
-  // ---------------------------------------------------------------------------
-
-  String getDuanjuSourcesCacheRaw() =>
-      _requirePrefs.getString(_kDuanjuSourcesCacheJson) ?? '';
-
-  Future<void> saveDuanjuSourcesCacheRaw(String jsonPayload) async {
-    await _requirePrefs.setString(_kDuanjuSourcesCacheJson, jsonPayload);
-  }
-
-  Future<void> clearDuanjuSourcesCache() async {
-    await _requirePrefs.remove(_kDuanjuSourcesCacheJson);
   }
 
   List<DanmakuFilterRule> getDanmakuFilters() {

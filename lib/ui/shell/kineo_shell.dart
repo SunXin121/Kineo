@@ -1178,7 +1178,7 @@ class _KineoShellState extends State<KineoShell> {
               _openDuanjuTab();
             },
             icon: const Icon(Icons.bolt_rounded, size: 16),
-            label: const Text('短剧聚合'),
+            label: const Text('短剧专区'),
           ),
           TextButton(
             onPressed: () {

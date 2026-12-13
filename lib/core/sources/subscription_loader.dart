@@ -98,7 +98,8 @@ class SubscriptionLoader {
     // Handle TVBox multi-warehouse index (`{"urls": [{"url": "...", "name": "..."}]}`).
     if (decoded is Map &&
         decoded['urls'] is List &&
-        decoded['sites'] == null) {
+        decoded['sites'] == null &&
+        !_hasDedicatedDuanjuField(decoded)) {
       final urls = decoded['urls'] as List;
       final failedWarnings = <String>[];
       for (final entry in urls) {
@@ -113,6 +114,7 @@ class SubscriptionLoader {
               );
               return SubscriptionImportResult(
                 sites: nested.sites,
+                duanjuSources: nested.duanjuSources,
                 lives: nested.lives,
                 skippedJarCount: nested.skippedJarCount,
                 warnings: [
@@ -158,6 +160,7 @@ class SubscriptionLoader {
     // Check if the payload is actually a single Apple CMS JSON response rather
     // than a TVBox subscription file.
     if (root['sites'] == null &&
+        !_hasDedicatedDuanjuField(root) &&
         (root['class'] is List || root['list'] is List) &&
         baseUrl != null &&
         baseUrl.isNotEmpty) {
@@ -176,21 +179,29 @@ class SubscriptionLoader {
     }
 
     final sites = <SiteConfig>[];
+    final duanjuSources = <SiteConfig>[];
     final lives = <LiveSourceConfig>[];
     final warnings = <String>[];
     var skippedJarCount = 0;
+    final usedKeys = <String>{};
 
-    final rawSites = root['sites'];
-    if (rawSites is List) {
-      final usedKeys = <String>{};
-      for (var i = 0; i < rawSites.length; i++) {
-        final item = rawSites[i];
+    void parseSiteList(
+      List<dynamic> rawList, {
+      required bool forceDuanju,
+    }) {
+      for (var i = 0; i < rawList.length; i++) {
+        final item = rawList[i];
         if (item is! Map) continue;
 
         final rawKey = (item['key'] ?? '').toString().trim();
         final rawName = (item['name'] ?? rawKey).toString().trim();
         final cleanName = TitleCleaner.cleanSiteName(rawName);
-        final api = (item['api'] ?? item['apiUrl'] ?? '').toString().trim();
+        final api = (item['api'] ??
+                item['apiUrl'] ??
+                (forceDuanju ? item['url'] : null) ??
+                '')
+            .toString()
+            .trim();
         final rawDanmaku = (item['danmaku'] ??
                 item['danmakuUrl'] ??
                 item['danmaku_url'] ??
@@ -227,12 +238,21 @@ class SubscriptionLoader {
             ? resolvedDanmaku
             : '';
 
-        var key = rawKey.isNotEmpty ? rawKey : _makeSiteKey(cleanName, i);
+        final routeToDuanju = forceDuanju || _isExplicitDuanjuSiteEntry(item);
+        final targetList = routeToDuanju ? duanjuSources : sites;
+
+        var key = rawKey.isNotEmpty
+            ? rawKey
+            : _makeSiteKey(
+                cleanName,
+                i,
+                fallbackPrefix: routeToDuanju ? 'duanju' : 'site',
+              );
         while (!usedKeys.add(key)) {
           key = '${key}_$i';
         }
 
-        sites.add(
+        targetList.add(
           SiteConfig(
             key: key,
             name: cleanName.isNotEmpty ? cleanName : key,
@@ -242,10 +262,22 @@ class SubscriptionLoader {
             searchable: _toBool(item['searchable'], defaultValue: true),
             quickSearch: _toBool(item['quickSearch'], defaultValue: true),
             ext: ext,
-            order: sites.length,
+            order: targetList.length,
             enabled: _toBool(item['enabled'], defaultValue: true),
           ),
         );
+      }
+    }
+
+    final rawSites = root['sites'];
+    if (rawSites is List) {
+      parseSiteList(rawSites, forceDuanju: false);
+    }
+
+    for (final field in _duanjuFieldKeys) {
+      final rawDuanju = root[field];
+      if (rawDuanju is List) {
+        parseSiteList(rawDuanju, forceDuanju: true);
       }
     }
 
@@ -258,13 +290,15 @@ class SubscriptionLoader {
     }
 
     if (skippedJarCount > 0) {
+      final keptTotal = sites.length + duanjuSources.length;
       warnings.add(
-        '已自动跳过 $skippedJarCount 个仅限安卓端的 .jar (csp_*) 站源，保留 ${sites.length} 个全平台原生兼容站源。',
+        '已自动跳过 $skippedJarCount 个仅限安卓端的 .jar (csp_*) 站源，保留 $keptTotal 个全平台原生兼容站源。',
       );
     }
 
     return SubscriptionImportResult(
       sites: sites,
+      duanjuSources: duanjuSources,
       lives: lives,
       skippedJarCount: skippedJarCount,
       warnings: warnings,
@@ -484,12 +518,50 @@ class SubscriptionLoader {
     return defaultValue;
   }
 
-  static String _makeSiteKey(String seed, int index) {
+  static const List<String> _duanjuFieldKeys = [
+    'duanjuSources',
+    'duanju_sources',
+    'duanjus',
+    'duanju',
+    'shortDramas',
+    'short_dramas',
+  ];
+
+  static bool _hasDedicatedDuanjuField(Map<dynamic, dynamic> root) {
+    for (final key in _duanjuFieldKeys) {
+      if (root[key] is List) return true;
+    }
+    return false;
+  }
+
+  static bool _isExplicitDuanjuSiteEntry(Map<dynamic, dynamic> item) {
+    if (_toBool(item['isDuanju'], defaultValue: false) ||
+        _toBool(item['duanju'], defaultValue: false) ||
+        _toBool(item['isShortDrama'], defaultValue: false)) {
+      return true;
+    }
+    for (final raw in [item['category'], item['kind'], item['scope']]) {
+      final tag = (raw ?? '').toString().trim().toLowerCase();
+      if (tag == 'duanju' ||
+          tag == 'short_drama' ||
+          tag == 'shortdrama' ||
+          tag == '短剧') {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  static String _makeSiteKey(
+    String seed,
+    int index, {
+    String fallbackPrefix = 'site',
+  }) {
     final normalized = seed
         .toLowerCase()
         .replaceAll(_siteKeyCleanRegex, '_')
         .replaceAll(_siteKeyTrimUnderscoreRegex, '');
-    if (normalized.isEmpty) return 'site_$index';
+    if (normalized.isEmpty) return '${fallbackPrefix}_$index';
     return normalized;
   }
 }

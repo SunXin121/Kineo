@@ -586,7 +586,7 @@ class _PlayerPageState extends State<PlayerPage> {
         _shortDramaQueue.length - 1 - _shortDramaQueueIndex > 2) {
       return;
     }
-    if (widget.sourceManager.sites.isEmpty) return;
+    if (widget.sourceManager.duanjuSources.isEmpty) return;
 
     if (mounted) {
       setState(() => _isLoadingShortDramaQueue = true);
@@ -917,7 +917,9 @@ class _PlayerPageState extends State<PlayerPage> {
       _isShortDramaFromMetadata = widget.isShortDrama ||
           widget.shortDramaQueue.length > 1 ||
           (widget.resumeHistory?.isShortDrama ?? false) ||
-          (_activeVod != null && DuanjuEngine.isDuanjuVod(_activeVod!));
+          (_activeVod != null &&
+              (widget.sourceManager.isDuanjuSiteKey(_activeVod!.siteKey) ||
+                  DuanjuEngine.isDuanjuVod(_activeVod!)));
       _initShortDramaQueue();
     }
 
@@ -1188,7 +1190,8 @@ class _PlayerPageState extends State<PlayerPage> {
         _episodeIndex = nextEpIdx;
         _pendingSeekMs = nextPosMs;
         _isLoadingVodDetail = false;
-        if (DuanjuEngine.isDuanjuVod(loaded)) {
+        if (widget.sourceManager.isDuanjuSiteKey(loaded.siteKey) ||
+            DuanjuEngine.isDuanjuVod(loaded)) {
           _isShortDramaFromMetadata = true;
         }
         _syncVodLocalState();

@@ -360,7 +360,9 @@ class _DetailPageState extends State<DetailPage> {
   }
 
   bool get _isShortDrama =>
-      widget.isShortDrama || DuanjuEngine.isDuanjuVod(_vod);
+      widget.isShortDrama ||
+      widget.sourceManager.isDuanjuSiteKey(_vod.siteKey) ||
+      DuanjuEngine.isDuanjuVod(_vod);
 
   Future<void> _openPlayer({
     required int routeIndex,

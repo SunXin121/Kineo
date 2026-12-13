@@ -87,6 +87,7 @@ class ConfigBackupSummary {
     required this.includesCredentials,
     required this.includesUserData,
     required this.siteCount,
+    this.duanjuCount = 0,
     required this.liveCount,
     required this.hasSubscriptionUrl,
     required this.hasDefaultEpgUrl,
@@ -110,6 +111,7 @@ class ConfigBackupSummary {
   final bool includesCredentials;
   final bool includesUserData;
   final int siteCount;
+  final int duanjuCount;
   final int liveCount;
   final bool hasSubscriptionUrl;
   final bool hasDefaultEpgUrl;
@@ -134,6 +136,7 @@ class ConfigBackupSummary {
 
   bool get isEmpty =>
       siteCount == 0 &&
+      duanjuCount == 0 &&
       liveCount == 0 &&
       !hasSubscriptionUrl &&
       !hasDefaultEpgUrl &&
@@ -149,6 +152,7 @@ class ConfigBackupSummary {
   String toCompactSummary() {
     final parts = <String>[];
     if (siteCount > 0) parts.add('$siteCount 个站源');
+    if (duanjuCount > 0) parts.add('$duanjuCount 个短剧源');
     if (liveCount > 0) parts.add('$liveCount 个直播源');
     if (hasSubscriptionUrl) parts.add('订阅地址');
     if (hasDefaultEpgUrl) parts.add('EPG');
@@ -183,6 +187,7 @@ class ConfigBackupBundle {
     this.subscriptionUrl,
     this.activeSiteKey,
     this.sites,
+    this.duanjuSources,
     this.liveSources,
     this.defaultEpgUrl,
     this.themeMode,
@@ -216,6 +221,7 @@ class ConfigBackupBundle {
   final String? subscriptionUrl;
   final String? activeSiteKey;
   final List<SiteConfig>? sites;
+  final List<SiteConfig>? duanjuSources;
   final List<LiveSourceConfig>? liveSources;
   final String? defaultEpgUrl;
   final KineoThemeMode? themeMode;
@@ -283,6 +289,7 @@ class ConfigBackupBundle {
         includesCredentials: includesCredentials || nonEmptyCredentialCount > 0,
         includesUserData: includesUserData || hasUserDataSection,
         siteCount: sites?.length ?? 0,
+        duanjuCount: duanjuSources?.length ?? 0,
         liveCount: liveSources?.length ?? 0,
         hasSubscriptionUrl: (subscriptionUrl ?? '').trim().isNotEmpty,
         hasDefaultEpgUrl: (defaultEpgUrl ?? '').trim().isNotEmpty,
@@ -310,6 +317,7 @@ class ConfigImportResult {
   const ConfigImportResult({
     required this.mode,
     required this.sitesImported,
+    this.duanjuSourcesImported = 0,
     required this.liveSourcesImported,
     required this.credentialsImported,
     required this.danmakuFiltersImported,
@@ -323,6 +331,7 @@ class ConfigImportResult {
 
   final ConfigImportMode mode;
   final int sitesImported;
+  final int duanjuSourcesImported;
   final int liveSourcesImported;
   final int credentialsImported;
   final int danmakuFiltersImported;
@@ -337,6 +346,7 @@ class ConfigImportResult {
     final modeLabel = mode == ConfigImportMode.replace ? '覆盖导入' : '合并导入';
     final parts = <String>[];
     if (sitesImported > 0) parts.add('$sitesImported 个站源');
+    if (duanjuSourcesImported > 0) parts.add('$duanjuSourcesImported 个短剧源');
     if (liveSourcesImported > 0) parts.add('$liveSourcesImported 个直播源');
     if (credentialsImported > 0) parts.add('$credentialsImported 项凭据/密钥');
     if (danmakuFiltersImported > 0) {
@@ -390,6 +400,10 @@ class ConfigBackupService {
         .getSites()
         .where((s) => !DoubanDiscoveryEngine.isDoubanSiteKey(s.key))
         .toList();
+    final duanjuSources = storage
+        .getDuanjuSources()
+        .where((s) => !DoubanDiscoveryEngine.isDoubanSiteKey(s.key))
+        .toList();
     final liveSources = storage.getLiveSources();
     final pansou = storage.getPansouSettings();
     final danmaku = storage.getDanmakuSettings();
@@ -417,6 +431,7 @@ class ConfigBackupService {
       'subscriptionUrl': storage.subscriptionUrl,
       'activeSiteKey': storage.activeSiteKey,
       'sites': sites.map((s) => s.toJson()).toList(),
+      'duanjuSources': duanjuSources.map((s) => s.toJson()).toList(),
       'liveSources': liveSources.map((l) => l.toJson()).toList(),
       'defaultEpgUrl': storage.defaultEpgUrl,
       'themeMode': storage.themeMode.storageKey,
@@ -488,6 +503,7 @@ class ConfigBackupService {
   /// Quick summary counts of the current local [storage] state for Settings UI.
   static ({
     int sites,
+    int duanjuSources,
     int lives,
     int credentials,
     int danmakuFilters,
@@ -498,6 +514,7 @@ class ConfigBackupService {
     if (!storage.isInitialized) {
       return (
         sites: 0,
+        duanjuSources: 0,
         lives: 0,
         credentials: 0,
         danmakuFilters: 0,
@@ -519,6 +536,10 @@ class ConfigBackupService {
     return (
       sites: storage
           .getSites()
+          .where((s) => !DoubanDiscoveryEngine.isDoubanSiteKey(s.key))
+          .length,
+      duanjuSources: storage
+          .getDuanjuSources()
           .where((s) => !DoubanDiscoveryEngine.isDoubanSiteKey(s.key))
           .length,
       lives: storage.getLiveSources().length,
@@ -603,7 +624,9 @@ class ConfigBackupService {
     final loader = subscriptionLoader ?? SubscriptionLoader();
     try {
       final sub = loader.parseSubscriptionText(trimmed);
-      if (sub.sites.isNotEmpty || sub.lives.isNotEmpty) {
+      if (sub.sites.isNotEmpty ||
+          sub.duanjuSources.isNotEmpty ||
+          sub.lives.isNotEmpty) {
         final warnings = <String>[
           ...sub.warnings,
           if (sub.skippedJarCount > 0)
@@ -615,6 +638,8 @@ class ConfigBackupService {
           includesCredentials: false,
           includesUserData: false,
           sites: sub.sites.isNotEmpty ? sub.sites : null,
+          duanjuSources:
+              sub.duanjuSources.isNotEmpty ? sub.duanjuSources : null,
           liveSources: sub.lives.isNotEmpty ? sub.lives : null,
           warnings: warnings,
         );
@@ -626,7 +651,7 @@ class ConfigBackupService {
     if (decodedMap == null) {
       throw const FormatException('无法解析配置内容：不是合法的 JSON 或 Base64 配置文本');
     }
-    throw const FormatException('未识别到有效的 Kineo 配置项或站源/直播源数据');
+    throw const FormatException('未识别到有效的 Kineo 配置项或站源/短剧源/直播源数据');
   }
 
   ConfigBackupBundle _parseKineoBackupMap(Map<String, dynamic> root) {
@@ -707,6 +732,41 @@ class ConfigBackupService {
         );
       }
       sites = parsedSites;
+    }
+
+    // Dedicated short-drama sources
+    List<SiteConfig>? duanjuSources;
+    final rawDuanju = configMap.containsKey('duanjuSources')
+        ? configMap['duanjuSources']
+        : (configMap['duanju_sources'] ??
+            configMap['duanjus'] ??
+            configMap['duanju'] ??
+            configMap['shortDramas'] ??
+            configMap['short_dramas']);
+    if (rawDuanju is List) {
+      final parsedDuanju = <SiteConfig>[];
+      final seenKeys = <String>{};
+      var idx = 0;
+      for (final raw in rawDuanju) {
+        if (raw is! Map) continue;
+        final m = Map<String, dynamic>.from(raw);
+        final site = SiteConfig.fromJson(m);
+        final apiUrl = site.apiUrl.trim();
+        if (apiUrl.isEmpty) continue;
+        var key = site.key.trim();
+        if (key.isEmpty) key = 'imported_duanju_$idx';
+        idx++;
+        if (DoubanDiscoveryEngine.isDoubanSiteKey(key)) continue;
+        if (!seenKeys.add(key)) continue;
+        parsedDuanju.add(
+          site.copyWith(
+            key: key,
+            name: site.name.trim().isNotEmpty ? site.name.trim() : key,
+            apiUrl: apiUrl,
+          ),
+        );
+      }
+      duanjuSources = parsedDuanju;
     }
 
     // Live sources
@@ -917,6 +977,7 @@ class ConfigBackupService {
       subscriptionUrl: subscriptionUrl,
       activeSiteKey: activeSiteKey,
       sites: sites,
+      duanjuSources: duanjuSources,
       liveSources: liveSources,
       defaultEpgUrl: defaultEpgUrl,
       themeMode: themeMode,
@@ -943,6 +1004,7 @@ class ConfigBackupService {
 
     if (bundle.summary.isEmpty &&
         sites == null &&
+        duanjuSources == null &&
         liveSources == null &&
         subscriptionUrl == null &&
         defaultEpgUrl == null) {
@@ -971,6 +1033,7 @@ class ConfigBackupService {
     final isReplace = options.mode == ConfigImportMode.replace;
     final appliedSections = <String>[];
     var sitesImported = 0;
+    var duanjuImported = 0;
     var livesImported = 0;
     var credsImported = 0;
     var filtersImported = 0;
@@ -1012,6 +1075,32 @@ class ConfigBackupService {
         sitesImported = incomingSites.length;
       }
       appliedSections.add('站源');
+    }
+
+    // 2.5 Dedicated short-drama sources
+    if (bundle.duanjuSources != null) {
+      final incomingDuanju = bundle.duanjuSources!
+          .where((s) => !DoubanDiscoveryEngine.isDoubanSiteKey(s.key))
+          .toList();
+      if (isReplace) {
+        final sorted = List<SiteConfig>.from(incomingDuanju)
+          ..sort((a, b) => a.order.compareTo(b.order));
+        await storage.saveDuanjuSources(sorted);
+        duanjuImported = sorted.length;
+      } else {
+        final mergedByKey = <String, SiteConfig>{
+          for (final s in storage.getDuanjuSources())
+            if (!DoubanDiscoveryEngine.isDoubanSiteKey(s.key)) s.key: s,
+        };
+        for (final s in incomingDuanju) {
+          mergedByKey[s.key] = s;
+        }
+        final merged = mergedByKey.values.toList()
+          ..sort((a, b) => a.order.compareTo(b.order));
+        await storage.saveDuanjuSources(merged);
+        duanjuImported = incomingDuanju.length;
+      }
+      appliedSections.add('短剧源');
     }
 
     // 3. Active site key
@@ -1295,6 +1384,7 @@ class ConfigBackupService {
     return ConfigImportResult(
       mode: options.mode,
       sitesImported: sitesImported,
+      duanjuSourcesImported: duanjuImported,
       liveSourcesImported: livesImported,
       credentialsImported: credsImported,
       danmakuFiltersImported: filtersImported,

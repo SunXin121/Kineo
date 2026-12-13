@@ -111,11 +111,12 @@ class CmsSourceEngine {
         if (filters?.genreClass.isNotEmpty == true) 'class': filters!.genreClass,
         if (filters?.sortBy.isNotEmpty == true) 'by': filters!.sortBy,
       };
+      final cleanTypeId = typeId.trim();
       if (site.type == SiteType.cmsXml) {
         final xml = await _http.getTextWithVpnOrDirectFallback(
           _buildUrl(site.apiUrl, {
             'ac': 'videolist',
-            't': typeId,
+            if (cleanTypeId.isNotEmpty) 't': cleanTypeId,
             'pg': '$p',
             ...extraParams,
           }),
@@ -126,7 +127,7 @@ class CmsSourceEngine {
       final json = await _http.getJsonWithVpnOrDirectFallback(
         _buildUrl(site.apiUrl, {
           'ac': 'detail',
-          't': typeId,
+          if (cleanTypeId.isNotEmpty) 't': cleanTypeId,
           'pg': '$p',
           ...extraParams,
         }),

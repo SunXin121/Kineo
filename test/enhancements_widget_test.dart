@@ -130,7 +130,7 @@ void main() {
       type: SiteType.cmsJson,
       apiUrl: 'https://dj.test/api',
     );
-    await storage.saveSites([cmsSite]);
+    await storage.saveDuanjuSources([cmsSite]);
 
     final cms = _StubCmsEngine(
       homes: {
@@ -159,7 +159,7 @@ void main() {
     );
     await manager.init();
 
-    // 1. DuanjuPage renders detected source & aggregated short drama card cleanly
+    // 1. DuanjuPage renders dedicated short-drama source & card cleanly
     await tester.pumpWidget(
       MaterialApp(
         theme: KineoTheme.dark(),
@@ -170,8 +170,8 @@ void main() {
       ),
     );
     await tester.pumpAndSettle();
-    expect(find.text('短剧聚合'), findsOneWidget);
-    expect(find.text('已发现 1 个短剧源'), findsOneWidget);
+    expect(find.text('短剧专区'), findsOneWidget);
+    expect(find.text('1 个短剧源'), findsOneWidget);
     expect(find.text('逆袭人生80集'), findsAtLeastNWidgets(1));
 
     // 2. SettingsPage renders Default EPG and About section (while omitting
@@ -331,26 +331,32 @@ void main() {
       await storage.init();
       await storage.setDoubanScrapeEnabled(false);
 
-      const cmsSite = SiteConfig(
+      const vodSite = SiteConfig(
+        key: 'vod_nav_site',
+        name: '影视导航站',
+        type: SiteType.cmsJson,
+        apiUrl: 'https://vod-nav.test/api',
+      );
+      const djSite = SiteConfig(
         key: 'dj_nav_site',
         name: '短剧导航站',
         type: SiteType.cmsJson,
         apiUrl: 'https://dj-nav.test/api',
       );
-      await storage.saveSites([cmsSite]);
-      await storage.setActiveSiteKey('dj_nav_site');
+      await storage.saveSites([vodSite]);
+      await storage.saveDuanjuSources([djSite]);
+      await storage.setActiveSiteKey('vod_nav_site');
       await storage.writeHomeSnapshot(
-        'dj_nav_site',
+        'vod_nav_site',
         const HomePageData(
           categories: [
             VodCategory(typeId: '1', typeName: '电影'),
-            VodCategory(typeId: '99', typeName: '短剧'),
           ],
           items: [
             VodItem(
               id: 'm1',
-              siteKey: 'dj_nav_site',
-              siteName: '短剧导航站',
+              siteKey: 'vod_nav_site',
+              siteName: '影视导航站',
               title: '星海漫游',
               remarks: 'HD',
             ),
@@ -360,28 +366,32 @@ void main() {
 
       final cms = _StubCmsEngine(
         homes: {
-          'dj_nav_site': const HomePageData(
+          'vod_nav_site': const HomePageData(
             categories: [
               VodCategory(typeId: '1', typeName: '电影'),
-              VodCategory(typeId: '99', typeName: '短剧'),
             ],
             items: [
               VodItem(
                 id: 'm1',
-                siteKey: 'dj_nav_site',
-                siteName: '短剧导航站',
+                siteKey: 'vod_nav_site',
+                siteName: '影视导航站',
                 title: '星海漫游',
                 remarks: 'HD',
               ),
             ],
           ),
+          'dj_nav_site': const HomePageData(
+            categories: [
+              VodCategory(typeId: '99', typeName: '都市'),
+            ],
+          ),
         },
         categories: {
-          'dj_nav_site::1::1': const [
+          'vod_nav_site::1::1': const [
             VodItem(
               id: 'm1',
-              siteKey: 'dj_nav_site',
-              siteName: '短剧导航站',
+              siteKey: 'vod_nav_site',
+              siteName: '影视导航站',
               title: '星海漫游',
               remarks: 'HD',
             ),
@@ -443,7 +453,7 @@ void main() {
       2,
     );
     expect(find.byType(DuanjuPage), findsOneWidget);
-    expect(find.text('短剧聚合'), findsOneWidget);
+    expect(find.text('短剧专区'), findsOneWidget);
     // Dedicated sidebar tab has no route back arrow.
     expect(
       find.descendant(

@@ -181,6 +181,16 @@ Future<void> _seedRichConfig(StorageService storage, SourceManager manager) asyn
     ),
   ]);
   await storage.setActiveSiteKey('cms_fast');
+  await storage.saveDuanjuSources(const [
+    SiteConfig(
+      key: 'hongguo_dj',
+      name: '红果短剧',
+      type: SiteType.cmsJson,
+      apiUrl: 'https://duanju.example.com/api.php/provide/vod/',
+      danmakuUrl: 'https://duanju.example.com/danmaku/{vodId}/{playId}.xml',
+      order: 0,
+    ),
+  ]);
   await storage.saveLiveSources(const [
     LiveSourceConfig(
       name: '高清卫视',
@@ -830,15 +840,19 @@ void main() {
         );
         await tester.pumpAndSettle();
 
-        // Verify 3-button bars fit cleanly on a SINGLE ROW on 390px mobile!
+        // Verify 4-button action bar fits cleanly in 2×2 grid on 390px mobile!
         final pasteJsonRect =
             tester.getRect(find.byKey(const ValueKey('settings_paste_json_btn')));
         final addSiteRect =
             tester.getRect(find.byKey(const ValueKey('settings_add_site_btn')));
+        final addDuanjuRect =
+            tester.getRect(find.byKey(const ValueKey('settings_add_duanju_btn')));
         final addLiveRect =
             tester.getRect(find.byKey(const ValueKey('settings_add_live_btn')));
         expect((pasteJsonRect.top - addSiteRect.top).abs(), lessThan(2.0));
-        expect((addSiteRect.top - addLiveRect.top).abs(), lessThan(2.0));
+        expect((addDuanjuRect.top - addLiveRect.top).abs(), lessThan(2.0));
+        expect(addDuanjuRect.top, greaterThan(pasteJsonRect.bottom));
+        expect(addSiteRect.right, lessThanOrEqualTo(390.0));
         expect(addLiveRect.right, lessThanOrEqualTo(390.0));
 
         final exportBtnMob =
@@ -889,6 +903,8 @@ void main() {
 
         // Verify ALL state restored cleanly on mobile viewport with zero overflow
         expect(envB.manager.sites, hasLength(2));
+        expect(envB.manager.duanjuSources, hasLength(1));
+        expect(envB.manager.duanjuSources.first.key, 'hongguo_dj');
         expect(envB.manager.themeMode, KineoThemeMode.light);
         expect(envB.storage.quarkCookie, '__pus=quark_secret_123');
         expect(
