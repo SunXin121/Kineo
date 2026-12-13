@@ -141,6 +141,7 @@ class DefaultSubscriptionBootstrap {
     return a.name != b.name ||
         a.type != b.type ||
         a.apiUrl != b.apiUrl ||
+        a.danmakuUrl != b.danmakuUrl ||
         a.searchable != b.searchable ||
         a.quickSearch != b.quickSearch ||
         a.ext != b.ext ||

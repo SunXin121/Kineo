@@ -5,6 +5,7 @@ import 'package:cached_network_image/cached_network_image.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../core/danmaku/danmaku_models.dart';
+import '../../core/danmaku/danmaku_url_resolver.dart';
 import '../../core/history/play_record_matcher.dart';
 import '../../core/metadata/media_meta_service.dart';
 import '../../core/models/playback_models.dart' as kineo_models
@@ -454,6 +455,25 @@ class _PlayerRightPanelState extends State<PlayerRightPanel> {
                       totalFiles: eps.isNotEmpty ? eps.length : 1,
                       mediaKey: widget.danmakuMediaKey,
                       durationSec: widget.durationSec,
+                      sourceDanmakuUrl: currentEp == null
+                          ? ''
+                          : DanmakuSourceUrlResolver.resolve(
+                              vod: widget.vod,
+                              episode: currentEp,
+                              site: widget.sourceManager
+                                  .siteByKey(widget.vod.siteKey),
+                              episodeIndex: widget.episodeIndex,
+                              episodeNumber: parsedCurEp.episode,
+                              seasonNumber: parsedCurEp.season ??
+                                  PlayRecordMatcher.extractSeasonHint(
+                                    widget.vod.title,
+                                  ),
+                              cleanTitle: _cleanTitle,
+                            ),
+                      sourceDanmakuLabel: widget.vod.siteName.trim().isNotEmpty
+                          ? '${widget.vod.siteName.trim()} · 弹幕'
+                          : '站源弹幕',
+                      preferShortDramaSource: widget.isShortDrama,
                       loadedInfo: widget.danmakuInfo,
                       renderedCount: widget.danmakuRenderedCount,
                       isMatching: widget.danmakuMatching,

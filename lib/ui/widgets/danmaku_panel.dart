@@ -509,6 +509,9 @@ class DanmakuPanelSheet extends StatefulWidget {
     required this.onDanmakuLoaded,
     required this.onToggleVisible,
     required this.onFiltersUpdated,
+    this.sourceDanmakuUrl = '',
+    this.sourceDanmakuLabel = '',
+    this.preferShortDramaSource = false,
     this.initialSubTab = 0,
   });
 
@@ -522,6 +525,9 @@ class DanmakuPanelSheet extends StatefulWidget {
   final int totalFiles;
   final String mediaKey;
   final double? durationSec;
+  final String sourceDanmakuUrl;
+  final String sourceDanmakuLabel;
+  final bool preferShortDramaSource;
   final DanmakuLoadedInfo? loadedInfo;
   final bool isMatching;
   final bool visible;
@@ -630,6 +636,9 @@ class _DanmakuPanelSheetState extends State<DanmakuPanelSheet> {
       totalFiles: widget.totalFiles,
       mediaKey: widget.mediaKey,
       durationHintSec: widget.durationSec,
+      sourceDanmakuUrl: widget.sourceDanmakuUrl,
+      sourceDanmakuLabel: widget.sourceDanmakuLabel,
+      preferShortDramaSource: widget.preferShortDramaSource,
     );
     if (!mounted) return;
     if (outcome.kind == DanmakuAutoMatchKind.loaded && outcome.loaded != null) {
@@ -960,7 +969,10 @@ class _DanmakuPanelSheetState extends State<DanmakuPanelSheet> {
                       ],
                     ),
                   ),
-                  if (info != null && info.episodeId > 0)
+                  if (info != null &&
+                      widget.danmakuService.canForceRefreshEpisode(
+                        info.episodeId,
+                      ))
                     IconButton(
                       onPressed: _busy
                           ? null
@@ -1503,6 +1515,9 @@ class DanmakuEmbeddedPanel extends StatefulWidget {
     required this.onDanmakuLoaded,
     required this.onToggleVisible,
     required this.onFiltersUpdated,
+    this.sourceDanmakuUrl = '',
+    this.sourceDanmakuLabel = '',
+    this.preferShortDramaSource = false,
   });
 
   final DanmakuService danmakuService;
@@ -1515,6 +1530,9 @@ class DanmakuEmbeddedPanel extends StatefulWidget {
   final int totalFiles;
   final String mediaKey;
   final double? durationSec;
+  final String sourceDanmakuUrl;
+  final String sourceDanmakuLabel;
+  final bool preferShortDramaSource;
   final DanmakuLoadedInfo? loadedInfo;
   final int renderedCount;
   final bool isMatching;
@@ -1646,6 +1664,9 @@ class _DanmakuEmbeddedPanelState extends State<DanmakuEmbeddedPanel> {
       totalFiles: widget.totalFiles,
       mediaKey: widget.mediaKey,
       durationHintSec: widget.durationSec,
+      sourceDanmakuUrl: widget.sourceDanmakuUrl,
+      sourceDanmakuLabel: widget.sourceDanmakuLabel,
+      preferShortDramaSource: widget.preferShortDramaSource,
       settingsOverride: widget.settings,
     );
     if (!mounted) return;
@@ -1978,7 +1999,8 @@ class _DanmakuEmbeddedPanelState extends State<DanmakuEmbeddedPanel> {
                   ],
                 ),
               ),
-              if (info != null && info.episodeId > 0)
+              if (info != null &&
+                  widget.danmakuService.canForceRefreshEpisode(info.episodeId))
                 IconButton(
                   padding: EdgeInsets.zero,
                   constraints: const BoxConstraints(minWidth: 28, minHeight: 28),
@@ -3024,6 +3046,10 @@ class _DanmakuEngineConfigSectionState
     (
       label: '国内官源',
       keys: ['tencent', 'iqiyi', 'youku', 'imgo', 'bilibili'],
+    ),
+    (
+      label: '短剧推荐',
+      keys: ['hongguo', ...defaultDanmakuSourceOrder],
     ),
     (
       label: '动漫专享',

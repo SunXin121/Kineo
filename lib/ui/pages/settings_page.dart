@@ -477,7 +477,8 @@ class _SettingsPageState extends State<SettingsPage> {
   }
 
   Future<void> _showAddSiteDialog() async {
-    final result = await showDialog<({String name, String url, SiteType type})>(
+    final result = await showDialog<
+        ({String name, String url, SiteType type, String danmakuUrl})>(
       context: context,
       builder: (_) => const _AddSiteDialog(),
     );
@@ -487,6 +488,7 @@ class _SettingsPageState extends State<SettingsPage> {
       name: result.name.isNotEmpty ? result.name : result.url,
       apiUrl: result.url,
       type: result.type,
+      danmakuUrl: result.danmakuUrl,
     );
     await widget.sourceManager.addCustomSite(site);
     await widget.sourceManager.setActiveSite(site.key);
@@ -2617,13 +2619,16 @@ class _AddSiteDialog extends StatefulWidget {
 class _AddSiteDialogState extends State<_AddSiteDialog> {
   final TextEditingController _nameCtrl = TextEditingController();
   final TextEditingController _urlCtrl = TextEditingController();
+  final TextEditingController _danmakuCtrl = TextEditingController();
   SiteType _selectedType = SiteType.panHtml;
   String _errorText = '';
+  String _danmakuError = '';
 
   @override
   void dispose() {
     _nameCtrl.dispose();
     _urlCtrl.dispose();
+    _danmakuCtrl.dispose();
     super.dispose();
   }
 
@@ -2633,10 +2638,20 @@ class _AddSiteDialogState extends State<_AddSiteDialog> {
       setState(() => _errorText = '请输入有效的 http:// 或 https:// 地址');
       return;
     }
+    final danmakuUrl = _danmakuCtrl.text.trim();
+    final lowerDanmaku = danmakuUrl.toLowerCase();
+    if (danmakuUrl.isNotEmpty &&
+        !lowerDanmaku.startsWith('http://') &&
+        !lowerDanmaku.startsWith('https://') &&
+        !danmakuUrl.startsWith('/')) {
+      setState(() => _danmakuError = '请输入 http(s):// 或相对路径模板（可留空）');
+      return;
+    }
     Navigator.of(context).pop((
       name: _nameCtrl.text.trim(),
       url: url,
       type: _selectedType,
+      danmakuUrl: danmakuUrl,
     ));
   }
 
@@ -2647,63 +2662,79 @@ class _AddSiteDialogState extends State<_AddSiteDialog> {
       title: const Text('手动添加站源'),
       content: SizedBox(
         width: 420,
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            TextField(
-              controller: _nameCtrl,
-              decoration: const InputDecoration(
-                labelText: '站源名称',
-                hintText: '例如：我的 4K 网盘站',
+        child: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              TextField(
+                controller: _nameCtrl,
+                decoration: const InputDecoration(
+                  labelText: '站源名称',
+                  hintText: '例如：我的 4K 网盘站',
+                ),
               ),
-            ),
-            const SizedBox(height: 12),
-            TextField(
-              controller: _urlCtrl,
-              decoration: InputDecoration(
-                labelText: '站源地址 / API URL',
-                hintText: 'https://...',
-                errorText: _errorText.isNotEmpty ? _errorText : null,
+              const SizedBox(height: 12),
+              TextField(
+                controller: _urlCtrl,
+                decoration: InputDecoration(
+                  labelText: '站源地址 / API URL',
+                  hintText: 'https://...',
+                  errorText: _errorText.isNotEmpty ? _errorText : null,
+                ),
+                onChanged: (_) {
+                  if (_errorText.isNotEmpty) setState(() => _errorText = '');
+                },
               ),
-              onChanged: (_) {
-                if (_errorText.isNotEmpty) setState(() => _errorText = '');
-              },
-            ),
-            const SizedBox(height: 14),
-            Text(
-              '解析类型',
-              style: TextStyle(
-                color: p.textSecondary,
-                fontSize: 12.5,
+              const SizedBox(height: 12),
+              TextField(
+                controller: _danmakuCtrl,
+                decoration: InputDecoration(
+                  labelText: '弹幕接口 / 模板（可选）',
+                  hintText: 'https://.../danmaku/{vodId}/{playId}.xml 或 ?url={playUrl}',
+                  errorText: _danmakuError.isNotEmpty ? _danmakuError : null,
+                ),
+                onChanged: (_) {
+                  if (_danmakuError.isNotEmpty) {
+                    setState(() => _danmakuError = '');
+                  }
+                },
               ),
-            ),
-            const SizedBox(height: 8),
-            Wrap(
-              spacing: 8,
-              runSpacing: 6,
-              children: [
-                for (final entry in const [
-                  (SiteType.panHtml, '网盘目录站 (panHtml)'),
-                  (SiteType.cmsJson, '苹果 CMS JSON'),
-                  (SiteType.cmsXml, '苹果 CMS XML'),
-                ])
-                  ChoiceChip(
-                    label: Text(entry.$2),
-                    selected: _selectedType == entry.$1,
-                    selectedColor: p.red,
-                    backgroundColor: p.surfaceElevated,
-                    labelStyle: TextStyle(
-                      color: _selectedType == entry.$1
-                          ? Colors.white
-                          : p.textPrimary,
-                      fontSize: 12,
+              const SizedBox(height: 14),
+              Text(
+                '解析类型',
+                style: TextStyle(
+                  color: p.textSecondary,
+                  fontSize: 12.5,
+                ),
+              ),
+              const SizedBox(height: 8),
+              Wrap(
+                spacing: 8,
+                runSpacing: 6,
+                children: [
+                  for (final entry in const [
+                    (SiteType.panHtml, '网盘目录站 (panHtml)'),
+                    (SiteType.cmsJson, '苹果 CMS JSON'),
+                    (SiteType.cmsXml, '苹果 CMS XML'),
+                  ])
+                    ChoiceChip(
+                      label: Text(entry.$2),
+                      selected: _selectedType == entry.$1,
+                      selectedColor: p.red,
+                      backgroundColor: p.surfaceElevated,
+                      labelStyle: TextStyle(
+                        color: _selectedType == entry.$1
+                            ? Colors.white
+                            : p.textPrimary,
+                        fontSize: 12,
+                      ),
+                      onSelected: (_) => setState(() => _selectedType = entry.$1),
                     ),
-                    onSelected: (_) => setState(() => _selectedType = entry.$1),
-                  ),
-              ],
-            ),
-          ],
+                ],
+              ),
+            ],
+          ),
         ),
       ),
       actions: [

@@ -80,6 +80,7 @@ class PlayEpisode {
   const PlayEpisode({
     required this.name,
     required this.url,
+    this.danmakuUrl = '',
     this.passcode = '',
     this.panProvider = '',
     this.panFid = '',
@@ -93,6 +94,11 @@ class PlayEpisode {
 
   final String name;
   final String url;
+
+  /// Optional per-episode remote danmaku URL supplied by the VOD source
+  /// (e.g. from Apple CMS `vod_danmaku_url` or XML `<danmaku>`).
+  final String danmakuUrl;
+
   final String passcode;
 
   /// Cloud drive provider identifier: '', 'quark', 'uc', or 'baidu'.
@@ -128,6 +134,7 @@ class PlayEpisode {
   PlayEpisode copyWith({
     String? name,
     String? url,
+    String? danmakuUrl,
     String? passcode,
     String? panProvider,
     String? panFid,
@@ -141,6 +148,7 @@ class PlayEpisode {
     return PlayEpisode(
       name: name ?? this.name,
       url: url ?? this.url,
+      danmakuUrl: danmakuUrl ?? this.danmakuUrl,
       passcode: passcode ?? this.passcode,
       panProvider: panProvider ?? this.panProvider,
       panFid: panFid ?? this.panFid,
@@ -156,6 +164,7 @@ class PlayEpisode {
   Map<String, dynamic> toJson() => {
         'name': name,
         'url': url,
+        if (danmakuUrl.isNotEmpty) 'danmakuUrl': danmakuUrl,
         'passcode': passcode,
         'panProvider': panProvider,
         'panFid': panFid,
@@ -180,6 +189,7 @@ class PlayEpisode {
     return PlayEpisode(
       name: (json['name'] ?? '').toString(),
       url: (json['url'] ?? '').toString(),
+      danmakuUrl: (json['danmakuUrl'] ?? json['danmaku'] ?? '').toString(),
       passcode: (json['passcode'] ?? '').toString(),
       panProvider: (json['panProvider'] ?? '').toString(),
       panFid: (json['panFid'] ?? '').toString(),

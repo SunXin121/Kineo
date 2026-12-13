@@ -191,6 +191,14 @@ class SubscriptionLoader {
         final rawName = (item['name'] ?? rawKey).toString().trim();
         final cleanName = TitleCleaner.cleanSiteName(rawName);
         final api = (item['api'] ?? item['apiUrl'] ?? '').toString().trim();
+        final rawDanmaku = (item['danmaku'] ??
+                item['danmakuUrl'] ??
+                item['danmaku_url'] ??
+                item['danmu'] ??
+                item['danmuUrl'] ??
+                '')
+            .toString()
+            .trim();
         final rawType = item['type'];
         final ext = _stringifyExt(item['ext']);
         final jarField = (item['jar'] ?? '').toString().trim();
@@ -211,6 +219,14 @@ class SubscriptionLoader {
           continue;
         }
 
+        final resolvedDanmaku = rawDanmaku.isNotEmpty
+            ? _resolveRelativeTemplateUrl(baseUrl ?? resolvedApi, rawDanmaku)
+            : '';
+        final effectiveDanmaku = (resolvedDanmaku.startsWith('http://') ||
+                resolvedDanmaku.startsWith('https://'))
+            ? resolvedDanmaku
+            : '';
+
         var key = rawKey.isNotEmpty ? rawKey : _makeSiteKey(cleanName, i);
         while (!usedKeys.add(key)) {
           key = '${key}_$i';
@@ -222,6 +238,7 @@ class SubscriptionLoader {
             name: cleanName.isNotEmpty ? cleanName : key,
             type: siteType,
             apiUrl: resolvedApi,
+            danmakuUrl: effectiveDanmaku,
             searchable: _toBool(item['searchable'], defaultValue: true),
             quickSearch: _toBool(item['quickSearch'], defaultValue: true),
             ext: ext,
@@ -259,9 +276,11 @@ class SubscriptionLoader {
     required String name,
     required String apiUrl,
     required SiteType type,
+    String danmakuUrl = '',
     String? key,
   }) {
     final trimmedUrl = apiUrl.trim();
+    final trimmedDanmaku = danmakuUrl.trim();
     final cleanName = TitleCleaner.cleanSiteName(name);
     return SiteConfig(
       key: (key != null && key.trim().isNotEmpty)
@@ -270,6 +289,9 @@ class SubscriptionLoader {
       name: cleanName.isNotEmpty ? cleanName : trimmedUrl,
       type: type,
       apiUrl: trimmedUrl,
+      danmakuUrl: trimmedDanmaku.isNotEmpty
+          ? _resolveRelativeTemplateUrl(trimmedUrl, trimmedDanmaku)
+          : '',
     );
   }
 
@@ -406,6 +428,8 @@ class SubscriptionLoader {
     }
   }
 
+  static final RegExp _templateTokenRegex = RegExp(r'\{[A-Za-z0-9_]+\}');
+
   static String _resolveRelativeUrl(String? baseUrl, String target) {
     final t = target.trim();
     if (t.isEmpty) return '';
@@ -416,6 +440,27 @@ class SubscriptionLoader {
     } catch (_) {
       return t;
     }
+  }
+
+  /// Resolves a relative URL template (such as `danmaku/{vodId}/{playId}.xml`)
+  /// against [baseUrl] without percent-encoding `{placeholder}` tokens.
+  static String _resolveRelativeTemplateUrl(String? baseUrl, String target) {
+    final t = target.trim();
+    if (t.isEmpty) return '';
+    if (t.startsWith('http://') || t.startsWith('https://')) return t;
+    if (baseUrl == null || baseUrl.isEmpty) return t;
+    final tokens = <String>[];
+    final masked = t.replaceAllMapped(_templateTokenRegex, (m) {
+      final idx = tokens.length;
+      tokens.add(m.group(0)!);
+      return '__kineo_tpl_${idx}__';
+    });
+    final resolved = _resolveRelativeUrl(baseUrl, masked);
+    var out = resolved;
+    for (var i = 0; i < tokens.length; i++) {
+      out = out.replaceAll('__kineo_tpl_${i}__', tokens[i]);
+    }
+    return out;
   }
 
   static String _stringifyExt(dynamic ext) {

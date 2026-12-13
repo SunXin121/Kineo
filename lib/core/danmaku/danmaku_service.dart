@@ -71,16 +71,25 @@ class DanmakuService {
         _engine = engine ?? BuiltInDanmakuEngine();
 
   static const int _memEpisodeCacheCap = 3;
+  static const int _remoteUrlTableCap = 64;
   static const int _isolateXmlCharsThreshold = 32768; // 32 KB
   static const int _isolateCommentsThreshold = 1500;
 
   static final RegExp _xmlExtRe = RegExp(r'\.xml$', caseSensitive: false);
   static final RegExp _lineSplitRe = RegExp(r'\r?\n');
+  static final RegExp _xmlEntityRe = RegExp(
+    r'&(?:#x([0-9a-fA-F]+)|#(\d+)|(lt|gt|quot|apos|amp));',
+  );
+  static final RegExp _rgbColorRe = RegExp(
+    r'rgb\s*\(\s*(\d{1,3})\s*,\s*(\d{1,3})\s*,\s*(\d{1,3})\s*\)',
+    caseSensitive: false,
+  );
 
   final StorageService storage;
   final HttpClient _http;
   final BuiltInDanmakuEngine _engine;
   final LinkedHashMap<int, List<DanmakuComment>> _memCache = LinkedHashMap();
+  final LinkedHashMap<int, String> _remoteUrlByEpisodeId = LinkedHashMap();
   final Map<int, Future<List<DanmakuComment>>> _inFlightEpisodeFetches = {};
 
   BuiltInDanmakuEngine get engine => _engine;
@@ -189,7 +198,16 @@ class DanmakuService {
     }
 
     if (episodeId < 0) {
-      // Negative IDs are local XML imports; cannot re-fetch remotely.
+      final remoteUrl = _remoteUrlByEpisodeId[episodeId];
+      if (remoteUrl != null && remoteUrl.isNotEmpty) {
+        return _fetchRemoteUrlComments(
+          remoteUrl,
+          forceRefresh: forceRefresh,
+          cancelToken: cancelToken,
+          isCancelled: isCancelled,
+        );
+      }
+      // Negative IDs without a registered remote URL are local XML imports.
       return (comments: const <DanmakuComment>[], fromCache: true);
     }
 
@@ -244,6 +262,178 @@ class DanmakuService {
     _memCache[episodeId] = comments;
     while (_memCache.length > _memEpisodeCacheCap) {
       _memCache.remove(_memCache.keys.first);
+    }
+  }
+
+  void _rememberRemoteUrl(int episodeId, String url) {
+    _remoteUrlByEpisodeId.remove(episodeId);
+    _remoteUrlByEpisodeId[episodeId] = url;
+    while (_remoteUrlByEpisodeId.length > _remoteUrlTableCap) {
+      _remoteUrlByEpisodeId.remove(_remoteUrlByEpisodeId.keys.first);
+    }
+  }
+
+  /// Whether [episodeId] can be re-fetched remotely (built-in engine episodes
+  /// or registered remote source danmaku URLs; excludes local XML imports).
+  bool canForceRefreshEpisode(int episodeId) =>
+      episodeId > 0 || _remoteUrlByEpisodeId.containsKey(episodeId);
+
+  /// Deterministic synthetic negative episode ID for a remote source-provided
+  /// danmaku URL (disjoint from positive engine IDs and `-100M..-999M` local
+  /// XML import IDs).
+  static int remoteUrlEpisodeId(String url) {
+    final hash = _fnv1a64('remote_url|${url.trim()}');
+    return -((hash % 899999999) + 1000000000);
+  }
+
+  Future<({List<DanmakuComment> comments, bool fromCache})>
+      _fetchRemoteUrlComments(
+    String rawUrl, {
+    bool forceRefresh = false,
+    CancelToken? cancelToken,
+    bool Function()? isCancelled,
+  }) async {
+    final url = rawUrl.trim();
+    if (!(url.startsWith('http://') || url.startsWith('https://'))) {
+      return (comments: const <DanmakuComment>[], fromCache: false);
+    }
+    final episodeId = remoteUrlEpisodeId(url);
+    _rememberRemoteUrl(episodeId, url);
+
+    if (!forceRefresh) {
+      final mem = _memCache.remove(episodeId);
+      if (mem != null) {
+        _memCache[episodeId] = mem;
+        return (comments: mem, fromCache: true);
+      }
+      if (storage.isInitialized) {
+        final disk = await storage.readDanmakuCache(episodeId);
+        if (disk != null) {
+          _putMemCache(episodeId, disk);
+          return (comments: disk, fromCache: true);
+        }
+      }
+    }
+
+    final canShareInFlight =
+        !forceRefresh && cancelToken == null && isCancelled == null;
+    if (canShareInFlight) {
+      final inflight = _inFlightEpisodeFetches[episodeId];
+      if (inflight != null) {
+        final shared = await inflight;
+        return (comments: shared, fromCache: false);
+      }
+    }
+
+    Future<List<DanmakuComment>> doRemoteFetch() async {
+      if (isCancelled?.call() ?? false) return const <DanmakuComment>[];
+      final rawText = await _http.getText(
+        url,
+        headers: const {
+          'Accept': 'application/xml, text/xml, application/json, text/plain, */*',
+        },
+        receiveTimeout: const Duration(seconds: 15),
+        cancelToken: cancelToken,
+      );
+      if (isCancelled?.call() ?? false) return const <DanmakuComment>[];
+      if (rawText.trim().isEmpty) return const <DanmakuComment>[];
+
+      final comments = await parseCommentsPayloadAsync(rawText);
+      if (isCancelled?.call() ?? false) return const <DanmakuComment>[];
+      if (comments.isNotEmpty) {
+        _putMemCache(episodeId, comments);
+        if (storage.isInitialized) {
+          await storage.writeDanmakuCache(episodeId, comments);
+        }
+      }
+      return comments;
+    }
+
+    if (!canShareInFlight) {
+      final comments = await doRemoteFetch();
+      return (comments: comments, fromCache: false);
+    }
+
+    final future = doRemoteFetch();
+    _inFlightEpisodeFetches[episodeId] = future;
+    try {
+      final comments = await future;
+      return (comments: comments, fromCache: false);
+    } finally {
+      if (identical(_inFlightEpisodeFetches[episodeId], future)) {
+        _inFlightEpisodeFetches.remove(episodeId);
+      }
+    }
+  }
+
+  /// Loads danmaku directly from a source-provided HTTP(S) endpoint supporting
+  /// Bilibili XML, DanDanPlay JSON, and DPlayer/ArtPlayer JSON, reusing the
+  /// standard 2-tier cache, filter rules, sampling, and density heatmap pipeline.
+  Future<DanmakuLoadResult> loadFromRemoteUrl({
+    required String url,
+    String animeTitle = '站源弹幕',
+    String episodeTitle = '',
+    bool forceRefresh = false,
+    double? durationHintSec,
+    DanmakuSettings? settingsOverride,
+    CancelToken? cancelToken,
+    bool Function()? isCancelled,
+  }) async {
+    final trimmedUrl = url.trim();
+    final episodeId = remoteUrlEpisodeId(trimmedUrl);
+    final cfg = settingsOverride ?? _effectiveSettings;
+    final rules = storage.isInitialized
+        ? storage.getDanmakuFilters()
+        : const <DanmakuFilterRule>[];
+
+    final fetched = await _fetchRemoteUrlComments(
+      trimmedUrl,
+      forceRefresh: forceRefresh,
+      cancelToken: cancelToken,
+      isCancelled: isCancelled,
+    );
+
+    final processed = await _processEpisodeCommentsAsync(
+      fetched.comments,
+      cfg,
+      rules,
+      durationHintSec,
+    );
+
+    return DanmakuLoadResult(
+      info: DanmakuLoadedInfo(
+        episodeId: episodeId,
+        animeId: null,
+        animeTitle: animeTitle.trim().isNotEmpty ? animeTitle.trim() : '站源弹幕',
+        episodeTitle: episodeTitle.trim(),
+        totalCount: processed.totalCount,
+        filteredCount: processed.filteredCount,
+        renderedCount: processed.renderedCount,
+        fromCache: fetched.fromCache,
+      ),
+      items: processed.renderItems,
+      heatmap: processed.heatmap,
+    );
+  }
+
+  /// Silently preloads the next episode's source-provided remote danmaku URL
+  /// into memory and disk cache when `preloadNext` is enabled.
+  Future<int> preloadRemoteUrl(
+    String url, {
+    DanmakuSettings? settingsOverride,
+  }) async {
+    final cfg = settingsOverride ?? _effectiveSettings;
+    final trimmed = url.trim();
+    if (!cfg.enabled ||
+        !cfg.preloadNext ||
+        !(trimmed.startsWith('http://') || trimmed.startsWith('https://'))) {
+      return 0;
+    }
+    try {
+      final res = await _fetchRemoteUrlComments(trimmed);
+      return res.comments.length;
+    } catch (_) {
+      return 0;
     }
   }
 
@@ -466,7 +656,10 @@ class DanmakuService {
     );
   }
 
-  /// Canonical 3-stage auto-match pipeline ported from `moontv-desktop`:
+  /// Canonical auto-match pipeline:
+  /// - Stage 0: Source-provided remote danmaku URL (per-episode `vod_danmaku_url`
+  ///   or site-level `danmaku` template; supports Bilibili XML, DanDanPlay JSON,
+  ///   and DPlayer JSON, falling through gracefully on empty/error)
   /// - Stage 1: Remembered selection in `danmaku_memory(mediaKey)`
   /// - Stage 2: Filename `/api/v2/match` over `buildMatchFileNames`
   /// - Stage 3: Keyword `/api/v2/search/anime` + `pickBestDanmakuAnime` +
@@ -481,6 +674,9 @@ class DanmakuService {
     int totalFiles = 1,
     String? mediaKey,
     double? durationHintSec,
+    String sourceDanmakuUrl = '',
+    String sourceDanmakuLabel = '',
+    bool preferShortDramaSource = false,
     bool Function()? isStale,
     DanmakuSettings? settingsOverride,
   }) async {
@@ -494,13 +690,54 @@ class DanmakuService {
     }
 
     final cfg = settingsOverride ?? _effectiveSettings;
+    final matchCfg = (preferShortDramaSource &&
+            !cfg.sourceOrder.contains('hongguo'))
+        ? cfg.copyWith(sourceOrder: ['hongguo', ...cfg.sourceOrder])
+        : cfg;
     BuiltInDanmakuContext makeCtx() => _buildContext(
-          cfg,
+          matchCfg,
           cancelToken: cancelToken,
           isCancelled: cancelled,
         );
 
     try {
+      // Stage 0: Source-provided remote danmaku URL (unified VOD source contract)
+      final remoteUrl = sourceDanmakuUrl.trim();
+      if (remoteUrl.startsWith('http://') || remoteUrl.startsWith('https://')) {
+        try {
+          final loaded = await loadFromRemoteUrl(
+            url: remoteUrl,
+            animeTitle: sourceDanmakuLabel.trim().isNotEmpty
+                ? sourceDanmakuLabel.trim()
+                : '站源弹幕',
+            episodeTitle: fileName.trim().isNotEmpty
+                ? fileName.trim()
+                : '第${episodeIndex + 1}集',
+            durationHintSec: durationHintSec,
+            settingsOverride: cfg,
+            cancelToken: cancelToken,
+            isCancelled: cancelled,
+          );
+          if (cancelled()) {
+            return const DanmakuAutoMatchOutcome(
+              kind: DanmakuAutoMatchKind.empty,
+            );
+          }
+          if (loaded.info.totalCount > 0) {
+            return DanmakuAutoMatchOutcome(
+              kind: DanmakuAutoMatchKind.loaded,
+              loaded: loaded,
+            );
+          }
+        } catch (_) {
+          if (cancelled()) {
+            return const DanmakuAutoMatchOutcome(
+              kind: DanmakuAutoMatchKind.empty,
+            );
+          }
+          // Fall through cleanly to Stage 1–3 built-in engine matching.
+        }
+      }
       // Stage 1: Remembered anime selection
       if (storage.isInitialized &&
           mediaKey != null &&
@@ -726,31 +963,171 @@ class DanmakuService {
   static List<DanmakuComment> parseCommentsPayload(String text) {
     final trimmed = text.trimLeft();
     if (trimmed.isEmpty) return const [];
-    if (trimmed.startsWith('{')) {
+    if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
       try {
         final decoded = HttpClient.decodeLenientJson(trimmed);
-        if (decoded is Map && decoded['comments'] is List) {
-          final rawList = decoded['comments'] as List;
-          final out = <DanmakuComment>[];
-          for (var i = 0; i < rawList.length; i++) {
-            final item = rawList[i];
-            if (item is Map) {
-              final p = (item['p'] ?? '').toString();
-              final m = (item['m'] ?? '').toString();
-              if (p.isNotEmpty && m.trim().isNotEmpty) {
-                final rawCid = item['cid'];
-                final cid = rawCid is num ? rawCid.toInt() : 0;
-                out.add(DanmakuComment(p: p, m: m, cid: cid));
-              }
-            }
-          }
-          return out;
-        }
+        final parsedJson = _parseJsonComments(decoded);
+        if (parsedJson != null) return parsedJson;
       } catch (_) {
         // Fall through to XML parser.
       }
     }
     return parseXmlDanmaku(text);
+  }
+
+  /// Parses DanDanPlay JSON (`{"comments": [{"p": ..., "m": ...}]}`),
+  /// DPlayer/ArtPlayer JSON (`{"data": [[time, type, color, author, text]]}` or
+  /// `{"danmuku": [...]}` / `{"danmaku": [...]}`), and top-level JSON arrays.
+  static List<DanmakuComment>? _parseJsonComments(dynamic decoded) {
+    if (decoded is Map) {
+      if (decoded['comments'] is List) {
+        return _parseJsonCommentList(decoded['comments'] as List);
+      }
+      for (final key in const ['data', 'danmuku', 'danmaku']) {
+        final rawList = decoded[key];
+        if (rawList is List) {
+          return _parseJsonCommentList(rawList);
+        }
+      }
+      return null;
+    }
+    if (decoded is List) {
+      return _parseJsonCommentList(decoded);
+    }
+    return null;
+  }
+
+  static List<DanmakuComment> _parseJsonCommentList(List<dynamic> rawList) {
+    final out = <DanmakuComment>[];
+    for (var i = 0; i < rawList.length; i++) {
+      final item = rawList[i];
+      if (item is Map) {
+        final p = (item['p'] ?? '').toString();
+        final m = (item['m'] ?? '').toString();
+        if (p.isNotEmpty && m.trim().isNotEmpty) {
+          final rawCid = item['cid'];
+          final cid = rawCid is num ? rawCid.toInt() : 0;
+          out.add(DanmakuComment(p: p, m: m, cid: cid));
+          continue;
+        }
+        final text = (item['text'] ??
+                item['content'] ??
+                item['msg'] ??
+                item['m'] ??
+                '')
+            .toString()
+            .trim();
+        if (text.isEmpty) continue;
+
+        double? timeSec = _parseDynamicDouble(item['time'] ?? item['t']);
+        if (timeSec == null) {
+          final offsetMs = _parseDynamicDouble(
+            item['offset_ms'] ?? item['offsetMs'] ?? item['offset_time_ms'],
+          );
+          if (offsetMs != null) {
+            timeSec = offsetMs / 1000.0;
+          }
+        }
+        if (timeSec == null || !timeSec.isFinite || timeSec < 0) continue;
+
+        final mode = item.containsKey('mode')
+            ? _normalizeDanmakuMode(item['mode'], isDplayerTuple: false)
+            : _normalizeDanmakuMode(item['type'], isDplayerTuple: true);
+        final color = _parseDanmakuColor(item['color']);
+        final rawCid = item['cid'] ?? item['id'];
+        final cid = rawCid is num
+            ? rawCid.toInt()
+            : (int.tryParse((rawCid ?? '').toString()) ?? 0);
+        out.add(
+          DanmakuComment(
+            p: '${timeSec.toStringAsFixed(3)},$mode,25,$color,0,0,0,$cid',
+            m: text,
+            cid: cid,
+          ),
+        );
+      } else if (item is List && item.length >= 5) {
+        // Standard DPlayer / ArtPlayer tuple: [time, type, color, author, text]
+        final timeSec = _parseDynamicDouble(item[0]);
+        final text = (item[4] ?? '').toString().trim();
+        if (timeSec == null || !timeSec.isFinite || timeSec < 0 || text.isEmpty) {
+          continue;
+        }
+        final mode = _normalizeDanmakuMode(item[1], isDplayerTuple: true);
+        final color = _parseDanmakuColor(item[2]);
+        out.add(
+          DanmakuComment(
+            p: '${timeSec.toStringAsFixed(3)},$mode,25,$color,0,0,0,0',
+            m: text,
+          ),
+        );
+      }
+    }
+    return out;
+  }
+
+  static double? _parseDynamicDouble(dynamic value) {
+    if (value is num) return value.toDouble();
+    if (value == null) return null;
+    return double.tryParse(value.toString().trim());
+  }
+
+  static int _normalizeDanmakuMode(
+    dynamic raw, {
+    required bool isDplayerTuple,
+  }) {
+    if (raw == null) return 1;
+    if (raw is num) {
+      final v = raw.toInt();
+      if (v == 4 || v == 5) return v;
+      if (isDplayerTuple) {
+        if (v == 1) return 5; // DPlayer top
+        if (v == 2) return 4; // DPlayer bottom
+        return 1; // DPlayer 0 = right/scroll
+      }
+      return (v >= 1 && v <= 5) ? v : 1;
+    }
+    final s = raw.toString().trim().toLowerCase();
+    if (s == 'top') return 5;
+    if (s == 'bottom') return 4;
+    if (s == 'right' || s == 'scroll' || s == 'roll') return 1;
+    final parsed = int.tryParse(s);
+    if (parsed != null) {
+      return _normalizeDanmakuMode(parsed, isDplayerTuple: isDplayerTuple);
+    }
+    return 1;
+  }
+
+  static int _parseDanmakuColor(dynamic raw) {
+    if (raw == null) return 0xFFFFFF;
+    if (raw is num) return raw.toInt() & 0x00FFFFFF;
+    final s = raw.toString().trim();
+    if (s.isEmpty) return 0xFFFFFF;
+    if (s.startsWith('#')) {
+      final hex = s.substring(1);
+      if (hex.length == 3) {
+        final expanded = '${hex[0]}${hex[0]}${hex[1]}${hex[1]}${hex[2]}${hex[2]}';
+        final parsed = int.tryParse(expanded, radix: 16);
+        if (parsed != null) return parsed & 0x00FFFFFF;
+      } else if (hex.length == 6 || hex.length == 8) {
+        final rgbHex = hex.length == 8 ? hex.substring(2) : hex;
+        final parsed = int.tryParse(rgbHex, radix: 16);
+        if (parsed != null) return parsed & 0x00FFFFFF;
+      }
+    }
+    final rgbMatch = _rgbColorRe.firstMatch(s);
+    if (rgbMatch != null) {
+      final r = (int.tryParse(rgbMatch.group(1)!) ?? 255).clamp(0, 255);
+      final g = (int.tryParse(rgbMatch.group(2)!) ?? 255).clamp(0, 255);
+      final b = (int.tryParse(rgbMatch.group(3)!) ?? 255).clamp(0, 255);
+      return (r << 16) | (g << 8) | b;
+    }
+    final asInt = int.tryParse(s);
+    if (asInt != null) return asInt & 0x00FFFFFF;
+    if (s.length == 6) {
+      final asHex = int.tryParse(s, radix: 16);
+      if (asHex != null) return asHex & 0x00FFFFFF;
+    }
+    return 0xFFFFFF;
   }
 
   static int _extractEighthFieldInt(String p) {
@@ -893,13 +1270,38 @@ class DanmakuService {
 
   static String _unescapeXml(String input) {
     if (!input.contains('&')) return input;
-    return input
-        .replaceAll('&lt;', '<')
-        .replaceAll('&gt;', '>')
-        .replaceAll('&quot;', '"')
-        .replaceAll('&apos;', "'")
-        .replaceAll('&#39;', "'")
-        .replaceAll('&amp;', '&');
+    return input.replaceAllMapped(_xmlEntityRe, (m) {
+      final hex = m.group(1);
+      if (hex != null) {
+        final code = int.tryParse(hex, radix: 16);
+        if (code != null &&
+            code >= 0x09 &&
+            code <= 0x10FFFF &&
+            (code < 0xD800 || code > 0xDFFF)) {
+          return String.fromCharCode(code);
+        }
+        return m.group(0)!;
+      }
+      final dec = m.group(2);
+      if (dec != null) {
+        final code = int.tryParse(dec);
+        if (code != null &&
+            code >= 0x09 &&
+            code <= 0x10FFFF &&
+            (code < 0xD800 || code > 0xDFFF)) {
+          return String.fromCharCode(code);
+        }
+        return m.group(0)!;
+      }
+      return switch (m.group(3)) {
+        'lt' => '<',
+        'gt' => '>',
+        'quot' => '"',
+        'apos' => "'",
+        'amp' => '&',
+        _ => m.group(0)!,
+      };
+    });
   }
 
   @pragma('vm:prefer-inline')

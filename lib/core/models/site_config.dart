@@ -24,6 +24,7 @@ class SiteConfig {
     required this.name,
     required this.type,
     required this.apiUrl,
+    this.danmakuUrl = '',
     this.searchable = true,
     this.quickSearch = true,
     this.ext = '',
@@ -35,6 +36,12 @@ class SiteConfig {
   final String name;
   final SiteType type;
   final String apiUrl;
+
+  /// Optional site-level danmaku endpoint or URL template
+  /// (e.g. `https://example.com/danmaku/{vodId}/{playId}.xml` or
+  /// `https://dm.example.com/api?url={playUrl}`).
+  final String danmakuUrl;
+
   final bool searchable;
   final bool quickSearch;
   final String ext;
@@ -48,6 +55,7 @@ class SiteConfig {
     String? name,
     SiteType? type,
     String? apiUrl,
+    String? danmakuUrl,
     bool? searchable,
     bool? quickSearch,
     String? ext,
@@ -59,6 +67,7 @@ class SiteConfig {
       name: name ?? this.name,
       type: type ?? this.type,
       apiUrl: apiUrl ?? this.apiUrl,
+      danmakuUrl: danmakuUrl ?? this.danmakuUrl,
       searchable: searchable ?? this.searchable,
       quickSearch: quickSearch ?? this.quickSearch,
       ext: ext ?? this.ext,
@@ -72,6 +81,7 @@ class SiteConfig {
         'name': name,
         'type': type.toJsonValue(),
         'apiUrl': apiUrl,
+        if (danmakuUrl.isNotEmpty) 'danmakuUrl': danmakuUrl,
         'searchable': searchable,
         'quickSearch': quickSearch,
         'ext': ext,
@@ -85,6 +95,14 @@ class SiteConfig {
       name: (json['name'] ?? '').toString(),
       type: SiteType.fromJsonValue(json['type']?.toString()),
       apiUrl: (json['apiUrl'] ?? '').toString(),
+      danmakuUrl: (json['danmakuUrl'] ??
+              json['danmaku'] ??
+              json['danmaku_url'] ??
+              json['danmu'] ??
+              json['danmuUrl'] ??
+              '')
+          .toString()
+          .trim(),
       searchable: json['searchable'] is bool ? json['searchable'] as bool : true,
       quickSearch:
           json['quickSearch'] is bool ? json['quickSearch'] as bool : true,

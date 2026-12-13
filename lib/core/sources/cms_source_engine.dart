@@ -355,15 +355,33 @@ class CmsSourceEngine {
       final content = _cleanHtmlContent(_xmlText(video, 'des'));
       final rawScore = _xmlText(video, 'score');
       final scoreVal = TitleCleaner.extractScore(rawScore);
+      final rawDanmaku = _xmlText(video, 'danmaku').isNotEmpty
+          ? _xmlText(video, 'danmaku')
+          : _xmlText(video, 'danmu');
+      final xmlDmGroups = rawDanmaku.trim().isEmpty
+          ? const <String>[]
+          : rawDanmaku.trim().split(r'$$$');
 
       final playSources = <PlaySource>[];
       final dl = video.getElement('dl');
       if (dl != null) {
+        var ddIdx = 0;
         for (final dd in dl.findElements('dd')) {
           final flag = (dd.getAttribute('flag') ?? '默认线路').trim();
           final rawUrls = dd.innerText.trim();
           if (rawUrls.isEmpty) continue;
-          final parsed = parsePlaySources(flag, rawUrls);
+          final ddDanmaku = xmlDmGroups.isEmpty
+              ? ''
+              : (xmlDmGroups.length == 1
+                  ? xmlDmGroups.first
+                  : (ddIdx < xmlDmGroups.length ? xmlDmGroups[ddIdx] : ''));
+          ddIdx++;
+          final parsed = parsePlaySources(
+            flag,
+            rawUrls,
+            danmakuUrl: ddDanmaku,
+            baseUrl: site.apiUrl,
+          );
           playSources.addAll(parsed);
         }
       }
@@ -391,12 +409,17 @@ class CmsSourceEngine {
     return HomePageData(categories: categories, items: items);
   }
 
-  /// Splits Apple CMS `vod_play_from` and `vod_play_url` using `$$$`, `#`, `$`
-  /// and automatically identifies embedded Quark / UC / Baidu share links.
+  /// Splits Apple CMS `vod_play_from` and `vod_play_url` using `$$$`, `#`, `$`,
+  /// automatically identifies embedded Quark / UC / Baidu share links, and
+  /// optionally aligns per-episode `vod_danmaku_url` entries (supporting either
+  /// one shared `#`-list applied across all quality routes or 1-to-1 `$$$`
+  /// route groups).
   static List<PlaySource> parsePlaySources(
     String playFrom,
-    String playUrl,
-  ) {
+    String playUrl, {
+    String danmakuUrl = '',
+    String? baseUrl,
+  }) {
     final trimmedUrl = playUrl.trim();
     if (trimmedUrl.isEmpty) return const [];
 
@@ -404,6 +427,8 @@ class CmsSourceEngine {
         ? const <String>[]
         : playFrom.split(r'$$$');
     final urlGroups = trimmedUrl.split(r'$$$');
+    final dmRaw = danmakuUrl.trim();
+    final dmGroups = dmRaw.isEmpty ? const <String>[] : dmRaw.split(r'$$$');
 
     final sources = <PlaySource>[];
     for (var i = 0; i < urlGroups.length; i++) {
@@ -413,6 +438,13 @@ class CmsSourceEngine {
       final sourceName = i < fromParts.length && fromParts[i].trim().isNotEmpty
           ? fromParts[i].trim()
           : '线路${i + 1}';
+
+      final dmGroupStr = dmGroups.isEmpty
+          ? ''
+          : (dmGroups.length == 1
+              ? dmGroups.first.trim()
+              : (i < dmGroups.length ? dmGroups[i].trim() : ''));
+      final parsedDm = _parseDanmakuGroup(dmGroupStr, baseUrl: baseUrl);
 
       final episodes = <PlayEpisode>[];
       final rawEpisodes = groupStr.split('#');
@@ -433,11 +465,22 @@ class CmsSourceEngine {
         if (epUrl.isEmpty) continue;
         if (epName.isEmpty) epName = '第${epIdx + 1}集';
 
+        final parsedIdx = episodes.length;
+        var epDanmakuUrl = _matchDanmakuForEpisode(
+          parsedDm,
+          episodeIndex: parsedIdx,
+          episodeName: epName,
+        );
+        if (epDanmakuUrl.isEmpty) {
+          epDanmakuUrl = _extractQueryDanmakuUrl(epUrl, baseUrl: baseUrl);
+        }
+
         final pan = PanResolver.parsePanUrl(epUrl);
         episodes.add(
           PlayEpisode(
             name: epName,
             url: pan?.canonicalUrl ?? epUrl,
+            danmakuUrl: epDanmakuUrl,
             passcode: pan?.passcode ?? '',
             panProvider: pan?.provider.id ?? '',
           ),
@@ -450,6 +493,102 @@ class CmsSourceEngine {
     }
 
     return sources;
+  }
+
+  static ({
+    List<({String label, String url})> entries,
+    Map<String, String> byLabel,
+  }) _parseDanmakuGroup(String rawGroup, {String? baseUrl}) {
+    if (rawGroup.isEmpty) {
+      return (entries: const [], byLabel: const {});
+    }
+    final entries = <({String label, String url})>[];
+    final byLabel = <String, String>{};
+    for (final rawEntry in rawGroup.split('#')) {
+      final item = rawEntry.trim();
+      if (item.isEmpty) continue;
+
+      String label = '';
+      String url = item;
+      if (!_looksLikeDirectOrRelativeUrl(item)) {
+        final dollarIdx = item.indexOf(r'$');
+        if (dollarIdx >= 0) {
+          label = item.substring(0, dollarIdx).trim();
+          url = item.substring(dollarIdx + 1).trim();
+        }
+      }
+      final resolved = _resolveDanmakuUrl(url, baseUrl: baseUrl);
+      if (resolved.isEmpty) continue;
+      entries.add((label: label, url: resolved));
+      if (label.isNotEmpty) {
+        byLabel.putIfAbsent(label, () => resolved);
+      }
+    }
+    return (entries: entries, byLabel: byLabel);
+  }
+
+  static String _matchDanmakuForEpisode(
+    ({
+      List<({String label, String url})> entries,
+      Map<String, String> byLabel,
+    }) parsed, {
+    required int episodeIndex,
+    required String episodeName,
+  }) {
+    if (parsed.entries.isEmpty) return '';
+    if (episodeIndex >= 0 && episodeIndex < parsed.entries.length) {
+      final atIndex = parsed.entries[episodeIndex];
+      if (atIndex.label.isEmpty || atIndex.label == episodeName) {
+        return atIndex.url;
+      }
+    }
+    final byName = parsed.byLabel[episodeName];
+    if (byName != null && byName.isNotEmpty) {
+      return byName;
+    }
+    if (episodeIndex >= 0 && episodeIndex < parsed.entries.length) {
+      return parsed.entries[episodeIndex].url;
+    }
+    return '';
+  }
+
+  static bool _looksLikeDirectOrRelativeUrl(String raw) {
+    final lower = raw.toLowerCase();
+    return lower.startsWith('http://') ||
+        lower.startsWith('https://') ||
+        raw.startsWith('/');
+  }
+
+  static String _resolveDanmakuUrl(String raw, {String? baseUrl}) {
+    final trimmed = raw.trim();
+    if (trimmed.isEmpty) return '';
+    final lower = trimmed.toLowerCase();
+    if (lower.startsWith('http://') || lower.startsWith('https://')) {
+      return trimmed;
+    }
+    if (baseUrl != null && baseUrl.trim().isNotEmpty) {
+      try {
+        final resolved = Uri.parse(baseUrl.trim()).resolve(trimmed).toString();
+        final resolvedLower = resolved.toLowerCase();
+        if (resolvedLower.startsWith('http://') ||
+            resolvedLower.startsWith('https://')) {
+          return resolved;
+        }
+      } catch (_) {}
+    }
+    return '';
+  }
+
+  static String _extractQueryDanmakuUrl(String playUrl, {String? baseUrl}) {
+    final uri = Uri.tryParse(playUrl);
+    if (uri == null || uri.queryParameters.isEmpty) return '';
+    final raw = (uri.queryParameters['danmaku'] ??
+            uri.queryParameters['danmu'] ??
+            uri.queryParameters['dm'] ??
+            '')
+        .trim();
+    if (raw.isEmpty || !_looksLikeDirectOrRelativeUrl(raw)) return '';
+    return _resolveDanmakuUrl(raw, baseUrl: baseUrl ?? playUrl);
   }
 
   static VodItem? _parseJsonVod(Map<dynamic, dynamic> map, SiteConfig site) {
@@ -475,7 +614,18 @@ class CmsSourceEngine {
 
     final playFrom = (map['vod_play_from'] ?? '').toString();
     final playUrl = (map['vod_play_url'] ?? '').toString();
-    final playSources = parsePlaySources(playFrom, playUrl);
+    final danmakuUrl = (map['vod_danmaku_url'] ??
+            map['vod_danmu_url'] ??
+            map['danmaku_url'] ??
+            map['danmaku'] ??
+            '')
+        .toString();
+    final playSources = parsePlaySources(
+      playFrom,
+      playUrl,
+      danmakuUrl: danmakuUrl,
+      baseUrl: site.apiUrl,
+    );
 
     return VodItem(
       id: id,

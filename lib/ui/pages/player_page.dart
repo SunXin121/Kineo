@@ -15,6 +15,7 @@ import 'package:window_manager/window_manager.dart';
 import '../../core/cloud/local_stream_proxy.dart';
 import '../../core/cloud/pan_resolver.dart';
 import '../../core/danmaku/danmaku_models.dart';
+import '../../core/danmaku/danmaku_url_resolver.dart';
 import '../../core/history/play_record_matcher.dart';
 import '../../core/metadata/media_meta_service.dart';
 import '../../core/models/live_models.dart';
@@ -4155,6 +4156,30 @@ class _PlayerPageState extends State<PlayerPage> {
     });
   }
 
+  String _resolveEpisodeDanmakuUrl(
+    VodItem vod,
+    PlayEpisode ep, {
+    required int episodeIndex,
+    int? episodeNumber,
+    int? seasonNumber,
+  }) {
+    final site = widget.sourceManager.siteByKey(vod.siteKey);
+    return DanmakuSourceUrlResolver.resolve(
+      vod: vod,
+      episode: ep,
+      site: site,
+      episodeIndex: episodeIndex,
+      episodeNumber: episodeNumber,
+      seasonNumber: seasonNumber,
+      cleanTitle: TitleCleaner.cleanTitle(vod.title),
+    );
+  }
+
+  String _sourceDanmakuLabelFor(VodItem vod) {
+    final siteName = vod.siteName.trim();
+    return siteName.isNotEmpty ? '$siteName · 弹幕' : '站源弹幕';
+  }
+
   Future<void> _triggerDanmakuAutoMatch({required bool interactive}) async {
     if (widget.isLiveMode || !mounted) return;
     final vod = _activeVod;
@@ -4170,11 +4195,20 @@ class _PlayerPageState extends State<PlayerPage> {
 
     final fileName = ep.panFileName.isNotEmpty ? ep.panFileName : ep.name;
     final parsedEp = PlayRecordMatcher.parseEpisodeFromName(fileName);
+    final seasonNum =
+        parsedEp.season ?? PlayRecordMatcher.extractSeasonHint(vod.title);
     final totalFiles = src != null && src.episodes.isNotEmpty
         ? src.episodes.length
         : 1;
     final durSec =
         _duration.inSeconds > 10 ? _duration.inMilliseconds / 1000.0 : null;
+    final sourceDanmakuUrl = _resolveEpisodeDanmakuUrl(
+      vod,
+      ep,
+      episodeIndex: _episodeIndex,
+      episodeNumber: parsedEp.episode,
+      seasonNumber: seasonNum,
+    );
 
     final outcome = await widget.sourceManager.danmakuService.autoMatchAndLoad(
       title: TitleCleaner.cleanTitle(vod.title),
@@ -4182,10 +4216,13 @@ class _PlayerPageState extends State<PlayerPage> {
       year: vod.year,
       episodeIndex: _episodeIndex,
       episodeNumber: parsedEp.episode,
-      seasonNumber: parsedEp.season ?? PlayRecordMatcher.extractSeasonHint(vod.title),
+      seasonNumber: seasonNum,
       totalFiles: totalFiles,
       mediaKey: _danmakuMediaKey,
       durationHintSec: durSec,
+      sourceDanmakuUrl: sourceDanmakuUrl,
+      sourceDanmakuLabel: _sourceDanmakuLabelFor(vod),
+      preferShortDramaSource: _isShortDramaLayout,
       isStale: () => !mounted || seq != _danmakuMatchSeq,
       settingsOverride: _danmakuSettings,
     );
@@ -4233,16 +4270,41 @@ class _PlayerPageState extends State<PlayerPage> {
         _recomputeDanmakuHeatmapForDuration(_duration.inMilliseconds / 1000.0),
       );
     }
-    if (_danmakuSettings.preloadNext &&
-        result.info.animeId != null &&
-        result.info.animeId! > 0 &&
-        _hasNextEpisode) {
-      unawaited(
-        _preloadNextEpisodeDanmaku(
-          result.info.animeId!,
-          result.info.episodeId,
-        ),
-      );
+    if (_danmakuSettings.preloadNext && _hasNextEpisode) {
+      if (result.info.animeId != null && result.info.animeId! > 0) {
+        unawaited(
+          _preloadNextEpisodeDanmaku(
+            result.info.animeId!,
+            result.info.episodeId,
+          ),
+        );
+      } else {
+        final vod = _activeVod;
+        final src = _currentSource;
+        final nextIdx = _episodeIndex + 1;
+        if (vod != null && src != null && nextIdx < src.episodes.length) {
+          final nextEp = src.episodes[nextIdx];
+          final nextFileName =
+              nextEp.panFileName.isNotEmpty ? nextEp.panFileName : nextEp.name;
+          final nextParsed = PlayRecordMatcher.parseEpisodeFromName(nextFileName);
+          final nextUrl = _resolveEpisodeDanmakuUrl(
+            vod,
+            nextEp,
+            episodeIndex: nextIdx,
+            episodeNumber: nextParsed.episode,
+            seasonNumber:
+                nextParsed.season ?? PlayRecordMatcher.extractSeasonHint(vod.title),
+          );
+          if (nextUrl.isNotEmpty) {
+            unawaited(
+              widget.sourceManager.danmakuService.preloadRemoteUrl(
+                nextUrl,
+                settingsOverride: _danmakuSettings,
+              ),
+            );
+          }
+        }
+      }
     }
   }
 
@@ -4377,6 +4439,17 @@ class _PlayerPageState extends State<PlayerPage> {
         ? ''
         : (ep.panFileName.isNotEmpty ? ep.panFileName : ep.name);
     final parsedEp = PlayRecordMatcher.parseEpisodeFromName(fileName);
+    final seasonNum =
+        parsedEp.season ?? PlayRecordMatcher.extractSeasonHint(vod.title);
+    final sourceDanmakuUrl = ep == null
+        ? ''
+        : _resolveEpisodeDanmakuUrl(
+            vod,
+            ep,
+            episodeIndex: _episodeIndex,
+            episodeNumber: parsedEp.episode,
+            seasonNumber: seasonNum,
+          );
     final p = context.kineo;
 
     showModalBottomSheet<void>(
@@ -4390,14 +4463,16 @@ class _PlayerPageState extends State<PlayerPage> {
         year: vod.year,
         episodeIndex: _episodeIndex,
         episodeNumber: parsedEp.episode,
-        seasonNumber:
-            parsedEp.season ?? PlayRecordMatcher.extractSeasonHint(vod.title),
+        seasonNumber: seasonNum,
         totalFiles: src != null && src.episodes.isNotEmpty
             ? src.episodes.length
             : 1,
         mediaKey: _danmakuMediaKey,
         durationSec:
             _duration.inSeconds > 10 ? _duration.inMilliseconds / 1000.0 : null,
+        sourceDanmakuUrl: sourceDanmakuUrl,
+        sourceDanmakuLabel: _sourceDanmakuLabelFor(vod),
+        preferShortDramaSource: _isShortDramaLayout,
         loadedInfo: _danmakuInfo,
         isMatching: _danmakuMatching,
         visible: _danmakuVisible,

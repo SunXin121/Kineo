@@ -1460,6 +1460,8 @@ class SourceManager extends ChangeNotifier {
     notifyListeners();
   }
 
+  SiteConfig? siteByKey(String key) => _sitesByKey[key];
+
   SiteConfig? _findSiteByKey(String key) => _sitesByKey[key];
 
   @override
