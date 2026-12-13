@@ -2,6 +2,9 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:math';
 
+import 'package:dio/dio.dart';
+
+import '../models/playback_models.dart';
 import '../models/site_config.dart';
 import '../models/vod_item.dart';
 import '../storage/storage_service.dart';
@@ -99,10 +102,71 @@ class DuanjuEngine {
     '全集短剧',
   ];
 
+  static const List<String> _nonDuanjuCategoryMarkers = [
+    '电影',
+    '动作片',
+    '喜剧片',
+    '爱情片',
+    '科幻片',
+    '恐怖片',
+    '剧情片',
+    '战争片',
+    '记录片',
+    '纪录片',
+    '动画片',
+    '悬疑片',
+    '犯罪片',
+    '奇幻片',
+    '灾难片',
+    '惊悚片',
+    '理论片',
+    '伦理片',
+    '电视剧',
+    '连续剧',
+    '国产剧',
+    '大陆剧',
+    '内地剧',
+    '欧美剧',
+    '美剧',
+    '韩剧',
+    '韩国剧',
+    '日剧',
+    '日本剧',
+    '港剧',
+    '香港剧',
+    '台剧',
+    '台湾剧',
+    '泰剧',
+    '泰国剧',
+    '海外剧',
+    '日韩剧',
+    '港台剧',
+    '综艺',
+    '动漫',
+    '动画',
+    '番剧',
+    '少儿',
+    '纪录',
+    '体育',
+    '赛事',
+    '伦理',
+    '福利',
+    '解说',
+    '预告',
+    '演唱会',
+    '音乐',
+  ];
+
   static bool isDuanjuCategoryName(String typeName) {
     final lower = typeName.trim().toLowerCase();
     if (lower.isEmpty) return false;
     return _duanjuKeywords.any(lower.contains);
+  }
+
+  static bool isLikelyNonDuanjuCategoryName(String typeName) {
+    final lower = typeName.trim().toLowerCase();
+    if (lower.isEmpty || isDuanjuCategoryName(lower)) return false;
+    return _nonDuanjuCategoryMarkers.any(lower.contains);
   }
 
   /// Heuristic identifying whether [item] is a Short Drama (短剧) based on its
@@ -117,6 +181,67 @@ class DuanjuEngine {
       }
     }
     return false;
+  }
+
+  /// Returns true when a remote search result [item] from [source] should be
+  /// kept in Short Drama search results (keeps explicit short-drama matches,
+  /// matching source categories, dedicated short-drama sites, and untyped Pan
+  /// HTML cards while excluding movie/TV/variety/anime results on mixed sites).
+  static bool isDuanjuSearchMatch(VodItem item, DuanjuSourceInfo source) {
+    if (isDuanjuVod(item)) return true;
+
+    final itemType = item.typeName.trim().toLowerCase();
+    if (itemType.isNotEmpty) {
+      if (source.typeName.trim().toLowerCase() == itemType) return true;
+      for (final sub in source.subCategories) {
+        if (sub.typeName.trim().toLowerCase() == itemType) return true;
+      }
+    }
+
+    if (isDuanjuCategoryName(source.siteName)) {
+      return !isLikelyNonDuanjuCategoryName(item.typeName);
+    }
+
+    if (itemType.isEmpty) {
+      return true;
+    }
+
+    return !isLikelyNonDuanjuCategoryName(item.typeName);
+  }
+
+  static int _duanjuMatchScore(
+    VodItem item,
+    DuanjuSourceInfo source,
+    String lowerKeyword,
+  ) {
+    var score = 0;
+    if (isDuanjuVod(item)) {
+      score += 40;
+    } else if (item.typeName.trim().isNotEmpty &&
+        (item.typeName.trim().toLowerCase() ==
+                source.typeName.trim().toLowerCase() ||
+            source.subCategories.any(
+              (c) =>
+                  c.typeName.trim().toLowerCase() ==
+                  item.typeName.trim().toLowerCase(),
+            ))) {
+      score += 35;
+    } else if (isDuanjuCategoryName(source.siteName)) {
+      score += 25;
+    }
+
+    final titleLower = item.title.trim().toLowerCase();
+    if (titleLower == lowerKeyword) {
+      score += 30;
+    } else if (titleLower.startsWith(lowerKeyword)) {
+      score += 20;
+    } else if (titleLower.contains(lowerKeyword)) {
+      score += 12;
+    }
+    if (item.posterUrl.trim().isNotEmpty) {
+      score += 4;
+    }
+    return score;
   }
 
   /// Auto-detects enabled sites in [sites] that expose a short-drama category.
@@ -273,6 +398,138 @@ class DuanjuEngine {
       return panSiteEngine.fetchCategory(site, typeId, page: page);
     }
     return cmsEngine.fetchCategory(site, typeId, page: page);
+  }
+
+  /// Concurrently searches the discovered short-drama [sources] for [keyword]
+  /// and streams per-source [SearchChunk]s as each site responds.
+  Stream<SearchChunk> searchSources(
+    List<SiteConfig> sites,
+    List<DuanjuSourceInfo> sources,
+    String keyword, {
+    int concurrency = 4,
+    Duration perSiteTimeout = const Duration(seconds: 10),
+  }) {
+    final kw = keyword.trim();
+    if (kw.isEmpty || sources.isEmpty) {
+      return const Stream<SearchChunk>.empty();
+    }
+
+    final siteByKey = <String, SiteConfig>{
+      for (final s in sites)
+        if (s.enabled &&
+            s.searchable &&
+            !DoubanDiscoveryEngine.isDoubanSiteKey(s.key))
+          s.key: s,
+    };
+
+    final targets = <({SiteConfig site, DuanjuSourceInfo source})>[];
+    final seenKeys = <String>{};
+    for (final src in sources) {
+      if (!seenKeys.add(src.siteKey)) continue;
+      final site = siteByKey[src.siteKey];
+      if (site != null) {
+        targets.add((site: site, source: src));
+      }
+    }
+
+    if (targets.isEmpty) {
+      return const Stream<SearchChunk>.empty();
+    }
+
+    final controller = StreamController<SearchChunk>();
+    final cancelToken = CancelToken();
+    var cancelled = false;
+    controller.onCancel = () {
+      cancelled = true;
+      if (!cancelToken.isCancelled) {
+        cancelToken.cancel('duanju_search_cancelled');
+      }
+    };
+
+    () async {
+      final lowerKw = kw.toLowerCase();
+      var cursor = 0;
+      final workerCount = min(concurrency.clamp(1, 6), targets.length);
+
+      Future<void> worker() async {
+        while (!cancelled) {
+          final idx = cursor++;
+          if (idx >= targets.length) return;
+          final target = targets[idx];
+          final site = target.site;
+          final src = target.source;
+          try {
+            final rawItems = await (site.type == SiteType.panHtml
+                    ? panSiteEngine.searchCancelable(
+                        site,
+                        kw,
+                        cancelToken: cancelToken,
+                      )
+                    : cmsEngine.searchCancelable(
+                        site,
+                        kw,
+                        cancelToken: cancelToken,
+                      ))
+                .timeout(perSiteTimeout);
+
+            final seenVodKeys = <String>{};
+            final matched = <VodItem>[];
+            for (final item in rawItems) {
+              if (!isDuanjuSearchMatch(item, src)) continue;
+              if (seenVodKeys.add(item.vodKey)) {
+                matched.add(item);
+              }
+            }
+            matched.sort(
+              (a, b) => _duanjuMatchScore(b, src, lowerKw)
+                  .compareTo(_duanjuMatchScore(a, src, lowerKw)),
+            );
+
+            if (!cancelled && !controller.isClosed) {
+              controller.add(
+                SearchChunk(
+                  siteKey: site.key,
+                  siteName: site.name,
+                  isPanSite: site.type == SiteType.panHtml,
+                  items: matched,
+                  completed: false,
+                ),
+              );
+            }
+          } catch (e) {
+            if (!cancelled && !controller.isClosed) {
+              controller.add(
+                SearchChunk(
+                  siteKey: site.key,
+                  siteName: site.name,
+                  isPanSite: site.type == SiteType.panHtml,
+                  items: const [],
+                  completed: false,
+                  error: e.toString(),
+                ),
+              );
+            }
+          }
+        }
+      }
+
+      await Future.wait(List.generate(workerCount, (_) => worker()));
+
+      if (!cancelled && !controller.isClosed) {
+        controller.add(
+          const SearchChunk(
+            siteKey: '',
+            siteName: '',
+            isPanSite: false,
+            items: [],
+            completed: true,
+          ),
+        );
+        await controller.close();
+      }
+    }();
+
+    return controller.stream;
   }
 
   void invalidateCache() {

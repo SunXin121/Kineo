@@ -267,7 +267,9 @@ class _PlayerPageState extends State<PlayerPage> {
   VideoController? _videoController;
   final GlobalKey _playerStageKey = GlobalKey();
   final GlobalKey _videoMediaKey = GlobalKey();
-  final FocusNode _keyboardFocusNode = FocusNode();
+  final FocusNode _keyboardFocusNode = FocusNode(debugLabel: 'PlayerKeyboard');
+  final FocusScopeNode _playerFocusScopeNode =
+      FocusScopeNode(debugLabel: 'PlayerContentScope');
   final ScrollController _pageScrollController = ScrollController();
 
   final List<StreamSubscription<dynamic>> _subs = [];
@@ -439,6 +441,8 @@ class _PlayerPageState extends State<PlayerPage> {
   bool _isDraggingSlider = false;
 
   // Smooth route transition & deferred native/vod initialization state
+  ModalRoute<dynamic>? _modalRoute;
+  KeyEvent? _lastHandledHardwareKeyEvent;
   Animation<double>? _routeAnimation;
   bool _routeTransitionSettled = false;
   bool _hadEntranceAnimation = false;
@@ -1037,6 +1041,10 @@ class _PlayerPageState extends State<PlayerPage> {
       }
     }
 
+    HardwareKeyboard.instance.addHandler(_handleHardwareKeyFallback);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _requestPlayerKeyboardFocus();
+    });
     _scheduleOsdAutoHide();
   }
 
@@ -3036,6 +3044,7 @@ class _PlayerPageState extends State<PlayerPage> {
   void didChangeDependencies() {
     super.didChangeDependencies();
     _shellScope = KineoShellScope.maybeOf(context);
+    _modalRoute = ModalRoute.of(context);
     _syncShellImmersive();
     _bindRouteTransitionIfNeeded();
   }
@@ -3081,6 +3090,9 @@ class _PlayerPageState extends State<PlayerPage> {
     if (!widget.debugDisableNativePlayer && !_isLoadingVodDetail) {
       unawaited(_loadCurrentMedia());
     }
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _requestPlayerKeyboardFocus();
+    });
   }
 
   void _bindDesktopWindowListener() {
@@ -3265,6 +3277,8 @@ class _PlayerPageState extends State<PlayerPage> {
       sub.cancel();
     }
     _subs.clear();
+    HardwareKeyboard.instance.removeHandler(_handleHardwareKeyFallback);
+    _playerFocusScopeNode.dispose();
     _keyboardFocusNode.dispose();
     _pageScrollController.dispose();
     _danmakuPositionNotifier.dispose();
@@ -4548,6 +4562,9 @@ class _PlayerPageState extends State<PlayerPage> {
       if (!mounted) return;
       if (_isPlaying && !_isDraggingSlider && _errorMessage.isEmpty) {
         _showOsd = false;
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          _requestPlayerKeyboardFocus();
+        });
       }
     });
   }
@@ -5057,18 +5074,105 @@ class _PlayerPageState extends State<PlayerPage> {
     return null;
   }
 
+  bool _isActiveTopPlayerRoute() {
+    if (!mounted) return false;
+    if (_modalRoute != null && !_modalRoute!.isCurrent) return false;
+    if (_shellScope?.isShellRouteCurrent != null &&
+        !_shellScope!.isShellRouteCurrent!()) {
+      return false;
+    }
+    return true;
+  }
+
+  bool _isFocusInsidePlayer(FocusNode? node) {
+    var current = node;
+    while (current != null) {
+      if (current == _keyboardFocusNode || current == _playerFocusScopeNode) {
+        return true;
+      }
+      current = current.parent;
+    }
+    return false;
+  }
+
+  static bool _isFocusInShellRail(FocusNode? node) {
+    var current = node;
+    while (current != null) {
+      if (current.debugLabel == 'KineoRailScope') return true;
+      current = current.parent;
+    }
+    return false;
+  }
+
+  static bool _isEditableTextNode(FocusNode? node) {
+    final ctx = node?.context;
+    if (ctx == null) return false;
+    if (ctx.widget is EditableText) return true;
+    if (ctx is StatefulElement && ctx.state is EditableTextState) return true;
+    return ctx.findAncestorStateOfType<EditableTextState>() != null;
+  }
+
+  bool _isEditableTextInsidePlayer(FocusNode? node) {
+    if (!_isEditableTextNode(node)) return false;
+    return _isFocusInsidePlayer(node);
+  }
+
+  void _requestPlayerKeyboardFocus({bool forceFromEditable = false}) {
+    if (!mounted || !_isActiveTopPlayerRoute()) return;
+    final primary = FocusManager.instance.primaryFocus;
+    if (!forceFromEditable && _isEditableTextInsidePlayer(primary)) return;
+    if (_keyboardFocusNode.canRequestFocus &&
+        !_keyboardFocusNode.hasPrimaryFocus) {
+      _keyboardFocusNode.requestFocus();
+    }
+  }
+
+  static bool _isPlainSpaceKey(KeyEvent event) {
+    final hasModifier = HardwareKeyboard.instance.isControlPressed ||
+        HardwareKeyboard.instance.isMetaPressed ||
+        HardwareKeyboard.instance.isAltPressed;
+    if (hasModifier) return false;
+    return event.logicalKey == LogicalKeyboardKey.space ||
+        event.physicalKey == PhysicalKeyboardKey.space;
+  }
+
+  bool _handleHardwareKeyFallback(KeyEvent event) {
+    if (!_isActiveTopPlayerRoute()) return false;
+    final primaryFocus = FocusManager.instance.primaryFocus;
+    if (_isEditableTextInsidePlayer(primaryFocus)) return false;
+    if (_isFocusInShellRail(primaryFocus)) return false;
+    if (_isFocusInsidePlayer(primaryFocus)) return false;
+
+    final result = _handleKeyEvent(_keyboardFocusNode, event);
+    if (result == KeyEventResult.handled) {
+      _lastHandledHardwareKeyEvent = event;
+      scheduleMicrotask(() {
+        if (identical(_lastHandledHardwareKeyEvent, event)) {
+          _lastHandledHardwareKeyEvent = null;
+        }
+      });
+      _requestPlayerKeyboardFocus();
+      return true;
+    }
+    return false;
+  }
+
   KeyEventResult _handleKeyEvent(FocusNode node, KeyEvent event) {
+    if (identical(event, _lastHandledHardwareKeyEvent)) {
+      return KeyEventResult.handled;
+    }
     final isDown = event is KeyDownEvent;
     final isRepeat = event is KeyRepeatEvent;
     if (!isDown && !isRepeat) return KeyEventResult.ignored;
 
     // Never hijack typing inside sidebar search / filter / font TextFields!
     final primaryFocus = FocusManager.instance.primaryFocus;
-    if (primaryFocus?.context?.widget is EditableText) {
+    if (_isEditableTextInsidePlayer(primaryFocus)) {
       return KeyEventResult.ignored;
     }
 
     final key = event.logicalKey;
+    final isPlainSpace = _isPlainSpaceKey(event);
 
     if (key == LogicalKeyboardKey.keyL && isDown) {
       _toggleScreenLock();
@@ -5088,11 +5192,18 @@ class _PlayerPageState extends State<PlayerPage> {
       return KeyEventResult.handled;
     }
 
+    // Consume space key-repeat without toggling or scrolling the page.
+    if (isPlainSpace && isRepeat) {
+      return KeyEventResult.handled;
+    }
+
     // When OSD is visible and focus is on an OSD control (e.g. TV remote D-pad),
     // allow directional and select/enter keys to operate the focused widget.
-    final focusedOnOsdChild = _showOsd &&
-        primaryFocus != null &&
-        primaryFocus != _keyboardFocusNode;
+    final focusedOnPlayerSurface = primaryFocus == null ||
+        primaryFocus == _keyboardFocusNode ||
+        primaryFocus == _playerFocusScopeNode ||
+        !_isFocusInsidePlayer(primaryFocus);
+    final focusedOnOsdChild = _showOsd && !focusedOnPlayerSurface;
     if (focusedOnOsdChild &&
         (key == LogicalKeyboardKey.arrowLeft ||
             key == LogicalKeyboardKey.arrowRight ||
@@ -5158,7 +5269,7 @@ class _PlayerPageState extends State<PlayerPage> {
       }
     }
     final canControlVolumeWithArrows =
-        _isImmersive || (_isDesktop && primaryFocus == _keyboardFocusNode);
+        _isImmersive || (_isDesktop && focusedOnPlayerSurface);
     if (key == LogicalKeyboardKey.arrowUp && canControlVolumeWithArrows) {
       _adjustVolume(10);
       return KeyEventResult.handled;
@@ -5188,12 +5299,13 @@ class _PlayerPageState extends State<PlayerPage> {
       return KeyEventResult.handled;
     }
 
-    if (key == LogicalKeyboardKey.space ||
+    if (isPlainSpace ||
         key == LogicalKeyboardKey.keyK ||
         key == LogicalKeyboardKey.select ||
         key == LogicalKeyboardKey.mediaPlayPause) {
+      final wasPlaying = _isPlaying;
       unawaited(_togglePlayOrPause());
-      _showHudHint(_isPlaying ? '暂停' : '播放');
+      _showHudHint(wasPlaying ? '暂停' : '播放');
       _wakeOsd();
       return KeyEventResult.handled;
     }
@@ -8147,6 +8259,7 @@ class _PlayerPageState extends State<PlayerPage> {
             }
           },
           onTogglePlayPause: () {
+            _requestPlayerKeyboardFocus(forceFromEditable: true);
             unawaited(_togglePlayOrPause());
           },
           onPrevEpisode: _hasPrevEpisode
@@ -8289,7 +8402,10 @@ class _PlayerPageState extends State<PlayerPage> {
           focusNode: _keyboardFocusNode,
           autofocus: true,
           onKeyEvent: _handleKeyEvent,
-          child: bodyContent,
+          child: FocusScope(
+            node: _playerFocusScopeNode,
+            child: bodyContent,
+          ),
         ),
       ),
     );
@@ -9141,10 +9257,15 @@ class _PlayerPageState extends State<PlayerPage> {
                           _handleTapDanmaku(hit, globalPos);
                           return true;
                         },
-                        onTapToggleOsd: _toggleOsd,
+                        onTapToggleOsd: () {
+                          _requestPlayerKeyboardFocus(forceFromEditable: true);
+                          _toggleOsd();
+                        },
                         onTogglePlayPause: () {
+                          _requestPlayerKeyboardFocus(forceFromEditable: true);
+                          final wasPlaying = _isPlaying;
                           unawaited(_togglePlayOrPause());
-                          _showHudHint(_isPlaying ? '暂停' : '播放');
+                          _showHudHint(wasPlaying ? '暂停' : '播放');
                         },
                         onToggleFullscreen: _toggleAnyFullscreen,
                         onSeekRelative: _seekRelative,
@@ -10114,6 +10235,7 @@ class _PlayerPageState extends State<PlayerPage> {
                 constraints: iconConstraints,
                 visualDensity: VisualDensity.compact,
                 onPressed: () {
+                  _requestPlayerKeyboardFocus(forceFromEditable: true);
                   unawaited(_togglePlayOrPause());
                   _wakeOsd();
                 },

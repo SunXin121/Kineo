@@ -293,6 +293,86 @@ class SourceManager extends ChangeNotifier {
     return _duanjuEngine.fetchPage(site, effectiveTypeId, page: page);
   }
 
+  /// Concurrently searches discovered short-drama sources for [keyword].
+  /// When [sources] is omitted, detects enabled short-drama sources first.
+  Stream<SearchChunk> searchDuanjuSources(
+    String keyword, {
+    List<DuanjuSourceInfo>? sources,
+    int concurrency = 4,
+  }) {
+    final kw = keyword.trim();
+    if (kw.isEmpty) {
+      return const Stream<SearchChunk>.empty();
+    }
+    if (sources != null) {
+      return _duanjuEngine.searchSources(
+        _sites,
+        sources,
+        kw,
+        concurrency: concurrency,
+      );
+    }
+
+    final controller = StreamController<SearchChunk>();
+    StreamSubscription<SearchChunk>? innerSub;
+    var cancelled = false;
+    controller.onCancel = () {
+      cancelled = true;
+      innerSub?.cancel();
+    };
+
+    () async {
+      try {
+        final detected = await detectDuanjuSources();
+        if (cancelled || controller.isClosed) return;
+        if (detected.isEmpty) {
+          controller.add(
+            const SearchChunk(
+              siteKey: '',
+              siteName: '',
+              isPanSite: false,
+              items: [],
+              completed: true,
+            ),
+          );
+          await controller.close();
+          return;
+        }
+        innerSub = _duanjuEngine
+            .searchSources(
+              _sites,
+              detected,
+              kw,
+              concurrency: concurrency,
+            )
+            .listen(
+              (chunk) {
+                if (!cancelled && !controller.isClosed) {
+                  controller.add(chunk);
+                }
+              },
+              onError: (Object err, StackTrace st) {
+                if (!cancelled && !controller.isClosed) {
+                  controller.addError(err, st);
+                }
+              },
+              onDone: () {
+                if (!controller.isClosed) {
+                  controller.close();
+                }
+              },
+            );
+      } catch (e, st) {
+        if (!cancelled && !controller.isClosed) {
+          controller.addError(e, st);
+          await controller.close();
+        }
+      }
+    }();
+
+    return controller.stream;
+  }
+
   /// Expands a cloud share link (e.g. from PanSou or direct URL paste) into a
   /// playable [VodItem] ready for [PlayerPage] or [DetailPage].
   Future<VodItem> buildPlayableVodFromPanLink({
@@ -505,32 +585,50 @@ class SourceManager extends ChangeNotifier {
     }
   }
 
-  /// Imports a remote subscription / single CMS / Pan HTML URL, persists sites
-  /// and live sources, and activates the top-priority site.
-  Future<SubscriptionImportResult> importSubscription(String url) async {
+  /// Imports a remote subscription / single CMS / Pan HTML URL and persists
+  /// sites and live sources. By default ([replaceExisting] == false), new sites
+  /// and live sources are appended without overwriting existing ones.
+  Future<SubscriptionImportResult> importSubscription(
+    String url, {
+    bool replaceExisting = false,
+  }) async {
     final result = await _subscriptionLoader.loadFromUrl(url);
-    await _applyImportResult(result, subscriptionUrl: url);
-    return result;
+    return _applyImportResult(
+      result,
+      subscriptionUrl: url,
+      replaceExisting: replaceExisting,
+    );
   }
 
-  /// Imports from raw JSON subscription text directly.
+  /// Imports from raw JSON subscription text directly. By default
+  /// ([replaceExisting] == false), appends only new sites and live sources.
   Future<SubscriptionImportResult> importSubscriptionText(
     String rawText, {
     String? baseUrl,
+    bool replaceExisting = false,
   }) async {
     final result =
         _subscriptionLoader.parseSubscriptionText(rawText, baseUrl: baseUrl);
-    await _applyImportResult(result, subscriptionUrl: baseUrl);
-    return result;
+    return _applyImportResult(
+      result,
+      subscriptionUrl: baseUrl,
+      replaceExisting: replaceExisting,
+    );
   }
 
-  /// Applies a pre-parsed [SubscriptionImportResult] cleanly without clearing
-  /// existing local sites if [result.sites] is empty.
-  Future<void> applySubscriptionResult(
+  /// Applies a pre-parsed [SubscriptionImportResult]. By default
+  /// ([replaceExisting] == false), preserves all existing local sites and live
+  /// sources and appends only new entries.
+  Future<SubscriptionImportResult> applySubscriptionResult(
     SubscriptionImportResult result, {
     String? subscriptionUrl,
+    bool replaceExisting = false,
   }) =>
-      _applyImportResult(result, subscriptionUrl: subscriptionUrl);
+      _applyImportResult(
+        result,
+        subscriptionUrl: subscriptionUrl,
+        replaceExisting: replaceExisting,
+      );
 
   /// Merges updated built-in sites/lives during app upgrades while preserving
   /// the user's current `activeSiteKey` and any custom sites/lives.
@@ -1426,38 +1524,152 @@ class SourceManager extends ChangeNotifier {
         TitleCleaner.isPanPreferredSite(site.name, site.key);
   }
 
-  Future<void> _applyImportResult(
+  static String _normalizeSourceUrl(String raw) {
+    var s = raw.trim();
+    if (s.isEmpty) return '';
+    final uri = Uri.tryParse(s);
+    if (uri != null && uri.hasScheme && uri.host.isNotEmpty) {
+      final scheme = uri.scheme.toLowerCase();
+      final host = uri.host.toLowerCase();
+      final isDefaultPort = (scheme == 'http' && uri.port == 80) ||
+          (scheme == 'https' && uri.port == 443);
+      final portPart = uri.hasPort && !isDefaultPort ? ':${uri.port}' : '';
+      var path = uri.path;
+      while (path.endsWith('/') && path.length > 1) {
+        path = path.substring(0, path.length - 1);
+      }
+      if (path == '/') path = '';
+      final queryPart = uri.hasQuery ? '?${uri.query}' : '';
+      return '$scheme://$host$portPart$path$queryPart';
+    }
+    while (s.endsWith('/')) {
+      s = s.substring(0, s.length - 1);
+    }
+    return s.toLowerCase();
+  }
+
+  Future<SubscriptionImportResult> _applyImportResult(
     SubscriptionImportResult result, {
     String? subscriptionUrl,
+    bool replaceExisting = false,
   }) async {
     if (subscriptionUrl != null && subscriptionUrl.trim().isNotEmpty) {
       await storage.setSubscriptionUrl(subscriptionUrl.trim());
     }
-    if (result.sites.isNotEmpty) {
-      _updateSites(
-        _sortSitesByOrder(
-          result.sites
-              .where((s) => !DoubanDiscoveryEngine.isDoubanSiteKey(s.key))
-              .toList(),
-        ),
-      );
-      await storage.saveSites(_sites);
-      _duanjuEngine.invalidateCache();
-      unawaited(storage.clearDuanjuSourcesCache().catchError((_) {}));
-      if (_activeSiteKey.isEmpty) {
-        _activeSiteKey = DoubanDiscoveryEngine.siteKey;
-        await storage.setActiveSiteKey(_activeSiteKey);
-      } else if (!DoubanDiscoveryEngine.isDoubanSiteKey(_activeSiteKey) &&
-          !_sitesByKey.containsKey(_activeSiteKey)) {
-        _activeSiteKey = DoubanDiscoveryEngine.siteKey;
-        await storage.setActiveSiteKey(_activeSiteKey);
+
+    var addedSites = 0;
+    var skippedDupSites = 0;
+    var addedLives = 0;
+    var skippedDupLives = 0;
+
+    if (replaceExisting) {
+      if (result.sites.isNotEmpty) {
+        final filtered = result.sites
+            .where((s) => !DoubanDiscoveryEngine.isDoubanSiteKey(s.key))
+            .toList();
+        _updateSites(_sortSitesByOrder(filtered));
+        addedSites = _sites.length;
+        await storage.saveSites(_sites);
+        _duanjuEngine.invalidateCache();
+        unawaited(storage.clearDuanjuSourcesCache().catchError((_) {}));
+        if (_activeSiteKey.isEmpty) {
+          _activeSiteKey = DoubanDiscoveryEngine.siteKey;
+          await storage.setActiveSiteKey(_activeSiteKey);
+        } else if (!DoubanDiscoveryEngine.isDoubanSiteKey(_activeSiteKey) &&
+            !_sitesByKey.containsKey(_activeSiteKey)) {
+          _activeSiteKey = DoubanDiscoveryEngine.siteKey;
+          await storage.setActiveSiteKey(_activeSiteKey);
+        }
+      }
+      if (result.lives.isNotEmpty) {
+        _updateLiveSources(result.lives);
+        addedLives = _liveSources.length;
+        await storage.saveLiveSources(_liveSources);
+      }
+    } else {
+      if (result.sites.isNotEmpty) {
+        final mergedSites = List<SiteConfig>.from(_sites);
+        final existingKeys = <String>{for (final s in mergedSites) s.key};
+        final existingUrls = <String>{
+          for (final s in mergedSites)
+            if (_normalizeSourceUrl(s.apiUrl).isNotEmpty)
+              _normalizeSourceUrl(s.apiUrl),
+        };
+        var nextOrder = mergedSites.isEmpty
+            ? 0
+            : mergedSites.map((s) => s.order).reduce((a, b) => a > b ? a : b) +
+                1;
+
+        for (final incoming in result.sites) {
+          if (DoubanDiscoveryEngine.isDoubanSiteKey(incoming.key)) continue;
+          final normUrl = _normalizeSourceUrl(incoming.apiUrl);
+          final isDuplicate = normUrl.isNotEmpty
+              ? existingUrls.contains(normUrl)
+              : existingKeys.contains(incoming.key);
+          if (isDuplicate) {
+            skippedDupSites++;
+            continue;
+          }
+
+          var uniqueKey = incoming.key.trim().isNotEmpty
+              ? incoming.key.trim()
+              : 'site_$nextOrder';
+          if (existingKeys.contains(uniqueKey)) {
+            var suffix = 2;
+            while (existingKeys.contains('${uniqueKey}_$suffix')) {
+              suffix++;
+            }
+            uniqueKey = '${uniqueKey}_$suffix';
+          }
+          existingKeys.add(uniqueKey);
+          if (normUrl.isNotEmpty) existingUrls.add(normUrl);
+          mergedSites.add(incoming.copyWith(key: uniqueKey, order: nextOrder++));
+          addedSites++;
+        }
+
+        if (addedSites > 0) {
+          _updateSites(_sortSitesByOrder(mergedSites));
+          await storage.saveSites(_sites);
+          _duanjuEngine.invalidateCache();
+          unawaited(storage.clearDuanjuSourcesCache().catchError((_) {}));
+          if (_activeSiteKey.isEmpty) {
+            _activeSiteKey = DoubanDiscoveryEngine.siteKey;
+            await storage.setActiveSiteKey(_activeSiteKey);
+          }
+        }
+      }
+
+      if (result.lives.isNotEmpty) {
+        final mergedLives = List<LiveSourceConfig>.from(_liveSources);
+        final existingLiveUrls = <String>{
+          for (final l in mergedLives)
+            if (_normalizeSourceUrl(l.url).isNotEmpty)
+              _normalizeSourceUrl(l.url),
+        };
+        for (final live in result.lives) {
+          final normUrl = _normalizeSourceUrl(live.url);
+          if (normUrl.isNotEmpty && existingLiveUrls.contains(normUrl)) {
+            skippedDupLives++;
+            continue;
+          }
+          if (normUrl.isNotEmpty) existingLiveUrls.add(normUrl);
+          mergedLives.add(live);
+          addedLives++;
+        }
+        if (addedLives > 0) {
+          _updateLiveSources(mergedLives);
+          await storage.saveLiveSources(_liveSources);
+        }
       }
     }
-    if (result.lives.isNotEmpty) {
-      _updateLiveSources(result.lives);
-      await storage.saveLiveSources(_liveSources);
-    }
+
     notifyListeners();
+    return result.copyWith(
+      addedSitesCount: addedSites,
+      skippedDuplicateSitesCount: skippedDupSites,
+      addedLivesCount: addedLives,
+      skippedDuplicateLivesCount: skippedDupLives,
+    );
   }
 
   SiteConfig? siteByKey(String key) => _sitesByKey[key];

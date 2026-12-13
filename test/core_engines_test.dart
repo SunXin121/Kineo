@@ -834,12 +834,15 @@ CCTV-1,https://live.example.net/c1_a.m3u8
         'https://sub.example.com/default.json',
       );
 
-      // 2. User replaces with their own custom site & subscription URL.
+      // 2. User imports their own custom site & subscription URL (additive by default).
       await manager.importSubscriptionText(
         '{"sites":[{"key":"user_own","name":"用户自选站","type":1,"api":"https://user.example.com/api.php/provide/vod/"}]}',
         baseUrl: 'https://user.example.com/my.json',
       );
-      expect(manager.sites.map((s) => s.key).toList(), ['user_own']);
+      expect(
+        manager.sites.map((s) => s.key).toList(),
+        ['fallback_pan', 'fallback_cms', 'user_own'],
+      );
 
       // 3. Subsequent launches incrementally merge built-in sites without
       // overwriting user's custom site or third-party subscriptionUrl, and

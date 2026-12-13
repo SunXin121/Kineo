@@ -31,10 +31,12 @@ class KineoShellScope extends InheritedWidget {
   const KineoShellScope({
     super.key,
     required this.setPlayerImmersive,
+    this.isShellRouteCurrent,
     required super.child,
   });
 
   final ValueChanged<bool> setPlayerImmersive;
+  final bool Function()? isShellRouteCurrent;
 
   static KineoShellScope? maybeOf(BuildContext context) {
     return context.getInheritedWidgetOfExactType<KineoShellScope>();
@@ -254,6 +256,7 @@ class _KineoShellState extends State<KineoShell> {
   bool _railFocused = false;
   bool _railCollapseBlurActive = false;
   Route<void>? _activePlayerRoute;
+  ModalRoute<dynamic>? _shellModalRoute;
   String? _pendingSearchQuery;
   int _searchQueryNonce = 0;
   String _lastActiveSiteSig = '';
@@ -299,6 +302,12 @@ class _KineoShellState extends State<KineoShell> {
     WidgetsBinding.instance.addPostFrameCallback((_) {
       _focusContentFirst();
     });
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _shellModalRoute = ModalRoute.of(context);
   }
 
   String _computeActiveSiteSig() {
@@ -1312,6 +1321,8 @@ class _KineoShellState extends State<KineoShell> {
 
     return KineoShellScope(
       setPlayerImmersive: _setPlayerImmersive,
+      isShellRouteCurrent: () =>
+          mounted && (_shellModalRoute?.isCurrent ?? true),
       child: PopScope(
         canPop: false,
         onPopInvokedWithResult: (didPop, _) {

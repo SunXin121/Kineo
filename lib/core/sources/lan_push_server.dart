@@ -196,14 +196,18 @@ class LanPushServer {
               statusCode: HttpStatus.badRequest,
             );
           }
-          if (res.sites.isNotEmpty) {
+          final addedSites = res.effectiveAddedSitesCount;
+          final addedLives = res.effectiveAddedLivesCount;
+          if (addedSites > 0) {
             unawaited(manager.loadHome(forceRefresh: true));
           }
           return LanPushResult(
             ok: true,
-            message: '已导入 ${res.sites.length} 个站源、${res.lives.length} 个直播源',
-            siteCount: res.sites.length,
-            liveCount: res.lives.length,
+            message: addedSites == 0 && addedLives == 0
+                ? '所导入的站源或直播源已存在，未重复添加'
+                : '已新增 $addedSites 个站源、$addedLives 个直播源',
+            siteCount: addedSites,
+            liveCount: addedLives,
           );
         } catch (e) {
           return LanPushResult(
@@ -245,15 +249,19 @@ class LanPushServer {
               statusCode: HttpStatus.badRequest,
             );
           }
-          await manager.applySubscriptionResult(res);
-          if (res.sites.isNotEmpty) {
+          final applied = await manager.applySubscriptionResult(res);
+          final addedSites = applied.effectiveAddedSitesCount;
+          final addedLives = applied.effectiveAddedLivesCount;
+          if (addedSites > 0) {
             unawaited(manager.loadHome(forceRefresh: true));
           }
           return LanPushResult(
             ok: true,
-            message: '已导入 ${res.sites.length} 个站源、${res.lives.length} 个直播源',
-            siteCount: res.sites.length,
-            liveCount: res.lives.length,
+            message: addedSites == 0 && addedLives == 0
+                ? '所导入的站源或直播源已存在，未重复添加'
+                : '已新增 $addedSites 个站源、$addedLives 个直播源',
+            siteCount: addedSites,
+            liveCount: addedLives,
           );
         } catch (e) {
           return LanPushResult(

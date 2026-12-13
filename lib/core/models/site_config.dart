@@ -155,12 +155,56 @@ class SubscriptionImportResult {
     this.lives = const [],
     this.skippedJarCount = 0,
     this.warnings = const [],
+    this.addedSitesCount,
+    this.skippedDuplicateSitesCount = 0,
+    this.addedLivesCount,
+    this.skippedDuplicateLivesCount = 0,
   });
 
   final List<SiteConfig> sites;
   final List<LiveSourceConfig> lives;
   final int skippedJarCount;
   final List<String> warnings;
+
+  /// Number of newly appended sites when applied in additive mode (null before
+  /// applying to a [SourceManager]).
+  final int? addedSitesCount;
+
+  /// Number of incoming sites skipped because an identical URL already existed.
+  final int skippedDuplicateSitesCount;
+
+  /// Number of newly appended live sources when applied in additive mode.
+  final int? addedLivesCount;
+
+  /// Number of incoming live sources skipped because the URL already existed.
+  final int skippedDuplicateLivesCount;
+
+  int get effectiveAddedSitesCount => addedSitesCount ?? sites.length;
+  int get effectiveAddedLivesCount => addedLivesCount ?? lives.length;
+
+  SubscriptionImportResult copyWith({
+    List<SiteConfig>? sites,
+    List<LiveSourceConfig>? lives,
+    int? skippedJarCount,
+    List<String>? warnings,
+    int? addedSitesCount,
+    int? skippedDuplicateSitesCount,
+    int? addedLivesCount,
+    int? skippedDuplicateLivesCount,
+  }) {
+    return SubscriptionImportResult(
+      sites: sites ?? this.sites,
+      lives: lives ?? this.lives,
+      skippedJarCount: skippedJarCount ?? this.skippedJarCount,
+      warnings: warnings ?? this.warnings,
+      addedSitesCount: addedSitesCount ?? this.addedSitesCount,
+      skippedDuplicateSitesCount:
+          skippedDuplicateSitesCount ?? this.skippedDuplicateSitesCount,
+      addedLivesCount: addedLivesCount ?? this.addedLivesCount,
+      skippedDuplicateLivesCount:
+          skippedDuplicateLivesCount ?? this.skippedDuplicateLivesCount,
+    );
+  }
 
   Map<String, dynamic> toJson() => {
         'sites': sites.map((s) => s.toJson()).toList(),

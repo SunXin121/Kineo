@@ -452,6 +452,37 @@ class _SettingsPageState extends State<SettingsPage> {
   // Subscription & Site Management Actions
   // ---------------------------------------------------------------------------
 
+  static String _formatAdditiveImportMessage(SubscriptionImportResult res) {
+    final addedSites = res.effectiveAddedSitesCount;
+    final addedLives = res.effectiveAddedLivesCount;
+    final dupTotal =
+        res.skippedDuplicateSitesCount + res.skippedDuplicateLivesCount;
+
+    if (addedSites == 0 && addedLives == 0) {
+      if (dupTotal > 0) {
+        final jarNote = res.skippedJarCount > 0
+            ? '（已跳过 ${res.skippedJarCount} 个安卓 .jar 站源）'
+            : '';
+        return '所导入的站源或直播源均已存在，未重复添加$jarNote';
+      }
+      if (res.skippedJarCount > 0) {
+        return '未发现可用的跨平台站源，已跳过 ${res.skippedJarCount} 个安卓 .jar 站源';
+      }
+      return '未发现可用的跨平台站源或直播源';
+    }
+
+    final addedParts = <String>[
+      if (addedSites > 0) '新增 $addedSites 个站源',
+      if (addedLives > 0) '新增 $addedLives 个直播源',
+    ];
+    final notes = <String>[
+      if (dupTotal > 0) '忽略 $dupTotal 个已存在',
+      if (res.skippedJarCount > 0) '已跳过 ${res.skippedJarCount} 个安卓 .jar 站源',
+    ];
+    final suffix = notes.isNotEmpty ? '（${notes.join('，')}）' : '';
+    return '已${addedParts.join('、')}$suffix';
+  }
+
   Future<void> _importSubscription() async {
     final url = _subUrlController.text.trim();
     if (url.isEmpty) {
@@ -462,11 +493,8 @@ class _SettingsPageState extends State<SettingsPage> {
     try {
       final res = await widget.sourceManager.importSubscription(url);
       if (!mounted) return;
-      final msg =
-          '导入 ${res.sites.length} 个跨平台站源，已跳过 ${res.skippedJarCount} 个安卓 .jar 站源'
-          '${res.lives.isNotEmpty ? '，同步 ${res.lives.length} 个直播源' : ''}';
-      _toast(msg);
-      if (res.sites.isNotEmpty) {
+      _toast(_formatAdditiveImportMessage(res));
+      if (res.effectiveAddedSitesCount > 0) {
         unawaited(widget.sourceManager.loadHome(forceRefresh: true));
       }
     } catch (e) {
@@ -564,14 +592,12 @@ class _SettingsPageState extends State<SettingsPage> {
         _toast('导入失败：JSON 中未识别到有效站源或直播源');
         return;
       }
-      await widget.sourceManager.applySubscriptionResult(res);
+      final applied = await widget.sourceManager.applySubscriptionResult(res);
       if (!mounted) return;
-      if (res.sites.isNotEmpty) {
+      if (applied.effectiveAddedSitesCount > 0) {
         unawaited(widget.sourceManager.loadHome(forceRefresh: true));
       }
-      final skipNote =
-          res.skippedJarCount > 0 ? '（已跳过 ${res.skippedJarCount} 个安卓 .jar 站源）' : '';
-      _toast('已导入 ${res.sites.length} 个站源、${res.lives.length} 个直播源$skipNote');
+      _toast(_formatAdditiveImportMessage(applied));
     } catch (e) {
       if (mounted) _toast('JSON 导入失败：$e');
     }
@@ -1053,9 +1079,10 @@ class _SettingsPageState extends State<SettingsPage> {
                         children: [
                           Expanded(
                             child: KineoTvTextField(
+                              key: const ValueKey('settings_sub_url_input'),
                               controller: _subUrlController,
                               decoration: InputDecoration(
-                                hintText: '输入订阅或站源 URL',
+                                hintText: '输入订阅或站源 URL（仅新增）',
                                 prefixIcon: Icon(
                                   Icons.link_rounded,
                                   color: p.textSecondary,
@@ -1066,6 +1093,7 @@ class _SettingsPageState extends State<SettingsPage> {
                           ),
                           const SizedBox(width: 10),
                           FilledButton.icon(
+                            key: const ValueKey('settings_sub_import_btn'),
                             onPressed: _isImporting ? null : _importSubscription,
                             icon: _isImporting
                                 ? const SizedBox(
