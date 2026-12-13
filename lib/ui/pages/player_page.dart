@@ -4222,7 +4222,7 @@ class _PlayerPageState extends State<PlayerPage> {
       durationHintSec: durSec,
       sourceDanmakuUrl: sourceDanmakuUrl,
       sourceDanmakuLabel: _sourceDanmakuLabelFor(vod),
-      preferShortDramaSource: _isShortDramaLayout,
+      preferShortDramaSource: _isShortDramaMode || _isShortDramaCandidate,
       isStale: () => !mounted || seq != _danmakuMatchSeq,
       settingsOverride: _danmakuSettings,
     );
@@ -4472,7 +4472,7 @@ class _PlayerPageState extends State<PlayerPage> {
             _duration.inSeconds > 10 ? _duration.inMilliseconds / 1000.0 : null,
         sourceDanmakuUrl: sourceDanmakuUrl,
         sourceDanmakuLabel: _sourceDanmakuLabelFor(vod),
-        preferShortDramaSource: _isShortDramaLayout,
+        preferShortDramaSource: _isShortDramaMode || _isShortDramaCandidate,
         loadedInfo: _danmakuInfo,
         isMatching: _danmakuMatching,
         visible: _danmakuVisible,
